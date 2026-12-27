@@ -22,8 +22,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::ci_identity::{
-    AuthenticatedCiIdentity, CiAuthMethod, CiIdentityError, ClaimMappingRule, FallbackTokenSpec,
-    InlineJwksResolver, JwksResolver, LintWarning, OidcProviderConfig, match_claim_mapping,
+    AsyncJwksResolver, AuthenticatedCiIdentity, CiAuthMethod, CiIdentityError, ClaimMappingRule,
+    FallbackTokenSpec, HttpsJwksResolver, InlineJwksResolver, JwksResolver, LintWarning,
+    OidcProviderConfig, SyncJwksAdapter, extract_jwt_kid_if_valid_envelope, match_claim_mapping,
     matches_any_pattern, validate_fallback_token, verify_oidc_workload_token,
 };
 use super::provenance::{
@@ -541,6 +542,7 @@ impl<'de> Deserialize<'de> for PersistedProvenanceSigner {
 pub struct CiSigningStore {
     tenants: Tracked<BTreeMap<String, TenantCiState>>,
     jwks_resolver: Arc<dyn JwksResolver>,
+    async_jwks_resolver: Arc<dyn AsyncJwksResolver>,
     provenance_signer: Tracked<Option<PersistedProvenanceSigner>>,
     injected_signer: Option<ProvenanceSigner>,
 }
@@ -561,6 +563,7 @@ impl Default for CiSigningStore {
         Self {
             tenants: Tracked::new(BTreeMap::new()),
             jwks_resolver: Arc::new(InlineJwksResolver),
+            async_jwks_resolver: Arc::new(HttpsJwksResolver::new()),
             provenance_signer: Tracked::new(Some(persisted)),
             injected_signer: None,
         }
@@ -568,6 +571,21 @@ impl Default for CiSigningStore {
 }
 
 impl CiSigningStore {
+    /// Creates a production store wired with the SSRF-guarded live HTTPS OIDC
+    /// discovery and JWKS resolver ([`HttpsJwksResolver`]).
+    #[must_use]
+    pub fn production() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the asynchronous OIDC JWKS resolver (builder pattern, e.g. for
+    /// administrator SSRF allowlists or loopback TLS tests).
+    #[must_use]
+    pub fn with_async_jwks_resolver(mut self, resolver: Arc<dyn AsyncJwksResolver>) -> Self {
+        self.async_jwks_resolver = resolver;
+        self
+    }
+
     /// The stored state (ADR 0023).
     pub(crate) fn parts(&self) -> Vec<Part<'_>> {
         vec![
@@ -582,9 +600,12 @@ impl CiSigningStore {
         jwks_resolver: Arc<dyn JwksResolver>,
         provenance_signer: ProvenanceSigner,
     ) -> Self {
+        let async_jwks_resolver: Arc<dyn AsyncJwksResolver> =
+            Arc::new(SyncJwksAdapter::new(Arc::clone(&jwks_resolver)));
         Self {
             tenants: Tracked::new(BTreeMap::new()),
             jwks_resolver,
+            async_jwks_resolver,
             provenance_signer: Tracked::new(None),
             injected_signer: Some(provenance_signer),
         }
@@ -647,6 +668,9 @@ impl CiSigningStore {
         provider: OidcProviderConfig,
     ) -> Result<OidcProviderConfig, CiSigningError> {
         provider.validate()?;
+        if provider.inline_jwks.is_none() {
+            self.async_jwks_resolver.validate_provider_urls(&provider)?;
+        }
         let mut map = self.lock();
         let st = map.entry(tenant_id.to_owned()).or_default();
         st.oidc_providers
@@ -814,10 +838,35 @@ impl CiSigningStore {
         req: SubmitBuildRequest,
         now_secs: i64,
     ) -> Result<SubmitBuildResult, CiSigningError> {
-        // 1. Authenticate CI identity (OIDC or short-lived fallback token).
+        // 1. Authenticate CI identity synchronously (inline/mock JWKS or fallback token).
         let auth_identity =
             self.authenticate_submission(tenant_id, &req.product_name, &req.auth, now_secs)?;
+        self.finalize_build_submission(tenant_id, req, auth_identity, now_secs)
+    }
 
+    /// Asynchronous counterpart of [`Self::submit_build_signature`] that resolves
+    /// OIDC provider JWKS via the live SSRF-guarded [`AsyncJwksResolver`] without
+    /// holding any store lock across network I/O.
+    pub async fn submit_build_signature_async(
+        &self,
+        tenant_id: &str,
+        req: SubmitBuildRequest,
+        now_secs: i64,
+    ) -> Result<SubmitBuildResult, CiSigningError> {
+        // 1. Authenticate CI identity asynchronously (live HTTPS OIDC discovery/JWKS or fallback).
+        let auth_identity = self
+            .authenticate_submission_async(tenant_id, &req.product_name, &req.auth, now_secs)
+            .await?;
+        self.finalize_build_submission(tenant_id, req, auth_identity, now_secs)
+    }
+
+    fn finalize_build_submission(
+        &self,
+        tenant_id: &str,
+        req: SubmitBuildRequest,
+        auth_identity: AuthenticatedCiIdentity,
+        now_secs: i64,
+    ) -> Result<SubmitBuildResult, CiSigningError> {
         // 2. Enforce PE ProductName + FileVersion match before signing/storing.
         let subjects =
             match validate_version_resources(&req.product_name, req.version, &req.artefacts) {
@@ -1143,6 +1192,138 @@ impl CiSigningStore {
                 };
                 authorize_fallback_against_tenant(st, product_name, &identity)?;
                 Ok(identity)
+            }
+        }
+    }
+
+    async fn authenticate_submission_async(
+        &self,
+        tenant_id: &str,
+        product_name: &str,
+        auth: &SubmitBuildAuth,
+        now_secs: i64,
+    ) -> Result<AuthenticatedCiIdentity, CiSigningError> {
+        match auth {
+            SubmitBuildAuth::Oidc {
+                provider_id,
+                token,
+                requested_profile,
+            } => {
+                let provider = {
+                    let map = self.lock();
+                    let Some(st) = map.get(tenant_id) else {
+                        return Err(CiSigningError::NotFound(format!(
+                            "OIDC provider `{provider_id}`"
+                        )));
+                    };
+                    let Some(provider) = st.oidc_providers.get(provider_id).cloned() else {
+                        return Err(CiSigningError::NotFound(format!(
+                            "OIDC provider `{provider_id}`"
+                        )));
+                    };
+                    provider
+                };
+
+                // Pre-validate JWS structure, JOSE header, and iss/aud/exp/nbf before
+                // making any outbound JWKS discovery or refresh network call.
+                let kid = extract_jwt_kid_if_valid_envelope(token, &provider, now_secs)?;
+
+                let jwks = self
+                    .async_jwks_resolver
+                    .resolve_async(&provider, kid.as_deref(), false, now_secs)
+                    .await?;
+
+                let claims = match verify_oidc_workload_token(token, &provider, &jwks, now_secs) {
+                    Ok(c) => c,
+                    Err(CiIdentityError::InvalidToken(_))
+                        if provider.inline_jwks.is_none() && kid.is_none() =>
+                    {
+                        // Retry once with `force_refresh = true` (cooldown-limited inside
+                        // `HttpsJwksResolver`) to handle key rotations on kid-less tokens.
+                        let refreshed = self
+                            .async_jwks_resolver
+                            .resolve_async(&provider, None, true, now_secs)
+                            .await?;
+                        verify_oidc_workload_token(token, &provider, &refreshed, now_secs)?
+                    }
+                    Err(err) => return Err(CiSigningError::Identity(err)),
+                };
+
+                // Re-acquire lock after network I/O: verify provider is still active/pinned
+                // (preventing mid-flight disable/change TOCTOU), evaluate live claim
+                // mappings, and verify the authorised signing certificate.
+                let (live_provider, mappings) = {
+                    let map = self.lock();
+                    let Some(st) = map.get(tenant_id) else {
+                        return Err(CiSigningError::NotFound(format!(
+                            "OIDC provider `{provider_id}`"
+                        )));
+                    };
+                    let Some(live_provider) = st.oidc_providers.get(provider_id).cloned() else {
+                        return Err(CiSigningError::NotFound(format!(
+                            "OIDC provider `{provider_id}`"
+                        )));
+                    };
+                    if !live_provider.enabled
+                        || live_provider.issuer != provider.issuer
+                        || live_provider.audience != provider.audience
+                        || live_provider.jwks_uri != provider.jwks_uri
+                        || live_provider.inline_jwks != provider.inline_jwks
+                    {
+                        return Err(CiSigningError::Identity(CiIdentityError::InvalidProvider(
+                            format!("OIDC provider `{provider_id}` is no longer active or changed"),
+                        )));
+                    }
+                    let mappings: Vec<ClaimMappingRule> =
+                        st.claim_mappings.values().cloned().collect();
+                    (live_provider, mappings)
+                };
+
+                let identity = match match_claim_mapping(
+                    &live_provider,
+                    &mappings,
+                    &claims,
+                    *requested_profile,
+                ) {
+                    Ok(identity) => identity,
+                    Err(err) => {
+                        if let CiIdentityError::RepositoryOrRefRejected {
+                            ref repository,
+                            ref git_ref,
+                            ref reason,
+                        } = err
+                        {
+                            let mut map = self.lock();
+                            let st = map.entry(tenant_id.to_owned()).or_default();
+                            st.push_alert(
+                                CiSigningAlertKind::UnexpectedRepositoryOrBranch,
+                                "high",
+                                product_name,
+                                Some(repository.clone()),
+                                Some(git_ref.clone()),
+                                reason.clone(),
+                                now_secs,
+                            );
+                        }
+                        return Err(CiSigningError::Identity(err));
+                    }
+                };
+                {
+                    let map = self.lock();
+                    let Some(st) = map.get(tenant_id) else {
+                        return Err(CiSigningError::Identity(CiIdentityError::MappingRejected(
+                            format!(
+                                "signing certificate `{}` is not registered",
+                                identity.cert_id
+                            ),
+                        )));
+                    };
+                    validate_identity_cert(st, &identity)?;
+                }
+                Ok(identity)
+            }
+            SubmitBuildAuth::FallbackToken(_) => {
+                self.authenticate_submission(tenant_id, product_name, auth, now_secs)
             }
         }
     }

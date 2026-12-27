@@ -695,7 +695,8 @@ async fn submit_build(
     }
     match state
         .ci_signing
-        .submit_build_signature(&principal.acting_tenant, req, now_secs)
+        .submit_build_signature_async(&principal.acting_tenant, req, now_secs)
+        .await
     {
         Ok(result) => {
             if let Err(resp) = audit_change(

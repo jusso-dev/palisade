@@ -23,8 +23,9 @@ use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
 use crate::mgmt::routes::router;
 
 use super::ci_identity::{
-    CiAuthMethod, CiIdentityError, ClaimMappingRule, FallbackTokenSpec, JwksResolver,
-    MAX_FALLBACK_TOKEN_TTL_SECS, OidcProviderConfig, REQUIRED_FALLBACK_SCOPE, match_claim_mapping,
+    AsyncJwksResolver, CiAuthMethod, CiIdentityError, ClaimMappingRule, FallbackTokenSpec,
+    HttpsJwksResolver, JwksResolver, MAX_FALLBACK_TOKEN_TTL_SECS, OidcProviderConfig,
+    REQUIRED_FALLBACK_SCOPE, match_claim_mapping, root_store_from_os_certs,
     validate_fallback_token, verify_oidc_workload_token,
 };
 use super::provenance::{
@@ -2271,4 +2272,1110 @@ fn provenance_signer_persists_across_restart_and_migrates_legacy_state() {
     );
     assert!(report2.verified, "{report2:?}");
     assert!(report2.provenance_valid, "{report2:?}");
+}
+
+// ============================================================================
+// Live SSRF-guarded OIDC JWKS Discovery (`HttpsJwksResolver`) tests
+// ============================================================================
+
+struct TestRingRng(SystemRandom);
+
+#[derive(Debug)]
+struct TestRingRngErr;
+
+impl std::fmt::Display for TestRingRngErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CSPRNG failure")
+    }
+}
+
+impl std::error::Error for TestRingRngErr {}
+
+impl rand_core::TryRng for TestRingRng {
+    type Error = TestRingRngErr;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        use ring::rand::SecureRandom as _;
+        self.0.fill(dst).map_err(|_| TestRingRngErr)
+    }
+}
+
+impl rand_core::TryCryptoRng for TestRingRng {}
+
+struct TestRsaOidcKey {
+    priv_key: rsa::PrivateKey,
+    jwk: Jwk,
+    kid: String,
+}
+
+impl TestRsaOidcKey {
+    fn generate(kid: &str) -> Self {
+        use rsa::traits::PublicKeyParts as _;
+        let mut rng = TestRingRng(SystemRandom::new());
+        let priv_key = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+        let n = B64URL.encode(priv_key.n().to_be_bytes_trimmed_vartime());
+        let e = B64URL.encode(priv_key.e().to_be_bytes_trimmed_vartime());
+        let jwk = Jwk {
+            kty: "RSA".to_owned(),
+            kid: Some(kid.to_owned()),
+            use_: Some("sig".to_owned()),
+            alg: Some("RS256".to_owned()),
+            n: Some(n),
+            e: Some(e),
+            crv: None,
+            x: None,
+            y: None,
+        };
+        Self {
+            priv_key,
+            jwk,
+            kid: kid.to_owned(),
+        }
+    }
+
+    fn sign_claims(&self, claims: &Value) -> String {
+        use sha2::Digest as _;
+        let header_json = json!({
+            "alg": "RS256",
+            "typ": "JWT",
+            "kid": self.kid,
+        });
+        let h = B64URL.encode(serde_json::to_vec(&header_json).unwrap());
+        let p = B64URL.encode(serde_json::to_vec(claims).unwrap());
+        let signing_input = format!("{h}.{p}");
+        let digest = sha2::Sha256::digest(signing_input.as_bytes());
+        let sig = self
+            .priv_key
+            .sign(rsa::Pkcs1v15Sign::new::<sha2::Sha256>(), &digest)
+            .unwrap();
+        let s = B64URL.encode(&sig);
+        format!("{signing_input}.{s}")
+    }
+}
+
+fn generate_ec_oidc_key(kid: &str) -> (EcdsaKeyPair, Jwk) {
+    let rng = SystemRandom::new();
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let kp = EcdsaKeyPair::from_pkcs8(
+        &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        pkcs8.as_ref(),
+        &rng,
+    )
+    .unwrap();
+    let pub_bytes = kp.public_key().as_ref();
+    let jwk = Jwk {
+        kty: "EC".to_owned(),
+        kid: Some(kid.to_owned()),
+        use_: Some("sig".to_owned()),
+        alg: Some("ES256".to_owned()),
+        n: None,
+        e: None,
+        crv: Some("P-256".to_owned()),
+        x: Some(B64URL.encode(&pub_bytes[1..33])),
+        y: Some(B64URL.encode(&pub_bytes[33..65])),
+    };
+    (kp, jwk)
+}
+
+fn sign_es256_with_kid(kp: &EcdsaKeyPair, kid: &str, claims: &Value) -> String {
+    let header_json = json!({
+        "alg": "ES256",
+        "typ": "JWT",
+        "kid": kid,
+    });
+    let h = B64URL.encode(serde_json::to_vec(&header_json).unwrap());
+    let p = B64URL.encode(serde_json::to_vec(claims).unwrap());
+    let signing_input = format!("{h}.{p}");
+    let rng = SystemRandom::new();
+    let sig = kp.sign(&rng, signing_input.as_bytes()).unwrap();
+    format!("{signing_input}.{}", B64URL.encode(sig.as_ref()))
+}
+
+async fn spawn_loopback_http_oidc<F, Fut>(handler: F) -> std::net::SocketAddr
+where
+    F: Fn(hyper::Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = hyper::Response<http_body_util::Full<hyper::body::Bytes>>>
+        + Send
+        + 'static,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req| {
+                    let h = Arc::clone(&h);
+                    async move { Ok::<_, std::convert::Infallible>(h(req).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn https_jwks_loopback_tls_discovery_es256_and_rs256_cache_and_kid_refresh() {
+    use std::str::FromStr as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use palisade_proto::events::{DnsName, Timestamp};
+    use rustls::ServerConfig;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::TlsAcceptor;
+
+    use crate::notify::channels::tls_client_config;
+    use crate::notify::egress::tests::StaticResolver;
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    let now_secs = jiff::Timestamp::now().as_second();
+    let proto_now = Timestamp::from_unix_micros(now_secs * 1_000_000).unwrap();
+    let host = "oidc.ci.example.test";
+    let pki =
+        crate::enrol::Authority::generate(proto_now, &[DnsName::from_str(host).unwrap()]).unwrap();
+    let chain: Vec<CertificateDer<'static>> = pki
+        .server_chain
+        .iter()
+        .map(|d| CertificateDer::from(d.clone()))
+        .collect();
+    let root_der = CertificateDer::from(pki.authority.root_der().to_vec());
+    let server_tls = ServerConfig::builder_with_provider(Arc::new(crate::tls::provider(
+        crate::config::CryptoProfile::Default,
+    )))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        chain,
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.server_key.expose().to_vec())),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+
+    let (es1_kp, es1_jwk) = generate_ec_oidc_key("es-1");
+    let (es2_kp, es2_jwk) = generate_ec_oidc_key("es-2");
+    let (es3_kp, es3_jwk) = generate_ec_oidc_key("es-3");
+    let rs1 = TestRsaOidcKey::generate("rs-1");
+
+    let live_jwks = Arc::new(std::sync::Mutex::new(Jwks {
+        keys: vec![es1_jwk.clone(), rs1.jwk.clone()],
+    }));
+    let discovery_hits = Arc::new(AtomicUsize::new(0));
+    let jwks_hits = Arc::new(AtomicUsize::new(0));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("https://{host}:{}", addr.port());
+    let jwks_uri = format!("{issuer}/keys/jwks.json");
+
+    let issuer_srv = issuer.clone();
+    let jwks_uri_srv = jwks_uri.clone();
+    let live_jwks_srv = Arc::clone(&live_jwks);
+    let disc_srv = Arc::clone(&discovery_hits);
+    let jwks_srv = Arc::clone(&jwks_hits);
+
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let issuer = issuer_srv.clone();
+            let jwks_uri = jwks_uri_srv.clone();
+            let jwks_state = Arc::clone(&live_jwks_srv);
+            let disc_cnt = Arc::clone(&disc_srv);
+            let jwks_cnt = Arc::clone(&jwks_srv);
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let issuer = issuer.clone();
+                        let jwks_uri = jwks_uri.clone();
+                        let jwks_state = Arc::clone(&jwks_state);
+                        let disc_cnt = Arc::clone(&disc_cnt);
+                        let jwks_cnt = Arc::clone(&jwks_cnt);
+                        async move {
+                            let resp = match req.uri().path() {
+                                "/.well-known/openid-configuration" => {
+                                    disc_cnt.fetch_add(1, Ordering::SeqCst);
+                                    let body = serde_json::to_vec(&json!({
+                                        "issuer": issuer,
+                                        "jwks_uri": jwks_uri,
+                                    }))
+                                    .unwrap();
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .header(hyper::header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap()
+                                }
+                                "/keys/jwks.json" => {
+                                    jwks_cnt.fetch_add(1, Ordering::SeqCst);
+                                    let body =
+                                        serde_json::to_vec(&*jwks_state.lock().unwrap()).unwrap();
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .header(hyper::header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap()
+                                }
+                                _ => hyper::Response::builder()
+                                    .status(404)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+
+    let client_tls = tls_client_config(false, &[root_der]).unwrap();
+    let resolver = Arc::new(
+        HttpsJwksResolver::new()
+            .with_ssrf_policy(SsrfPolicy {
+                allow_hosts: vec![host.to_owned()],
+                allow_cidrs: Vec::new(),
+            })
+            .with_resolver(Arc::new(StaticResolver::with(&[(host, "127.0.0.1")])))
+            .with_tls_config(client_tls)
+            .with_cache_policy(900, 60, 16),
+    );
+
+    let store = CiSigningStore::production().with_async_jwks_resolver(Arc::clone(&resolver) as _);
+    let tenant = "tenant-live-oidc";
+
+    store
+        .upsert_signing_cert(
+            tenant,
+            BuildSigningCert {
+                cert_id: "cert-release".to_owned(),
+                profile: CertProfile::Release,
+                issuer_cn: "Palisade Internal Build CA".to_owned(),
+                publisher_cn: "Palisade Release Signer".to_owned(),
+                root_tbs_sha256: TEST_ROOT_TBS.to_owned(),
+                leaf_thumbprint_sha256: None,
+            },
+        )
+        .unwrap();
+
+    // Register provider with NO inline_jwks and NO explicit jwks_uri -> forces OIDC discovery!
+    store
+        .upsert_oidc_provider(
+            tenant,
+            OidcProviderConfig {
+                id: "live-ci".to_owned(),
+                name: "Live TLS OIDC".to_owned(),
+                issuer: issuer.clone(),
+                audience: "palisade-signing".to_owned(),
+                jwks_uri: None,
+                inline_jwks: None,
+                enabled: true,
+            },
+        )
+        .unwrap();
+
+    store
+        .upsert_claim_mapping(
+            tenant,
+            ClaimMappingRule {
+                id: "map-release".to_owned(),
+                provider_id: "live-ci".to_owned(),
+                cert_profile: CertProfile::Release,
+                cert_id: "cert-release".to_owned(),
+                target_ring: "ring:canary".to_owned(),
+                allowed_repositories: vec!["acme/app".to_owned()],
+                allowed_refs: vec!["refs/heads/main".to_owned()],
+                allowed_workflows: vec![],
+                allowed_environments: vec![],
+                allowed_actors: vec![],
+                require_run_id: true,
+            },
+        )
+        .unwrap();
+
+    let make_claims = |run_id: &str, t: i64| {
+        json!({
+            "iss": issuer,
+            "sub": "repo:acme/app:ref:refs/heads/main",
+            "aud": "palisade-signing",
+            "repository": "acme/app",
+            "ref": "refs/heads/main",
+            "workflow": "release.yml",
+            "run_id": run_id,
+            "iat": t - 5,
+            "exp": t + 300,
+        })
+    };
+
+    let make_req = |token: String, ver: BuildVersion, hash: &str| SubmitBuildRequest {
+        auth: SubmitBuildAuth::Oidc {
+            provider_id: "live-ci".to_owned(),
+            token,
+            requested_profile: Some(CertProfile::Release),
+        },
+        product_name: "Acme App".to_owned(),
+        version: ver,
+        artefacts: vec![ArtefactVersionResource {
+            name: "app.exe".to_owned(),
+            sha256: hash.to_owned(),
+            product_name: "Acme App".to_owned(),
+            file_version: ver,
+        }],
+        inputs: vec![],
+        commit_sha: None,
+        transparency_log_hook: None,
+    };
+
+    // 1. ES256 build triggers OIDC discovery + JWKS fetch once.
+    let es1_tok = sign_es256_with_kid(&es1_kp, "es-1", &make_claims("run-es1", now_secs));
+    let res1 = store
+        .submit_build_signature_async(
+            tenant,
+            make_req(es1_tok, BuildVersion::new(1, 0, 0, 0), ARTEFACT_HASH_1),
+            now_secs,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res1.job.auth_method, CiAuthMethod::OidcWorkloadIdentity);
+    assert_eq!(discovery_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(jwks_hits.load(Ordering::SeqCst), 1);
+
+    // 2. RS256 build hits the cached JWKS with ZERO additional HTTP fetches!
+    let rs1_tok = rs1.sign_claims(&make_claims("run-rs1", now_secs + 5));
+    let res2 = store
+        .submit_build_signature_async(
+            tenant,
+            make_req(rs1_tok, BuildVersion::new(1, 1, 0, 0), ARTEFACT_HASH_2),
+            now_secs + 5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.job.auth_method, CiAuthMethod::OidcWorkloadIdentity);
+    assert_eq!(discovery_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(jwks_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Key rotation (`es-2` added on server): first kid-miss triggers 1 refresh and succeeds.
+    live_jwks.lock().unwrap().keys.push(es2_jwk.clone());
+    let es2_tok = sign_es256_with_kid(&es2_kp, "es-2", &make_claims("run-es2", now_secs + 10));
+    store
+        .submit_build_signature_async(
+            tenant,
+            make_req(es2_tok, BuildVersion::new(1, 2, 0, 0), ARTEFACT_HASH_3),
+            now_secs + 10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(discovery_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(jwks_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Cooldown DoS protection: 5 attacker tokens with bogus unknown `kid`s within
+    //    60s cooldown fail cleanly with ZERO outbound refresh requests!
+    for i in 0..5 {
+        let bogus_tok = sign_es256_with_kid(
+            &es3_kp,
+            &format!("attacker-unknown-{i}"),
+            &make_claims("run-bogus", now_secs + 20),
+        );
+        let err = store
+            .submit_build_signature_async(
+                tenant,
+                make_req(bogus_tok, BuildVersion::new(1, 3, 0, 0), DEV_ARTEFACT_HASH),
+                now_secs + 20,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CiSigningError::Identity(CiIdentityError::InvalidToken(_))
+        ));
+    }
+    assert_eq!(
+        discovery_hits.load(Ordering::SeqCst),
+        2,
+        "unknown kid probes within cooldown must not trigger outbound discovery"
+    );
+    assert_eq!(
+        jwks_hits.load(Ordering::SeqCst),
+        2,
+        "unknown kid probes within cooldown must not trigger outbound JWKS fetch"
+    );
+
+    // 5. After cooldown elapses (now + 75 >= now + 10 + 60), key rotation to `es-3` refreshes & succeeds!
+    live_jwks.lock().unwrap().keys.push(es3_jwk.clone());
+    let es3_tok = sign_es256_with_kid(&es3_kp, "es-3", &make_claims("run-es3", now_secs + 75));
+    store
+        .submit_build_signature_async(
+            tenant,
+            make_req(es3_tok, BuildVersion::new(1, 4, 0, 0), DEV_ARTEFACT_HASH),
+            now_secs + 75,
+        )
+        .await
+        .unwrap();
+    assert_eq!(discovery_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(jwks_hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn https_jwks_ssrf_blocks_issuer_and_discovered_jwks_uri_and_dns_rebinding() {
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+
+    use crate::notify::egress::tests::StaticResolver;
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    let dns = Arc::new(StaticResolver::with(&[
+        ("rebind-meta.example.org", "169.254.169.254"),
+        ("rebind-rfc1918.example.org", "10.0.0.5"),
+        ("rebind-loopback.example.org", "127.0.0.1"),
+    ]));
+    let prod_resolver = HttpsJwksResolver::new().with_resolver(Arc::clone(&dns) as _);
+
+    for bad_issuer in [
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://10.0.0.1",
+        "https://192.168.1.5",
+        "https://169.254.169.254",
+        "https://[fd00:ec2::254]",
+        "https://localhost",
+        "https://oidc.internal",
+        "https://oidc.local",
+        "https://rebind-meta.example.org",
+        "https://rebind-rfc1918.example.org",
+        "https://rebind-loopback.example.org",
+        "http://oidc.example.org",
+    ] {
+        let provider = OidcProviderConfig {
+            id: "bad".to_owned(),
+            name: "Bad".to_owned(),
+            issuer: bad_issuer.to_owned(),
+            audience: "palisade".to_owned(),
+            jwks_uri: None,
+            inline_jwks: None,
+            enabled: true,
+        };
+        let err = prod_resolver
+            .resolve_async(&provider, None, false, 1_770_000_000)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CiIdentityError::JwksUnavailable(_)),
+            "expected SSRF/scheme block for issuer {bad_issuer}, got {err:?}"
+        );
+    }
+
+    // Production store save-time SSRF validation rejects private/metadata issuers.
+    let prod_store = CiSigningStore::production();
+    assert!(matches!(
+        prod_store.upsert_oidc_provider(
+            "t1",
+            OidcProviderConfig {
+                id: "meta".to_owned(),
+                name: "Metadata".to_owned(),
+                issuer: "https://169.254.169.254".to_owned(),
+                audience: "palisade".to_owned(),
+                jwks_uri: None,
+                inline_jwks: None,
+                enabled: true,
+            },
+        ),
+        Err(CiSigningError::Identity(CiIdentityError::InvalidProvider(
+            _
+        )))
+    ));
+
+    // Discovery document returning an SSRF metadata `jwks_uri` or mismatched `issuer` must be refused!
+    let disc_addr = spawn_loopback_http_oidc(|req| async move {
+        let body = match req.uri().path() {
+            "/meta/.well-known/openid-configuration" => json!({
+                "issuer": format!("http://{}/meta", req.headers().get("host").unwrap().to_str().unwrap()),
+                "jwks_uri": "https://169.254.169.254/latest/meta-data/",
+            }),
+            "/rebind/.well-known/openid-configuration" => json!({
+                "issuer": format!("http://{}/rebind", req.headers().get("host").unwrap().to_str().unwrap()),
+                "jwks_uri": "https://rebind-rfc1918.example.org/jwks.json",
+            }),
+            "/wrong-iss/.well-known/openid-configuration" => json!({
+                "issuer": "https://other-issuer.example.org",
+                "jwks_uri": "https://other-issuer.example.org/jwks.json",
+            }),
+            _ => json!({}),
+        };
+        hyper::Response::builder()
+            .status(200)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap()
+    })
+    .await;
+
+    let loopback_resolver = HttpsJwksResolver::new()
+        .with_ssrf_policy(SsrfPolicy {
+            allow_cidrs: vec!["127.0.0.1/32".to_owned()],
+            allow_hosts: Vec::new(),
+        })
+        .with_resolver(dns)
+        .with_allow_http_for_tests(true);
+
+    for path in ["/meta", "/rebind", "/wrong-iss"] {
+        let provider = OidcProviderConfig {
+            id: "disc-test".to_owned(),
+            name: "Disc".to_owned(),
+            issuer: format!("http://{disc_addr}{path}"),
+            audience: "palisade".to_owned(),
+            jwks_uri: None,
+            inline_jwks: None,
+            enabled: true,
+        };
+        let err = loopback_resolver
+            .resolve_async(&provider, None, false, 1_770_000_000)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CiIdentityError::JwksUnavailable(_)),
+            "expected rejection for discovery path {path}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn https_jwks_rejects_redirects_oversized_timeout_empty_too_many_keys_and_bounds_cache() {
+    use std::net::IpAddr;
+    use std::time::Duration;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use rustls::pki_types::CertificateDer;
+
+    use crate::notify::BoxFuture;
+    use crate::notify::egress::Resolver;
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    let loopback_client = || {
+        HttpsJwksResolver::new()
+            .with_ssrf_policy(SsrfPolicy {
+                allow_cidrs: vec!["127.0.0.1/32".to_owned()],
+                allow_hosts: Vec::new(),
+            })
+            .with_allow_http_for_tests(true)
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
+    };
+
+    let make_direct_provider = |jwks_url: String| OidcProviderConfig {
+        id: "p".to_owned(),
+        name: "P".to_owned(),
+        issuer: jwks_url.clone(),
+        audience: "palisade".to_owned(),
+        jwks_uri: Some(jwks_url),
+        inline_jwks: None,
+        enabled: true,
+    };
+
+    // 1. Redirect refused
+    let addr_302 = spawn_loopback_http_oidc(|_req| async {
+        hyper::Response::builder()
+            .status(302)
+            .header(hyper::header::LOCATION, "https://169.254.169.254/latest")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .resolve_async(&make_direct_provider(format!("http://{addr_302}/jwks")), None, false, 100)
+            .await,
+        Err(CiIdentityError::JwksUnavailable(m)) if m.contains("redirect")
+    ));
+
+    // 2a. Oversized Content-Length
+    let addr_big = spawn_loopback_http_oidc(|_req| async {
+        hyper::Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(vec![b' '; 4096])))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .with_max_response_bytes(1024)
+            .resolve_async(&make_direct_provider(format!("http://{addr_big}/jwks")), None, false, 100)
+            .await,
+        Err(CiIdentityError::JwksUnavailable(m)) if m.contains("limit")
+    ));
+
+    // 2b. Oversized chunked streaming body (no Content-Length)
+    let chunked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        if let Ok((mut s, _)) = chunked_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let chunk = vec![b'A'; 2048];
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                chunk.len()
+            );
+            let _ = s.write_all(header.as_bytes()).await;
+            let _ = s.write_all(&chunk).await;
+            let _ = s.write_all(b"\r\n0\r\n\r\n").await;
+        }
+    });
+    assert!(matches!(
+        loopback_client()
+            .with_max_response_bytes(1024)
+            .resolve_async(
+                &make_direct_provider(format!("http://{chunked_addr}/jwks")),
+                None,
+                false,
+                100,
+            )
+            .await,
+        Err(CiIdentityError::JwksUnavailable(m)) if m.contains("limit")
+    ));
+
+    // 3a. HTTP response timeout
+    let addr_slow = spawn_loopback_http_oidc(|_req| async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        hyper::Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .with_timeouts(Duration::from_millis(80), Duration::from_millis(80))
+            .resolve_async(&make_direct_provider(format!("http://{addr_slow}/jwks")), None, false, 100)
+            .await,
+        Err(CiIdentityError::JwksUnavailable(m)) if m.contains("timed out")
+    ));
+
+    // 3b. Slow DNS bounded by total_timeout
+    struct SlowDns;
+    impl Resolver for SlowDns {
+        fn lookup<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, std::io::Result<Vec<IpAddr>>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            })
+        }
+    }
+    let slow_dns_client = HttpsJwksResolver::new()
+        .with_resolver(Arc::new(SlowDns))
+        .with_timeouts(Duration::from_millis(80), Duration::from_millis(80));
+    assert!(matches!(
+        slow_dns_client
+            .resolve_async(
+                &make_direct_provider("https://slow.example.org/jwks".to_owned()),
+                None,
+                false,
+                100,
+            )
+            .await,
+        Err(CiIdentityError::JwksUnavailable(m)) if m.contains("timed out")
+    ));
+
+    // 4. Empty JWKS and > max_keys_per_issuer rejected
+    let (_, jwk1) = generate_ec_oidc_key("k1");
+    let (_, jwk2) = generate_ec_oidc_key("k2");
+    let (_, jwk3) = generate_ec_oidc_key("k3");
+    let jwks_three = serde_json::to_vec(&Jwks {
+        keys: vec![jwk1.clone(), jwk2, jwk3],
+    })
+    .unwrap();
+    let jwks_one = serde_json::to_vec(&Jwks { keys: vec![jwk1] }).unwrap();
+
+    let jwks_three_srv = jwks_three.clone();
+    let jwks_one_srv = jwks_one.clone();
+    let addr_jwks = spawn_loopback_http_oidc(move |req| {
+        let three = jwks_three_srv.clone();
+        let one = jwks_one_srv.clone();
+        async move {
+            let body = match req.uri().path() {
+                "/empty" => b"{\"keys\":[]}".to_vec(),
+                "/three" => three,
+                _ => one,
+            };
+            hyper::Response::builder()
+                .status(200)
+                .header(hyper::header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    assert!(matches!(
+        loopback_client()
+            .resolve_async(
+                &make_direct_provider(format!("http://{addr_jwks}/empty")),
+                None,
+                false,
+                100,
+            )
+            .await,
+        Err(CiIdentityError::JwksUnavailable(m)) if m.contains("empty")
+    ));
+    assert!(matches!(
+        loopback_client()
+            .with_max_keys_per_issuer(2)
+            .resolve_async(
+                &make_direct_provider(format!("http://{addr_jwks}/three")),
+                None,
+                false,
+                100,
+            )
+            .await,
+        Err(CiIdentityError::JwksUnavailable(m)) if m.contains("exceeds maximum")
+    ));
+
+    // 5. Bounded per-issuer cache evicts oldest when exceeding max_cached_issuers.
+    let bounded = loopback_client().with_cache_policy(900, 60, 2);
+    for (idx, t) in [(1, 100), (2, 110), (3, 120)] {
+        bounded
+            .resolve_async(
+                &make_direct_provider(format!("http://{addr_jwks}/iss-{idx}")),
+                None,
+                false,
+                t,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(bounded.cached_issuer_count(), 2);
+
+    // 6. Malformed OS certs are skipped rather than poisoning TLS RootCertStore init.
+    let bad_cert = CertificateDer::from(vec![0xff, 0x00, 0xde, 0xad]);
+    let valid_root = crate::notify::channels::test_mock::ca_der();
+    let store = root_store_from_os_certs([bad_cert, valid_root]);
+    assert_eq!(store.len(), 1);
+}
+
+#[tokio::test]
+async fn https_jwks_rejects_https_to_http_discovery_downgrade_issuer_whitespace_query_and_mid_flight_rotation()
+ {
+    use std::str::FromStr as _;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use palisade_proto::events::{DnsName, Timestamp};
+    use rustls::ServerConfig;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::TlsAcceptor;
+
+    use crate::notify::channels::tls_client_config;
+    use crate::notify::egress::tests::StaticResolver;
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    // 1. Issuer whitespace and query components are refused at both save-time and fetch-time.
+    let prod_store = CiSigningStore::production();
+    let prod_resolver = HttpsJwksResolver::new();
+    for bad_issuer in [
+        "https://oidc.example.org ",
+        " https://oidc.example.org",
+        "https://oidc.example.org?foo=bar",
+        "https://oidc.example.org/tenant?x=1",
+    ] {
+        let prov = OidcProviderConfig {
+            id: "bad-iss".to_owned(),
+            name: "Bad Issuer".to_owned(),
+            issuer: bad_issuer.to_owned(),
+            audience: "palisade".to_owned(),
+            jwks_uri: None,
+            inline_jwks: None,
+            enabled: true,
+        };
+        assert!(
+            matches!(
+                prod_store.upsert_oidc_provider("t1", prov.clone()),
+                Err(CiSigningError::Identity(CiIdentityError::InvalidProvider(
+                    _
+                )))
+            ),
+            "expected save-time rejection for `{bad_issuer}`"
+        );
+        assert!(
+            matches!(
+                prod_resolver
+                    .resolve_async(&prov, None, false, 1_770_000_000)
+                    .await,
+                Err(CiIdentityError::JwksUnavailable(_))
+            ),
+            "expected fetch-time rejection for `{bad_issuer}`"
+        );
+    }
+
+    // 2. HTTPS discovery endpoint (production `allow_http = false`) returning an
+    //    `http://` jwks_uri downgrade MUST be rejected.
+    let now_secs = jiff::Timestamp::now().as_second();
+    let proto_now = Timestamp::from_unix_micros(now_secs * 1_000_000).unwrap();
+    let host = "oidc.ci.example.test";
+    let pki =
+        crate::enrol::Authority::generate(proto_now, &[DnsName::from_str(host).unwrap()]).unwrap();
+    let chain: Vec<CertificateDer<'static>> = pki
+        .server_chain
+        .iter()
+        .map(|d| CertificateDer::from(d.clone()))
+        .collect();
+    let root_der = CertificateDer::from(pki.authority.root_der().to_vec());
+    let server_tls = ServerConfig::builder_with_provider(Arc::new(crate::tls::provider(
+        crate::config::CryptoProfile::Default,
+    )))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        chain,
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.server_key.expose().to_vec())),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("https://{host}:{}", addr.port());
+    let issuer_srv = issuer.clone();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await
+            && let Ok(tls) = acceptor.accept(tcp).await
+        {
+            let svc = hyper::service::service_fn(move |_req| {
+                let iss = issuer_srv.clone();
+                async move {
+                    let body = serde_json::to_vec(&json!({
+                        "issuer": iss,
+                        "jwks_uri": "http://oidc.ci.example.test/jwks.json",
+                    }))
+                    .unwrap();
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(200)
+                            .header(hyper::header::CONTENT_TYPE, "application/json")
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                .await;
+        }
+    });
+
+    // Note: `allow_http` stays `false` (production HTTPS-only)!
+    let https_only_resolver = HttpsJwksResolver::new()
+        .with_ssrf_policy(SsrfPolicy {
+            allow_hosts: vec![host.to_owned()],
+            allow_cidrs: Vec::new(),
+        })
+        .with_resolver(Arc::new(StaticResolver::with(&[(host, "127.0.0.1")])))
+        .with_tls_config(tls_client_config(false, &[root_der]).unwrap());
+
+    let err = https_only_resolver
+        .resolve_async(
+            &OidcProviderConfig {
+                id: "downgrade".to_owned(),
+                name: "Downgrade".to_owned(),
+                issuer,
+                audience: "palisade".to_owned(),
+                jwks_uri: None,
+                inline_jwks: None,
+                enabled: true,
+            },
+            None,
+            false,
+            now_secs,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CiIdentityError::JwksUnavailable(ref m) if m.contains("https")),
+        "expected HTTPS-only rejection for discovered http:// jwks_uri, got {err:?}"
+    );
+
+    // 3. Mid-flight `jwks_uri` rotation while `submit_build_signature_async` awaits
+    //    the old JWKS source MUST fail closed with `InvalidProvider`.
+    struct PausingResolver {
+        jwks: Jwks,
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+    impl AsyncJwksResolver for PausingResolver {
+        fn resolve_async<'a>(
+            &'a self,
+            _provider: &'a OidcProviderConfig,
+            _required_kid: Option<&'a str>,
+            _force_refresh: bool,
+            _now_secs: i64,
+        ) -> crate::notify::BoxFuture<'a, Result<Jwks, CiIdentityError>> {
+            Box::pin(async move {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().await.take() {
+                    let _ = rx.await;
+                }
+                Ok(self.jwks.clone())
+            })
+        }
+    }
+
+    let tenant = "tenant-toctou-jwks";
+    let (kp2, jwk2) = generate_ec_oidc_key("k-flight");
+    let (e_tx, e_rx) = tokio::sync::oneshot::channel::<()>();
+    let (r_tx, r_rx) = tokio::sync::oneshot::channel::<()>();
+    let pausing_store = Arc::new(
+        CiSigningStore::production().with_async_jwks_resolver(Arc::new(PausingResolver {
+            jwks: Jwks { keys: vec![jwk2] },
+            entered: std::sync::Mutex::new(Some(e_tx)),
+            release: tokio::sync::Mutex::new(Some(r_rx)),
+        })),
+    );
+    pausing_store
+        .upsert_signing_cert(
+            tenant,
+            BuildSigningCert {
+                cert_id: "cert-release".to_owned(),
+                profile: CertProfile::Release,
+                issuer_cn: "Palisade Internal Build CA".to_owned(),
+                publisher_cn: "Palisade Release Signer".to_owned(),
+                root_tbs_sha256: TEST_ROOT_TBS.to_owned(),
+                leaf_thumbprint_sha256: None,
+            },
+        )
+        .unwrap();
+    pausing_store
+        .upsert_oidc_provider(
+            tenant,
+            OidcProviderConfig {
+                id: "flight-ci".to_owned(),
+                name: "Flight CI".to_owned(),
+                issuer: "https://oidc.ci.example.test".to_owned(),
+                audience: "palisade-signing".to_owned(),
+                jwks_uri: Some("https://oidc.ci.example.test/jwks-v1".to_owned()),
+                inline_jwks: None,
+                enabled: true,
+            },
+        )
+        .unwrap();
+    pausing_store
+        .upsert_claim_mapping(
+            tenant,
+            ClaimMappingRule {
+                id: "map-flight".to_owned(),
+                provider_id: "flight-ci".to_owned(),
+                cert_profile: CertProfile::Release,
+                cert_id: "cert-release".to_owned(),
+                target_ring: "ring:canary".to_owned(),
+                allowed_repositories: vec!["acme/app".to_owned()],
+                allowed_refs: vec!["refs/heads/main".to_owned()],
+                allowed_workflows: vec![],
+                allowed_environments: vec![],
+                allowed_actors: vec![],
+                require_run_id: true,
+            },
+        )
+        .unwrap();
+
+    let tok = sign_es256_with_kid(
+        &kp2,
+        "k-flight",
+        &json!({
+            "iss": "https://oidc.ci.example.test",
+            "sub": "repo:acme/app:ref:refs/heads/main",
+            "aud": "palisade-signing",
+            "repository": "acme/app",
+            "ref": "refs/heads/main",
+            "workflow": "release.yml",
+            "run_id": "run-flight",
+            "iat": now_secs - 5,
+            "exp": now_secs + 300,
+        }),
+    );
+    let task_store = Arc::clone(&pausing_store);
+    let ver = BuildVersion::new(2, 0, 0, 0);
+    let handle = tokio::spawn(async move {
+        task_store
+            .submit_build_signature_async(
+                tenant,
+                SubmitBuildRequest {
+                    auth: SubmitBuildAuth::Oidc {
+                        provider_id: "flight-ci".to_owned(),
+                        token: tok,
+                        requested_profile: Some(CertProfile::Release),
+                    },
+                    product_name: "Acme App".to_owned(),
+                    version: ver,
+                    artefacts: vec![ArtefactVersionResource {
+                        name: "app.exe".to_owned(),
+                        sha256: ARTEFACT_HASH_1.to_owned(),
+                        product_name: "Acme App".to_owned(),
+                        file_version: ver,
+                    }],
+                    inputs: vec![],
+                    commit_sha: None,
+                    transparency_log_hook: None,
+                },
+                now_secs,
+            )
+            .await
+    });
+
+    // Wait until resolver is mid-flight, then rotate `jwks_uri` to revoke the old key source.
+    e_rx.await.unwrap();
+    pausing_store
+        .upsert_oidc_provider(
+            tenant,
+            OidcProviderConfig {
+                id: "flight-ci".to_owned(),
+                name: "Flight CI".to_owned(),
+                issuer: "https://oidc.ci.example.test".to_owned(),
+                audience: "palisade-signing".to_owned(),
+                jwks_uri: Some("https://oidc.ci.example.test/jwks-v2".to_owned()),
+                inline_jwks: None,
+                enabled: true,
+            },
+        )
+        .unwrap();
+    let _ = r_tx.send(());
+
+    let res = handle.await.unwrap();
+    assert!(
+        matches!(
+            res,
+            Err(CiSigningError::Identity(CiIdentityError::InvalidProvider(
+                _
+            )))
+        ),
+        "expected InvalidProvider when jwks_uri rotates mid-flight, got {res:?}"
+    );
 }

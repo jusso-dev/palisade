@@ -25,10 +25,13 @@ pub mod routes;
 mod tests;
 
 pub use ci_identity::{
-    AuthenticatedCiIdentity, CiAuthMethod, CiIdentityError, ClaimMappingRule, FallbackTokenSpec,
-    InlineJwksResolver, JwksResolver, LintWarning, MAX_FALLBACK_TOKEN_TTL_SECS, OidcProviderConfig,
-    REQUIRED_FALLBACK_SCOPE, WorkloadClaims, match_claim_mapping, validate_fallback_token,
-    verify_oidc_workload_token,
+    AsyncJwksResolver, AuthenticatedCiIdentity, CiAuthMethod, CiIdentityError, ClaimMappingRule,
+    DEFAULT_JWKS_CACHE_TTL_SECS, DEFAULT_JWKS_CONNECT_TIMEOUT, DEFAULT_JWKS_REFRESH_COOLDOWN_SECS,
+    DEFAULT_JWKS_TOTAL_TIMEOUT, FallbackTokenSpec, HttpsJwksResolver, InlineJwksResolver,
+    JWKS_USER_AGENT, JwksResolver, LintWarning, MAX_CACHED_ISSUERS, MAX_FALLBACK_TOKEN_TTL_SECS,
+    MAX_JWKS_KEYS_PER_ISSUER, MAX_OIDC_RESPONSE_BYTES, OidcProviderConfig, REQUIRED_FALLBACK_SCOPE,
+    SyncJwksAdapter, WorkloadClaims, match_claim_mapping, validate_fallback_token,
+    validate_oidc_issuer_url, validate_oidc_url, verify_oidc_workload_token,
 };
 pub use provenance::{
     ArtefactVersionResource, IN_TOTO_STATEMENT_TYPE, ProvenanceError, ProvenanceInput,
