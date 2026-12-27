@@ -3,19 +3,21 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::str::FromStr as _;
 use std::sync::{Arc, Mutex};
 
 use palisade_core::platform::Clock;
+use palisade_fileid::fsctx::Sid;
 use palisade_policy::brokered_access::{
     DEFAULT_DACL_TTL_SECONDS, PromptConfig, ServiceBinaryInfo, ServiceConfigField,
     ServiceControlAction, ServiceControlDecision, ServiceControlPolicy, ServiceControlRequest,
     ServiceControlVerdict, ServiceDecisionReason, ServiceDeliveryMode, SupportToken,
-    evaluate_service_control, events,
+    evaluate_service_control, events, is_builtin_protected_service,
 };
 use palisade_policy::sysctl::ServiceOperation;
 use palisade_proto::events::Outcome;
@@ -342,6 +344,9 @@ pub struct NewDaclGrant {
 pub struct DaclRollbackJournal {
     path: Option<PathBuf>,
     grants: Vec<DaclGrantRecord>,
+    /// Canonical original SDDL captured before any active temporary grants were
+    /// applied to a service (keyed by lowercased service name).
+    baselines: BTreeMap<String, String>,
     next_seq: u64,
 }
 
@@ -379,12 +384,51 @@ impl DaclRollbackJournal {
                 }
             }
         }
+        let mut baselines = BTreeMap::new();
+        for g in &grants {
+            if !g.reverted {
+                baselines
+                    .entry(g.service_name.to_ascii_lowercase())
+                    .or_insert_with(|| g.previous_dacl.clone());
+            }
+        }
         let next_seq = u64::try_from(grants.len()).unwrap_or(0);
         Ok(Self {
             path: Some(path),
             grants,
+            baselines,
             next_seq,
         })
+    }
+
+    /// Returns the canonical baseline DACL recorded for `service_name` while at
+    /// least one temporary grant is active on that service.
+    #[must_use]
+    pub fn baseline_dacl(&self, service_name: &str) -> Option<&str> {
+        let key = service_name.to_ascii_lowercase();
+        self.baselines.get(&key).map(String::as_str).or_else(|| {
+            self.grants
+                .iter()
+                .find(|g| !g.reverted && g.service_name.eq_ignore_ascii_case(service_name))
+                .map(|g| g.previous_dacl.as_str())
+        })
+    }
+
+    /// Returns the distinct user SIDs holding currently active grants for
+    /// `service_name`.
+    #[must_use]
+    pub fn active_sids_for_service(&self, service_name: &str) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut sids = Vec::new();
+        for g in &self.grants {
+            if !g.reverted
+                && g.service_name.eq_ignore_ascii_case(service_name)
+                && seen.insert(g.user_sid.clone())
+            {
+                sids.push(g.user_sid.clone());
+            }
+        }
+        sids
     }
 
     /// Records a new temporary DACL grant prior to modifying the service DACL.
@@ -393,12 +437,18 @@ impl DaclRollbackJournal {
     ///
     /// Returns [`JournalError`] if appending to the persisted journal fails.
     pub fn record_grant(&mut self, grant: NewDaclGrant) -> Result<DaclGrantRecord, JournalError> {
+        let key = grant.service_name.to_ascii_lowercase();
+        let canonical_baseline = self
+            .baselines
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| grant.previous_dacl.clone());
         self.next_seq = self.next_seq.saturating_add(1);
         let rec = DaclGrantRecord {
             grant_id: format!("dacl-{}-{}", grant.granted_at, self.next_seq),
             service_name: grant.service_name,
             user_sid: grant.user_sid,
-            previous_dacl: grant.previous_dacl,
+            previous_dacl: canonical_baseline.clone(),
             temporary_dacl: grant.temporary_dacl,
             rule_id: grant.rule_id,
             granted_at: grant.granted_at,
@@ -406,6 +456,7 @@ impl DaclRollbackJournal {
             reverted: false,
         };
         self.append_line(&rec)?;
+        self.baselines.entry(key).or_insert(canonical_baseline);
         self.grants.push(rec.clone());
         Ok(rec)
     }
@@ -416,12 +467,20 @@ impl DaclRollbackJournal {
     ///
     /// Returns [`JournalError`] if persisting the update fails.
     pub fn mark_reverted(&mut self, grant_id: &str) -> Result<bool, JournalError> {
-        let Some(rec) = self.grants.iter_mut().find(|g| g.grant_id == grant_id) else {
+        let Some(pos) = self.grants.iter().position(|g| g.grant_id == grant_id) else {
             return Ok(false);
         };
-        rec.reverted = true;
-        let snapshot = rec.clone();
+        self.grants[pos].reverted = true;
+        let snapshot = self.grants[pos].clone();
         self.append_line(&snapshot)?;
+        let svc_key = snapshot.service_name.to_ascii_lowercase();
+        if !self
+            .grants
+            .iter()
+            .any(|g| !g.reverted && g.service_name.eq_ignore_ascii_case(&snapshot.service_name))
+        {
+            self.baselines.remove(&svc_key);
+        }
         Ok(true)
     }
 
@@ -431,59 +490,108 @@ impl DaclRollbackJournal {
         self.grants.iter().filter(|g| !g.reverted).collect()
     }
 
-    /// Reverts every active grant whose `expires_at <= now`.
+    /// Reverts every active grant whose `expires_at <= now`, recomputing each
+    /// affected service's DACL from its canonical baseline plus any remaining
+    /// unexpired grants so overlapping grants never leak permissions.
     pub fn revert_expired(&mut self, scm: &dyn ScmBackend, now: i64) -> Vec<RollbackOutcome> {
-        let due: Vec<(String, String, String)> = self
+        let due_ids: BTreeSet<String> = self
             .grants
             .iter()
             .filter(|g| !g.reverted && now >= g.expires_at)
-            .map(|g| {
-                (
-                    g.grant_id.clone(),
-                    g.service_name.clone(),
-                    g.previous_dacl.clone(),
-                )
-            })
+            .map(|g| g.grant_id.clone())
             .collect();
-        self.revert_list(scm, due)
+        self.revert_selected(scm, &due_ids)
     }
 
-    /// Reverts every active grant unconditionally (used on agent shutdown and startup recovery).
+    /// Reverts every active grant unconditionally (used on agent shutdown and
+    /// startup recovery), restoring each service's canonical baseline DACL.
     pub fn revert_all(&mut self, scm: &dyn ScmBackend) -> Vec<RollbackOutcome> {
-        let pending: Vec<(String, String, String)> = self
+        let all_ids: BTreeSet<String> = self
             .grants
             .iter()
             .filter(|g| !g.reverted)
-            .map(|g| {
-                (
-                    g.grant_id.clone(),
-                    g.service_name.clone(),
-                    g.previous_dacl.clone(),
-                )
-            })
+            .map(|g| g.grant_id.clone())
             .collect();
-        self.revert_list(scm, pending)
+        self.revert_selected(scm, &all_ids)
     }
 
-    fn revert_list(
+    fn revert_selected(
         &mut self,
         scm: &dyn ScmBackend,
-        items: Vec<(String, String, String)>,
+        reverting_ids: &BTreeSet<String>,
     ) -> Vec<RollbackOutcome> {
-        let mut outcomes = Vec::with_capacity(items.len());
-        for (grant_id, service_name, previous_dacl) in items {
-            let res = match scm.set_service_dacl(&service_name, &previous_dacl) {
-                Ok(()) => match self.mark_reverted(&grant_id) {
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(e.to_string()),
-                },
-                Err(e) => Err(e.to_string()),
+        if reverting_ids.is_empty() {
+            return Vec::new();
+        }
+        // Group due grants by lowercased service name while preserving order.
+        let mut by_service: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+        for g in &self.grants {
+            if !g.reverted && reverting_ids.contains(&g.grant_id) {
+                let key = g.service_name.to_ascii_lowercase();
+                let entry = by_service
+                    .entry(key)
+                    .or_insert_with(|| (g.service_name.clone(), Vec::new()));
+                entry.1.push(g.grant_id.clone());
+            }
+        }
+
+        let mut outcomes = Vec::with_capacity(reverting_ids.len());
+        for (svc_key, (service_name, grant_ids)) in by_service {
+            let baseline = self
+                .baselines
+                .get(&svc_key)
+                .cloned()
+                .or_else(|| {
+                    self.grants
+                        .iter()
+                        .find(|g| !g.reverted && g.service_name.eq_ignore_ascii_case(&service_name))
+                        .map(|g| g.previous_dacl.clone())
+                })
+                .unwrap_or_default();
+
+            let mut remaining_sids = Vec::new();
+            let mut seen_sids = BTreeSet::new();
+            for g in &self.grants {
+                if !g.reverted
+                    && !reverting_ids.contains(&g.grant_id)
+                    && g.service_name.eq_ignore_ascii_case(&service_name)
+                    && seen_sids.insert(g.user_sid.clone())
+                {
+                    remaining_sids.push(g.user_sid.clone());
+                }
+            }
+
+            let target_dacl = match compose_temp_dacl(&baseline, &remaining_sids) {
+                Ok(dacl) => dacl,
+                Err(err) => {
+                    for grant_id in grant_ids {
+                        outcomes.push(RollbackOutcome {
+                            grant_id,
+                            service_name: service_name.clone(),
+                            result: Err(err.clone()),
+                        });
+                    }
+                    continue;
+                }
             };
-            outcomes.push(RollbackOutcome {
-                grant_id,
-                service_name,
-                result: res,
-            });
+
+            let set_res = scm
+                .set_service_dacl(&service_name, &target_dacl)
+                .map_err(|e| e.to_string());
+            for grant_id in grant_ids {
+                let res = match &set_res {
+                    Ok(()) => match self.mark_reverted(&grant_id) {
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    Err(msg) => Err(msg.clone()),
+                };
+                outcomes.push(RollbackOutcome {
+                    grant_id,
+                    service_name: service_name.clone(),
+                    result: res,
+                });
+            }
         }
         outcomes
     }
@@ -505,10 +613,115 @@ impl DaclRollbackJournal {
     }
 }
 
-/// Constructs a temporary SDDL appending `(A;;RPWP;;;<user_sid>)` to `base_dacl`.
+/// Validates that `user_sid` is a canonical numeric Windows SID
+/// (`S-1-<authority>-<sub1>...`), preventing SDDL injection.
+///
+/// # Errors
+///
+/// Returns an error description if `user_sid` is empty, malformed, contains
+/// whitespace or SDDL control characters, or is non-canonical.
+pub fn validate_windows_sid(user_sid: &str) -> Result<(), String> {
+    if user_sid.is_empty()
+        || user_sid.trim() != user_sid
+        || user_sid.chars().any(|c| {
+            c.is_control() || matches!(c, '(' | ')' | ';' | ':' | ' ' | '\t' | '\r' | '\n')
+        })
+    {
+        return Err(format!("invalid Windows SID: `{user_sid}`"));
+    }
+    let parsed =
+        Sid::from_str(user_sid).map_err(|e| format!("invalid Windows SID `{user_sid}`: {e}"))?;
+    if parsed.to_string() != user_sid {
+        return Err(format!("non-canonical Windows SID: `{user_sid}`"));
+    }
+    Ok(())
+}
+
+fn find_dacl_splice_offset(base_dacl: &str) -> Result<(usize, bool), String> {
+    if base_dacl.chars().any(char::is_control) {
+        return Err("service SDDL contains control characters".to_owned());
+    }
+    let bytes = base_dacl.as_bytes();
+    let mut depth: usize = 0;
+    let mut dacl_start: Option<usize> = None;
+    let mut first_sacl: Option<usize> = None;
+    let mut dacl_end: Option<usize> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth = depth.saturating_add(1),
+            b')' => {
+                if depth == 0 {
+                    return Err("unbalanced closing parenthesis in SDDL".to_owned());
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+            match b {
+                b'D' if dacl_start.is_none() => dacl_start = Some(i),
+                b'S' => {
+                    if first_sacl.is_none() {
+                        first_sacl = Some(i);
+                    }
+                    if dacl_start.is_some() && dacl_end.is_none() {
+                        dacl_end = Some(i);
+                    }
+                }
+                b'O' | b'G' if dacl_start.is_some() && dacl_end.is_none() => {
+                    dacl_end = Some(i);
+                }
+                _ => {}
+            }
+        }
+    }
+    if depth != 0 {
+        return Err("unbalanced opening parenthesis in SDDL".to_owned());
+    }
+    if dacl_start.is_some() {
+        Ok((dacl_end.unwrap_or(base_dacl.len()), true))
+    } else {
+        Ok((first_sacl.unwrap_or(base_dacl.len()), false))
+    }
+}
+
+/// Validates `user_sid` and `base_dacl`, splicing `(A;;RPWP;;;<user_sid>)`
+/// into the SDDL `D:` DACL section strictly before any `S:` SACL section.
+///
+/// # Errors
+///
+/// Returns an error if `user_sid` is not a canonical Windows SID or `base_dacl`
+/// has malformed SDDL structure.
+pub fn try_append_temp_start_stop_ace(base_dacl: &str, user_sid: &str) -> Result<String, String> {
+    validate_windows_sid(user_sid)?;
+    let (splice_at, has_dacl) = find_dacl_splice_offset(base_dacl)?;
+    let ace = format!("(A;;{TEMP_DACL_START_STOP_RIGHTS};;;{user_sid})");
+    let mut out = String::with_capacity(base_dacl.len() + ace.len() + 2);
+    out.push_str(&base_dacl[..splice_at]);
+    if !has_dacl {
+        out.push_str("D:");
+    }
+    out.push_str(&ace);
+    out.push_str(&base_dacl[splice_at..]);
+    Ok(out)
+}
+
+fn compose_temp_dacl(baseline: &str, active_sids: &[String]) -> Result<String, String> {
+    let mut current = baseline.to_owned();
+    for sid in active_sids {
+        current = try_append_temp_start_stop_ace(&current, sid)?;
+    }
+    Ok(current)
+}
+
+/// Constructs a temporary SDDL splicing `(A;;RPWP;;;<user_sid>)` into the
+/// `D:` section of `base_dacl` (before any `S:` SACL). Returns `base_dacl`
+/// unchanged if `user_sid` is not a canonical Windows SID or `base_dacl` is
+/// malformed; prefer [`try_append_temp_start_stop_ace`] when handling errors.
 #[must_use]
 pub fn append_temp_start_stop_ace(base_dacl: &str, user_sid: &str) -> String {
-    format!("{base_dacl}(A;;{TEMP_DACL_START_STOP_RIGHTS};;;{user_sid})")
+    try_append_temp_start_stop_ace(base_dacl, user_sid).unwrap_or_else(|_| base_dacl.to_owned())
 }
 
 /// Request submitted to [`ServiceBroker::execute`].
@@ -762,15 +975,29 @@ impl<C: Clock> ServiceBroker<C> {
                 error: "user_sid is required for temporary DACL delivery mode".to_owned(),
             };
         };
-        let previous_dacl = match self.scm.get_service_dacl(&req.service_name) {
-            Ok(d) => d,
-            Err(e) => {
-                return ServiceBrokerResult::Failed {
-                    error: e.to_string(),
-                };
+        if let Err(err) = validate_windows_sid(&user_sid) {
+            return ServiceBrokerResult::Failed { error: err };
+        }
+        let baseline_dacl = if let Some(existing) = self.journal.baseline_dacl(&req.service_name) {
+            existing.to_owned()
+        } else {
+            match self.scm.get_service_dacl(&req.service_name) {
+                Ok(d) => d,
+                Err(e) => {
+                    return ServiceBrokerResult::Failed {
+                        error: e.to_string(),
+                    };
+                }
             }
         };
-        let temporary_dacl = append_temp_start_stop_ace(&previous_dacl, &user_sid);
+        let mut active_sids = self.journal.active_sids_for_service(&req.service_name);
+        if !active_sids.contains(&user_sid) {
+            active_sids.push(user_sid.clone());
+        }
+        let temporary_dacl = match compose_temp_dacl(&baseline_dacl, &active_sids) {
+            Ok(d) => d,
+            Err(err) => return ServiceBrokerResult::Failed { error: err },
+        };
         let ttl = i64::from(
             decision
                 .dacl_ttl_seconds
@@ -785,7 +1012,7 @@ impl<C: Clock> ServiceBroker<C> {
         let grant = match self.journal.record_grant(NewDaclGrant {
             service_name: req.service_name.clone(),
             user_sid,
-            previous_dacl,
+            previous_dacl: baseline_dacl,
             temporary_dacl: temporary_dacl.clone(),
             rule_id,
             granted_at: now,
@@ -843,8 +1070,11 @@ impl<C: Clock> ServiceBroker<C> {
         self.journal.revert_all(self.scm.as_ref())
     }
 
-    /// Evaluates a native SCM command line (`sc.exe`, `net`, PowerShell service
-    /// cmdlets) and emits `service.control.blocked` if the command is refused.
+    /// Evaluates every native SCM command (`sc.exe`, `net`, PowerShell service
+    /// cmdlets) found on `command_line`, emitting `service.control.blocked` for
+    /// any refused command and failing closed to the most restrictive decision
+    /// across all parsed commands (including `sc sdset` and `sc delete` /
+    /// `Remove-Service`).
     pub fn intercept_native_command(
         &self,
         command_line: &str,
@@ -854,49 +1084,114 @@ impl<C: Clock> ServiceBroker<C> {
         support_tokens: &[SupportToken],
     ) -> Option<ServiceControlDecision> {
         let commands = parse_service_command(command_line);
-        let cmd = commands.into_iter().next()?;
-        let action = map_sysctl_op(cmd.operation)?;
+        if commands.is_empty() {
+            return None;
+        }
         let now = now_utc_secs(&self.clock);
+        let lower_cmd = command_line.to_ascii_lowercase();
+        let has_binpath = lower_cmd.contains("binpath=")
+            || lower_cmd.contains("binpath =")
+            || lower_cmd.contains("-binarypathname");
 
-        let svc_info = self.scm.query_service(&cmd.service).ok();
-        let display_name = svc_info
-            .as_ref()
-            .map_or_else(|| cmd.service.clone(), |s| s.display_name.clone());
-        let binary = svc_info.as_ref().and_then(|s| s.binary.clone());
+        let mut winning: Option<ServiceControlDecision> = None;
 
-        let mut requested_config_fields = Vec::new();
-        if action.is_configure() && command_line.to_ascii_lowercase().contains("binpath=") {
-            requested_config_fields.push(ServiceConfigField::BinPath);
+        for cmd in commands {
+            let (action_label, decision) = match map_sysctl_op(cmd.operation) {
+                Some(action) => {
+                    let svc_info = self.scm.query_service(&cmd.service).ok();
+                    let display_name = svc_info
+                        .as_ref()
+                        .map_or_else(|| cmd.service.clone(), |s| s.display_name.clone());
+                    let binary = svc_info.as_ref().and_then(|s| s.binary.clone());
+
+                    let mut requested_config_fields = Vec::new();
+                    if action.is_configure() && has_binpath {
+                        requested_config_fields.push(ServiceConfigField::BinPath);
+                    }
+
+                    let policy_req = ServiceControlRequest {
+                        service_name: cmd.service.clone(),
+                        display_name,
+                        binary,
+                        action,
+                        requested_config_fields,
+                        caller_is_admin,
+                        user_name: user_name.map(str::to_owned),
+                        user_sid: user_sid.map(str::to_owned),
+                        now,
+                    };
+                    (
+                        action.as_str(),
+                        evaluate_service_control(&self.policy, &policy_req, support_tokens),
+                    )
+                }
+                None => {
+                    // `sc sdset` (ChangeDacl) and `sc delete` / `Remove-Service`
+                    // (Delete) are never permitted through brokered service
+                    // control; fail closed and preserve self-/tenant-protection
+                    // semantics.
+                    let label = match cmd.operation {
+                        ServiceOperation::ChangeDacl => "change_dacl",
+                        ServiceOperation::Delete => "delete",
+                        _ => "unknown",
+                    };
+                    let builtin_protected = is_builtin_protected_service(&cmd.service);
+                    let tenant_protected = !builtin_protected
+                        && self
+                            .policy
+                            .protected_services
+                            .iter()
+                            .any(|pat| wildcard_match_ci(pat, &cmd.service));
+                    let (reason, enforced_for_admins) = if builtin_protected {
+                        (ServiceDecisionReason::SelfProtected, true)
+                    } else if tenant_protected {
+                        (ServiceDecisionReason::TenantProtected, true)
+                    } else {
+                        (ServiceDecisionReason::NoRuleMatched, false)
+                    };
+                    (
+                        label,
+                        ServiceControlDecision {
+                            verdict: ServiceControlVerdict::Block,
+                            reason,
+                            delivery_mode: None,
+                            matched_rule_id: None,
+                            event_kind: events::SERVICE_CONTROL_BLOCKED,
+                            support_token_id: None,
+                            dacl_ttl_seconds: None,
+                            prompt: None,
+                            enforced_for_admins,
+                        },
+                    )
+                }
+            };
+
+            if decision.verdict == ServiceControlVerdict::Block {
+                let evt =
+                    BrokeredEvent::new(events::SERVICE_CONTROL_BLOCKED, Outcome::Blocked, now)
+                        .with("service_name", cmd.service)
+                        .with("action", action_label)
+                        .with("source", "native_scm_command")
+                        .with("reason", reason_str(decision.reason))
+                        .with(
+                            "enforced_for_admins",
+                            decision.enforced_for_admins.to_string(),
+                        )
+                        .with_opt("rule_id", decision.matched_rule_id.clone())
+                        .with_opt("user_name", user_name.map(str::to_owned))
+                        .with_opt("user_sid", user_sid.map(str::to_owned));
+                self.sink.emit(evt);
+            }
+
+            let replace = match &winning {
+                None => true,
+                Some(prev) => decision_severity(&decision) > decision_severity(prev),
+            };
+            if replace {
+                winning = Some(decision);
+            }
         }
-
-        let policy_req = ServiceControlRequest {
-            service_name: cmd.service.clone(),
-            display_name,
-            binary,
-            action,
-            requested_config_fields,
-            caller_is_admin,
-            user_name: user_name.map(str::to_owned),
-            user_sid: user_sid.map(str::to_owned),
-            now,
-        };
-        let decision = evaluate_service_control(&self.policy, &policy_req, support_tokens);
-        if decision.verdict == ServiceControlVerdict::Block {
-            let evt = BrokeredEvent::new(events::SERVICE_CONTROL_BLOCKED, Outcome::Blocked, now)
-                .with("service_name", cmd.service)
-                .with("action", action.as_str())
-                .with("source", "native_scm_command")
-                .with("reason", reason_str(decision.reason))
-                .with(
-                    "enforced_for_admins",
-                    decision.enforced_for_admins.to_string(),
-                )
-                .with_opt("rule_id", decision.matched_rule_id.clone())
-                .with_opt("user_name", user_name.map(str::to_owned))
-                .with_opt("user_sid", user_sid.map(str::to_owned));
-            self.sink.emit(evt);
-        }
-        Some(decision)
+        winning
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -930,6 +1225,60 @@ impl<C: Clock> ServiceBroker<C> {
             .with_opt("user_reason", reason_text.map(str::to_owned));
         self.sink.emit(evt);
     }
+}
+
+/// Iterative ASCII case-insensitive `*`/`?` wildcard match (O(N*M), zero recursion).
+fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern
+        .trim()
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let t: Vec<char> = text
+        .trim()
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+const fn decision_severity(decision: &ServiceControlDecision) -> (u8, u8) {
+    let verdict_rank = match decision.verdict {
+        ServiceControlVerdict::Block => 4,
+        ServiceControlVerdict::Prompt => 3,
+        ServiceControlVerdict::AllowBrokered | ServiceControlVerdict::AllowDacl => 2,
+        ServiceControlVerdict::Passive => 1,
+    };
+    let reason_rank = match decision.reason {
+        ServiceDecisionReason::SelfProtected => 5,
+        ServiceDecisionReason::TenantProtected => 4,
+        ServiceDecisionReason::BinPathForbidden => 3,
+        ServiceDecisionReason::ConfigFieldForbidden => 2,
+        ServiceDecisionReason::RuleMatched => 1,
+        ServiceDecisionReason::SupportTokenOverride | ServiceDecisionReason::NoRuleMatched => 0,
+    };
+    (verdict_rank, reason_rank)
 }
 
 fn map_sysctl_op(op: ServiceOperation) -> Option<ServiceControlAction> {

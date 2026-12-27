@@ -252,9 +252,13 @@ impl UpdatePolicy {
     }
 
     /// Converts signed policy `update.*` settings into runtime [`UpdatePolicy`].
+    ///
+    /// Fails closed (disabling updates via [`Mode::Off`]) if a pinned target
+    /// carries an unparseable `pinned_version` string rather than silently
+    /// falling back to `Target::Latest`.
     #[must_use]
     pub fn from_settings(settings: &UpdateSettings) -> Self {
-        let mode = match settings.mode {
+        let mut mode = match settings.mode {
             UpdateMode::Off => Mode::Off,
             UpdateMode::Manual => Mode::Manual,
             UpdateMode::Auto => Mode::Auto,
@@ -262,7 +266,14 @@ impl UpdatePolicy {
         let target = match &settings.target {
             UpdateTarget::Pinned { pinned_version } => match pinned_version.parse() {
                 Ok(v) => Target::Pinned(v),
-                Err(_) => Target::default(),
+                Err(_) => {
+                    tracing::warn!(
+                        pinned_version = %pinned_version,
+                        "invalid update.pinned_version in policy; failing closed with Mode::Off"
+                    );
+                    mode = Mode::Off;
+                    Target::default()
+                }
             },
             UpdateTarget::Latest {
                 adoption_delay_days,
