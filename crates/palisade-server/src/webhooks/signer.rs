@@ -120,7 +120,10 @@ pub fn verify(
     if candidates.is_empty() {
         return Err(VerifyError::Malformed);
     }
-    if (now_secs - ts).abs() > tolerance_secs {
+    let Ok(max_skew) = u64::try_from(tolerance_secs) else {
+        return Err(VerifyError::Expired);
+    };
+    if now_secs.abs_diff(ts) > max_skew {
         return Err(VerifyError::Expired);
     }
     for secret in secrets {
@@ -179,7 +182,7 @@ impl SigningKeys {
     /// `now_secs + overlap_secs`. A zero overlap drops it at once.
     pub fn rotate(&mut self, next: Secret<String>, now_secs: i64, overlap_secs: i64) {
         let old = std::mem::replace(&mut self.current, Sealed(next));
-        self.previous = (overlap_secs > 0).then(|| (old, now_secs + overlap_secs));
+        self.previous = (overlap_secs > 0).then(|| (old, now_secs.saturating_add(overlap_secs)));
     }
 
     /// When the previous secret stops being used, if a rotation is open.

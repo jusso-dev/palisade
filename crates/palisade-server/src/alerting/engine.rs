@@ -41,6 +41,10 @@ use crate::mgmt::tracked::{TouchMap, key_text};
 pub const MAX_EVENTS_PER_WINDOW: usize = 10_000;
 /// Most evidence event IDs carried by one detection.
 pub const MAX_EVIDENCE: usize = 50;
+/// Maximum seconds an event timestamp may lie ahead of server time (`now_secs`)
+/// before being clamped, preventing a compromised endpoint from poisoning the
+/// tenant-wide watermark.
+pub const MAX_FUTURE_SKEW_SECS: i64 = 300;
 
 /// Threat score decay and thresholds.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -320,8 +324,8 @@ fn in_scope(rule: &CompiledRule, event: &Value) -> bool {
 /// The largest number of entries (or distinct values) in any window of
 /// `width` seconds that contains `t`, over `entries` sorted by time.
 fn best_window(entries: &VecDeque<WindowEntry>, t: i64, width: i64, distinct: bool) -> u64 {
-    let lo = entries.partition_point(|e| e.ts < t - width);
-    let hi = entries.partition_point(|e| e.ts <= t + width);
+    let lo = entries.partition_point(|e| e.ts < t.saturating_sub(width));
+    let hi = entries.partition_point(|e| e.ts <= t.saturating_add(width));
     let slice: Vec<&WindowEntry> = entries.range(lo..hi).collect();
     let mut best = 0_u64;
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
@@ -335,7 +339,7 @@ fn best_window(entries: &VecDeque<WindowEntry>, t: i64, width: i64, distinct: bo
             counts.clear();
         }
         while let Some(e) = slice.get(j) {
-            if e.ts > start.ts + width {
+            if e.ts > start.ts.saturating_add(width) {
                 break;
             }
             if let Some(d) = &e.distinct {
@@ -421,10 +425,11 @@ impl Engine {
     /// The host's threat score and level at `at_secs`.
     #[must_use]
     pub fn threat(&self, host_id: &str, at_secs: i64) -> (f64, ThreatLevel) {
-        let score = self
-            .scores
-            .get(&*key_text(host_id))
-            .map_or(0.0, |s| self.config.threat.decay(s.score, at_secs - s.at));
+        let score = self.scores.get(&*key_text(host_id)).map_or(0.0, |s| {
+            self.config
+                .threat
+                .decay(s.score, at_secs.saturating_sub(s.at))
+        });
         (score, self.config.threat.level(score))
     }
 
@@ -455,20 +460,22 @@ impl Engine {
             return 0.0;
         };
         if ts >= entry.at {
-            entry.score = cfg.decay(entry.score, ts - entry.at) + delta;
+            entry.score = cfg.decay(entry.score, ts.saturating_sub(entry.at)) + delta;
             entry.at = ts;
         } else {
             // A late event adds its contribution as already decayed.
-            entry.score += cfg.decay(delta, entry.at - ts);
+            entry.score += cfg.decay(delta, entry.at.saturating_sub(ts));
         }
         entry.score = entry.score.max(0.0);
         entry.score
     }
 
-    /// Evaluates one event. `now_secs` decides `auto_activate_at`; events
-    /// without a timestamp are taken to happen at `now_secs`.
+    /// Evaluates one event. `now_secs` decides `auto_activate_at` and bounds
+    /// future clock skew (`now_secs + MAX_FUTURE_SKEW_SECS`); events without a
+    /// timestamp are taken to happen at `now_secs`.
     pub fn process(&mut self, event: &Value, now_secs: i64) -> Vec<Detection> {
-        let ts = event_secs(event).unwrap_or(now_secs);
+        let max_ts = now_secs.saturating_add(MAX_FUTURE_SKEW_SECS);
+        let ts = event_secs(event).unwrap_or(now_secs).min(max_ts);
         self.watermark = self.watermark.max(ts);
         let id = event_id(event).unwrap_or_else(|| format!("event@{ts}"));
         let host = field_str(event, &HOST_ID);
@@ -536,7 +543,10 @@ impl Engine {
     ) -> Option<(Option<String>, Vec<String>, u64)> {
         let agg = rule.rule.aggregation.as_ref()?;
         let width = i64::try_from(agg.window.secs()).unwrap_or(i64::MAX);
-        let horizon = self.watermark - width - self.config.late_tolerance_secs;
+        let horizon = self
+            .watermark
+            .saturating_sub(width)
+            .saturating_sub(self.config.late_tolerance_secs.max(0));
         if ts < horizon {
             return None;
         }
@@ -581,7 +591,7 @@ impl Engine {
         let evidence: Vec<String> = window
             .entries
             .iter()
-            .filter(|e| (e.ts - ts).abs() <= width)
+            .filter(|e| e.ts.abs_diff(ts) <= agg.window.secs())
             .rev()
             .take(MAX_EVIDENCE)
             .map(|e| e.id.clone())
@@ -604,7 +614,10 @@ impl Engine {
         let rule_id = &rule.rule.id;
         let at = (rule_id.clone(), key_text(&key).into_owned());
         let states = &mut self.sequences;
-        if states.get(&at).is_some_and(|s| ts - s.started > within) {
+        if states
+            .get(&at)
+            .is_some_and(|s| ts.saturating_sub(s.started) > within)
+        {
             states.remove(&at);
         }
         let first = rule.steps.first()?;
@@ -632,7 +645,8 @@ impl Engine {
             if restart {
                 if !states.contains_key(&at) && is_full(states, rule_id, max_keys) {
                     let wm = self.watermark;
-                    states.retain(|(r, _), s| r != rule_id || wm - s.started <= within);
+                    states
+                        .retain(|(r, _), s| r != rule_id || wm.saturating_sub(s.started) <= within);
                     if is_full(states, rule_id, max_keys) {
                         return None;
                     }
@@ -662,7 +676,10 @@ impl Engine {
             let horizon = rules
                 .get(at.0.as_str())
                 .and_then(|r| r.rule.aggregation.as_ref())
-                .map(|a| wm - i64::try_from(a.window.secs()).unwrap_or(i64::MAX) - late);
+                .map(|a| {
+                    wm.saturating_sub(i64::try_from(a.window.secs()).unwrap_or(i64::MAX))
+                        .saturating_sub(late.max(0))
+                });
             if horizon.is_none_or(|h| w.entries.front().is_none_or(|e| e.ts < h)) {
                 expired.push((at.clone(), horizon));
             }
@@ -686,11 +703,11 @@ impl Engine {
                 .get(rule_id.as_str())
                 .and_then(|r| r.rule.correlation.as_ref())
                 .map(|c| i64::try_from(c.within.secs()).unwrap_or(i64::MAX))
-                .is_some_and(|within| wm - s.started <= within)
+                .is_some_and(|within| wm.saturating_sub(s.started) <= within)
         });
         let cfg = self.config.threat;
         self.scores
-            .retain(|_, s| cfg.decay(s.score, wm - s.at) >= cfg.low / 2.0);
+            .retain(|_, s| cfg.decay(s.score, wm.saturating_sub(s.at)) >= cfg.low / 2.0);
     }
 
     /// Correlation states and window groups currently held.

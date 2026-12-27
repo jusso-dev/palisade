@@ -44,8 +44,12 @@ pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 pub const RATE_LIMIT_PER_MIN: usize = 60;
 /// Largest accepted body.
 pub const MAX_BODY_LEN: usize = 64 * 1024;
-/// Most remembered idempotency keys before expired ones are purged.
-const PURGE_THRESHOLD: usize = 4096;
+/// How long an in-flight claim is held before being treated as abandoned: 2 minutes.
+pub const INFLIGHT_TTL_SECS: i64 = 120;
+/// Most remembered idempotency keys kept per integration.
+pub const MAX_IDEMPOTENCY_KEYS_PER_INTEGRATION: usize = 512;
+/// Most remembered idempotency keys kept across all integrations.
+pub const MAX_IDEMPOTENCY_KEYS: usize = 4096;
 
 /// What a mapped external value means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,7 +249,12 @@ pub fn verify(
             .split_once('=')
             .ok_or(SignatureError::Malformed)?;
         match k {
-            "t" => ts = Some(v.parse::<i64>().map_err(|_| SignatureError::Malformed)?),
+            "t" => {
+                if ts.is_some() {
+                    return Err(SignatureError::Malformed);
+                }
+                ts = Some(v.parse::<i64>().map_err(|_| SignatureError::Malformed)?);
+            }
             "v1" => tags.push(v),
             _ => {}
         }
@@ -294,17 +303,98 @@ pub enum IdempotencyClaim {
     InFlight,
 }
 
+/// Stored value for an idempotency key (`Option<EntryValue>` in storage so
+/// legacy `null` in-flight rows deserialize cleanly and self-heal as expired).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum EntryValue {
+    Completed(StoredResponse),
+    InFlight { in_flight_exp: i64 },
+}
+
+fn entry_is_live(entry: &Option<EntryValue>, now_secs: i64) -> bool {
+    match entry {
+        Some(EntryValue::Completed(r)) => r.exp > now_secs,
+        Some(EntryValue::InFlight { in_flight_exp }) => *in_flight_exp > now_secs,
+        None => false,
+    }
+}
+
 /// Idempotency keys per integration.
 #[derive(Debug, Default)]
 pub struct InboundRegistry {
-    /// `(integration, key) -> response` (`None` while in flight).
-    keys: Tracked<TouchMap<(String, String), Option<StoredResponse>>>,
+    /// `(integration, key) -> response` (or bounded in-flight lease).
+    keys: Tracked<TouchMap<(String, String), Option<EntryValue>>>,
 }
 
 impl InboundRegistry {
     /// The stored state (ADR 0023).
     pub(crate) fn part(&self) -> Part<'_> {
         Part::touched("approval_callback", &self.keys, |s| s, |s| s, |_, _| None)
+    }
+
+    fn count_for(
+        keys: &TouchMap<(String, String), Option<EntryValue>>,
+        integration_id: &str,
+    ) -> usize {
+        keys.range((integration_id.to_owned(), String::new())..)
+            .take_while(|((i, _), _)| i == integration_id)
+            .count()
+    }
+
+    fn soonest_completed_for(
+        keys: &TouchMap<(String, String), Option<EntryValue>>,
+        integration_id: &str,
+    ) -> Option<(String, String)> {
+        keys.range((integration_id.to_owned(), String::new())..)
+            .take_while(|((i, _), _)| i == integration_id)
+            .filter_map(|(k, v)| match v {
+                Some(EntryValue::Completed(r)) => Some((r.exp, k.clone())),
+                _ => None,
+            })
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            .map(|(_, k)| k)
+    }
+
+    /// Evicts expired keys (both completed and abandoned in-flight), then
+    /// completed keys fairly (caller's own first, then the largest integration)
+    /// until there is room under both per-integration and global caps. Returns
+    /// `false` if no completed key can be evicted to make room.
+    fn make_room(
+        keys: &mut TouchMap<(String, String), Option<EntryValue>>,
+        integration_id: &str,
+        now_secs: i64,
+    ) -> bool {
+        if Self::count_for(keys, integration_id) < MAX_IDEMPOTENCY_KEYS_PER_INTEGRATION
+            && keys.len() < MAX_IDEMPOTENCY_KEYS
+        {
+            return true;
+        }
+        keys.retain(|_, v| entry_is_live(v, now_secs));
+        while Self::count_for(keys, integration_id) >= MAX_IDEMPOTENCY_KEYS_PER_INTEGRATION {
+            let Some(victim) = Self::soonest_completed_for(keys, integration_id) else {
+                return false;
+            };
+            keys.remove(&victim);
+        }
+        while keys.len() >= MAX_IDEMPOTENCY_KEYS {
+            let victim = Self::soonest_completed_for(keys, integration_id).or_else(|| {
+                let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for (i, _) in keys.keys() {
+                    *counts.entry(i.as_str()).or_default() += 1;
+                }
+                let mut by_size: Vec<(&str, usize)> = counts.into_iter().collect();
+                by_size.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                by_size
+                    .into_iter()
+                    .find_map(|(id, _)| Self::soonest_completed_for(keys, id))
+            });
+            let Some(victim) = victim else {
+                return false;
+            };
+            keys.remove(&victim);
+        }
+        true
     }
 
     /// Claims `key` for a request with body digest `digest`.
@@ -316,21 +406,30 @@ impl InboundRegistry {
         now_secs: i64,
     ) -> IdempotencyClaim {
         let mut keys = lock_tracked(&self.keys);
-        if keys.len() >= PURGE_THRESHOLD {
-            keys.retain(|_, v| v.as_ref().is_none_or(|r| r.exp > now_secs));
-        }
         let k = (integration_id.to_owned(), key.to_owned());
+        let in_flight = Some(EntryValue::InFlight {
+            in_flight_exp: now_secs.saturating_add(INFLIGHT_TTL_SECS),
+        });
         match keys.get(&k) {
-            Some(Some(r)) if r.exp > now_secs => {
+            Some(Some(EntryValue::Completed(r))) if r.exp > now_secs => {
                 if r.body_digest == digest {
                     IdempotencyClaim::Replay(r.clone())
                 } else {
                     IdempotencyClaim::Conflict
                 }
             }
-            Some(None) => IdempotencyClaim::InFlight,
-            _ => {
-                keys.insert(k, None);
+            Some(Some(EntryValue::InFlight { in_flight_exp })) if *in_flight_exp > now_secs => {
+                IdempotencyClaim::InFlight
+            }
+            Some(_) => {
+                keys.insert(k, in_flight);
+                IdempotencyClaim::Fresh
+            }
+            None => {
+                if !Self::make_room(&mut keys, integration_id, now_secs) {
+                    return IdempotencyClaim::InFlight;
+                }
+                keys.insert(k, in_flight);
                 IdempotencyClaim::Fresh
             }
         }
@@ -346,14 +445,19 @@ impl InboundRegistry {
         body: Value,
         now_secs: i64,
     ) {
-        lock_tracked(&self.keys).insert(
-            (integration_id.to_owned(), key.to_owned()),
-            Some(StoredResponse {
+        let mut keys = lock_tracked(&self.keys);
+        let k = (integration_id.to_owned(), key.to_owned());
+        if !keys.contains_key(&k) && !Self::make_room(&mut keys, integration_id, now_secs) {
+            return;
+        }
+        keys.insert(
+            k,
+            Some(EntryValue::Completed(StoredResponse {
                 status,
                 body,
                 body_digest: digest.to_owned(),
-                exp: now_secs + IDEMPOTENCY_TTL_SECS,
-            }),
+                exp: now_secs.saturating_add(IDEMPOTENCY_TTL_SECS),
+            })),
         );
     }
 
@@ -362,7 +466,7 @@ impl InboundRegistry {
     pub fn release(&self, integration_id: &str, key: &str) {
         let mut keys = lock_tracked(&self.keys);
         let k = (integration_id.to_owned(), key.to_owned());
-        if matches!(keys.get(&k), Some(None)) {
+        if matches!(keys.get(&k), Some(None | Some(EntryValue::InFlight { .. }))) {
             keys.remove(&k);
         }
     }

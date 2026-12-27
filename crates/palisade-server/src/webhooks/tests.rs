@@ -609,16 +609,16 @@ fn auth_modes_validate_and_redact() {
     let view = auth.view().to_string();
     assert!(!view.contains("very-secret"));
     assert!(!format!("{auth:?}").contains("very-secret"));
-    // An update that sends the redacted marker keeps the stored value.
+    // An update that sends the redacted marker keeps the stored value on the same origin.
     i.auth = AuthInput::Header {
         name: "X-Api-Key".into(),
         value: Some(crate::secret::REDACTED.into()),
     };
-    let (_, kept) = validate(&i, "t1", &s, Some(&auth)).unwrap();
+    let (_, kept) = validate(&i, "t1", &s, Some((&i.url, &auth))).unwrap();
     assert_eq!(kept, auth);
     // A custom header may not shadow the auth header.
     i.headers.insert("x-api-key".into(), "v".into());
-    assert!(validate(&i, "t1", &s, Some(&auth)).is_err());
+    assert!(validate(&i, "t1", &s, Some((&i.url, &auth))).is_err());
 }
 
 #[test]
@@ -1457,4 +1457,321 @@ async fn api_crud_test_send_rotate_and_replay() {
             "{want} not in {actions:?}"
         );
     }
+}
+
+#[test]
+fn update_requires_reentering_auth_secrets_when_origin_changes() {
+    let f = fixture(200);
+    let mut settings = f.svc.settings();
+    settings.allow_http_tenants.insert(f.tenant.clone());
+    f.svc.set_settings(settings.clone());
+
+    let cases: Vec<(&str, AuthInput, AuthInput, AuthInput)> = vec![
+        (
+            "bearer",
+            AuthInput::Bearer {
+                token: Some("tok-orig".into()),
+            },
+            AuthInput::Bearer {
+                token: Some(crate::secret::REDACTED.into()),
+            },
+            AuthInput::Bearer {
+                token: Some("tok-new".into()),
+            },
+        ),
+        (
+            "basic",
+            AuthInput::Basic {
+                username: "svc".into(),
+                password: Some("pw-orig".into()),
+            },
+            AuthInput::Basic {
+                username: "svc".into(),
+                password: None,
+            },
+            AuthInput::Basic {
+                username: "svc".into(),
+                password: Some("pw-new".into()),
+            },
+        ),
+        (
+            "header",
+            AuthInput::Header {
+                name: "X-Api-Key".into(),
+                value: Some("key-orig".into()),
+            },
+            AuthInput::Header {
+                name: "X-Api-Key".into(),
+                value: Some(crate::secret::REDACTED.into()),
+            },
+            AuthInput::Header {
+                name: "X-Api-Key".into(),
+                value: Some("key-new".into()),
+            },
+        ),
+        (
+            "oauth2",
+            AuthInput::Oauth2Cc {
+                token_url: "https://auth.example.com/token".into(),
+                client_id: "cid".into(),
+                client_secret: Some("cs-orig".into()),
+                scope: None,
+                audience: None,
+            },
+            AuthInput::Oauth2Cc {
+                token_url: "https://auth.example.com/token".into(),
+                client_id: "cid".into(),
+                client_secret: Some(crate::secret::REDACTED.into()),
+                scope: None,
+                audience: None,
+            },
+            AuthInput::Oauth2Cc {
+                token_url: "https://auth.example.com/token".into(),
+                client_id: "cid".into(),
+                client_secret: Some("cs-new".into()),
+                scope: None,
+                audience: None,
+            },
+        ),
+    ];
+
+    for (name, create_auth, redacted_auth, fresh_auth) in cases {
+        let mut init = input("https://hooks.example.com/v1", &["*"]);
+        init.name = format!("origin-{name}");
+        init.auth = create_auth;
+        let issued = f.create(&init);
+
+        // Path and query changes on the same origin keep the stored secret.
+        let mut same_origin = init.clone();
+        same_origin.url = "https://hooks.example.com/v2?env=prod".into();
+        same_origin.auth = redacted_auth.clone();
+        f.svc
+            .store
+            .update(&f.tenant, &issued.hook.id, &same_origin, &settings, NOW + 1)
+            .expect("same-origin path change must keep secret");
+
+        // Changing host, port, or scheme must refuse to reuse the stored secret.
+        for bad_url in [
+            "https://other.example.com/v2",
+            "https://hooks.example.com:8443/v2",
+            "http://hooks.example.com/v2",
+        ] {
+            let mut moved = same_origin.clone();
+            moved.url = bad_url.into();
+            moved.auth = redacted_auth.clone();
+            let err = f
+                .svc
+                .store
+                .update(&f.tenant, &issued.hook.id, &moved, &settings, NOW + 2)
+                .expect_err("origin change without new secret must fail");
+            assert!(
+                matches!(err, StoreError::Invalid(_)),
+                "{name} -> {bad_url}: {err:?}"
+            );
+        }
+
+        // Re-entering a secret allows moving to the new origin.
+        let mut moved_ok = same_origin;
+        moved_ok.url = "https://other.example.com/v2".into();
+        moved_ok.auth = fresh_auth;
+        f.svc
+            .store
+            .update(&f.tenant, &issued.hook.id, &moved_ok, &settings, NOW + 3)
+            .expect("origin change with re-entered secret must succeed");
+    }
+
+    // OAuth2 token_url origin change must also require re-entering client_secret,
+    // even when the webhook URL itself stays unchanged.
+    let mut oauth_init = input("https://hooks.example.com/v1", &["*"]);
+    oauth_init.name = "origin-oauth-token-url".into();
+    oauth_init.auth = AuthInput::Oauth2Cc {
+        token_url: "https://auth.example.com/oauth/token".into(),
+        client_id: "cid".into(),
+        client_secret: Some("cs-orig".into()),
+        scope: None,
+        audience: None,
+    };
+    let issued = f.create(&oauth_init);
+
+    let mut same_token_origin = oauth_init.clone();
+    same_token_origin.auth = AuthInput::Oauth2Cc {
+        token_url: "https://auth.example.com/v2/token".into(),
+        client_id: "cid".into(),
+        client_secret: Some(crate::secret::REDACTED.into()),
+        scope: None,
+        audience: None,
+    };
+    f.svc
+        .store
+        .update(
+            &f.tenant,
+            &issued.hook.id,
+            &same_token_origin,
+            &settings,
+            NOW + 1,
+        )
+        .expect("same token_url origin path change keeps client_secret");
+
+    for bad_token_url in [
+        "https://other.example.com/oauth/token",
+        "https://auth.example.com:8443/oauth/token",
+    ] {
+        let mut changed_token = oauth_init.clone();
+        changed_token.auth = AuthInput::Oauth2Cc {
+            token_url: bad_token_url.into(),
+            client_id: "cid".into(),
+            client_secret: Some(crate::secret::REDACTED.into()),
+            scope: None,
+            audience: None,
+        };
+        let err = f
+            .svc
+            .store
+            .update(
+                &f.tenant,
+                &issued.hook.id,
+                &changed_token,
+                &settings,
+                NOW + 2,
+            )
+            .expect_err("token_url origin change must require client_secret re-entry");
+        assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+    }
+}
+
+#[test]
+fn signer_verify_handles_extreme_timestamps_without_panicking() {
+    let secret = b"pwhsec_test";
+    for (hdr, now, tol) in [
+        ("t=-9223372036854775808,v1=00", 0_i64, 300_i64),
+        ("t=-9223372036854775808,v1=00", i64::MAX, 300_i64),
+        ("t=9223372036854775807,v1=00", i64::MIN, 300_i64),
+        ("t=100,v1=00", 100_i64, -1_i64),
+    ] {
+        assert_eq!(
+            verify(hdr, "evt-1", b"{}", &[secret.as_slice()], now, tol),
+            Err(VerifyError::Expired)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_host_redirects_strip_custom_headers_and_auth_while_same_origin_keeps_them() {
+    let f = fixture(200);
+    let mut i = input("https://hooks.example.com/a", &["*"]);
+    i.auth = AuthInput::Bearer {
+        token: Some("tkn".into()),
+    };
+    i.headers.insert("X-Client-Secret".into(), "s-123".into());
+    i.headers
+        .insert("X-Routing-Tag".into(), "private-tag".into());
+    f.create(&i);
+
+    let redirect = |status: u16, loc: &str| {
+        Ok(OutboundResponse {
+            status,
+            location: Some(loc.to_owned()),
+            ..resp(status)
+        })
+    };
+
+    // Hop 1: same-origin redirect keeps auth and custom headers.
+    // Hop 2: cross-host redirect strips auth and all custom headers.
+    // Hop 3: bouncing back to original host still keeps auth and custom headers stripped.
+    f.net.push(redirect(307, "https://hooks.example.com/a2"));
+    f.net.push(redirect(308, "https://other.example.com/b"));
+    f.net.push(redirect(307, "https://hooks.example.com/c"));
+    f.svc
+        .publish(&f.event("policy.deployed", json!({})), NOW_MS);
+    f.svc.run_due(NOW_MS, 10).await;
+
+    let sent = f.net.sent();
+    assert_eq!(sent.len(), 4);
+    for hop in &sent[..2] {
+        assert_eq!(header(hop, "Authorization"), Some("Bearer tkn"));
+        assert_eq!(header(hop, "X-Client-Secret"), Some("s-123"));
+        assert_eq!(header(hop, "X-Routing-Tag"), Some("private-tag"));
+    }
+    for hop in &sent[2..] {
+        assert_eq!(header(hop, "Authorization"), None);
+        assert_eq!(header(hop, "X-Client-Secret"), None);
+        assert_eq!(header(hop, "X-Routing-Tag"), None);
+        // Core envelope/signature headers still accompany the payload.
+        assert!(header(hop, SIGNATURE_HEADER).is_some());
+    }
+}
+
+#[test]
+fn memory_delivery_store_enforces_hard_cap_even_when_all_pending() {
+    let store = MemoryDeliveryStore::default();
+    let make_for = |tenant: &str, id: &str, seq: u64, status: DeliveryStatus| Delivery {
+        id: id.to_owned(),
+        tenant_id: tenant.to_owned(),
+        webhook_id: format!("wh-{tenant}"),
+        event_id: format!("e-{id}"),
+        event_type: "policy.deployed".into(),
+        sequence: seq,
+        test: false,
+        status,
+        attempts: 0,
+        created_at: NOW,
+        next_attempt_at: NOW,
+        first_attempt_at: None,
+        completed_at: None,
+        body: b"{}".to_vec(),
+        history: Vec::new(),
+        replay_of: None,
+    };
+
+    // Seed Tenant A with an older pending delivery; Tenant B flooding past the
+    // global cap must evict Tenant B's own pending deliveries rather than Tenant A's.
+    store.insert(make_for("tenant-a", "a-0", 0, DeliveryStatus::Pending));
+    for i in 0..(MAX_STORED_DELIVERIES + 5) {
+        store.insert(make_for(
+            "tenant-b",
+            &format!("b-{i}"),
+            i as u64,
+            DeliveryStatus::Pending,
+        ));
+    }
+    assert!(
+        store.get("tenant-a", "a-0").is_some(),
+        "Tenant B flooding must not evict Tenant A's pending delivery"
+    );
+    // Tenant B's oldest 6 pending entries were evicted; newest survive.
+    for i in 0..6 {
+        assert!(
+            store.get("tenant-b", &format!("b-{i}")).is_none(),
+            "b-{i} should have been evicted"
+        );
+    }
+    assert!(store.get("tenant-b", "b-6").is_some());
+    assert!(
+        store
+            .get("tenant-b", &format!("b-{}", MAX_STORED_DELIVERIES + 4))
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .list_for_webhook("tenant-b", "wh-tenant-b", MAX_STORED_DELIVERIES + 100)
+            .len(),
+        MAX_STORED_DELIVERIES - 1
+    );
+
+    // Updating an existing delivery does not evict anything.
+    store.put(make_for("tenant-b", "b-6", 6, DeliveryStatus::Succeeded));
+    assert_eq!(
+        store.get("tenant-b", "b-6").unwrap().status,
+        DeliveryStatus::Succeeded
+    );
+    // Next insert prefers evicting the terminal entry `b-6` over pending `b-7`.
+    store.insert(make_for(
+        "tenant-b",
+        &format!("b-{}", MAX_STORED_DELIVERIES + 5),
+        (MAX_STORED_DELIVERIES + 5) as u64,
+        DeliveryStatus::Pending,
+    ));
+    assert!(store.get("tenant-b", "b-6").is_none());
+    assert!(store.get("tenant-b", "b-7").is_some());
+    assert!(store.get("tenant-a", "a-0").is_some());
 }

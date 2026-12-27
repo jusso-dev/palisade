@@ -438,18 +438,31 @@ impl MemoryDeliveryStore {
 impl DeliveryStore for MemoryDeliveryStore {
     fn insert(&self, delivery: Delivery) {
         let mut g = self.lock();
-        if g.by_seq.len() >= MAX_STORED_DELIVERIES
-            && let Some(oldest) = g
-                .by_seq
-                .iter()
-                .find(|(_, d)| d.status.is_terminal())
-                .map(|(k, _)| *k)
-        {
-            g.remove_seq(oldest);
-        }
         if let Some(seq) = g.index.get(&delivery.id).copied() {
             g.by_seq.insert(seq, delivery);
             return;
+        }
+        // Hard cap with tenant isolation: prefer evicting the caller tenant's
+        // oldest terminal delivery, then global terminal, then the caller
+        // tenant's oldest pending delivery, falling back to global oldest only
+        // when the caller tenant holds no entries.
+        while g.by_seq.len() >= MAX_STORED_DELIVERIES {
+            let victim = g
+                .by_seq
+                .iter()
+                .find(|(_, d)| d.tenant_id == delivery.tenant_id && d.status.is_terminal())
+                .or_else(|| g.by_seq.iter().find(|(_, d)| d.status.is_terminal()))
+                .or_else(|| {
+                    g.by_seq
+                        .iter()
+                        .find(|(_, d)| d.tenant_id == delivery.tenant_id)
+                })
+                .or_else(|| g.by_seq.iter().next())
+                .map(|(k, _)| *k);
+            let Some(oldest) = victim else {
+                break;
+            };
+            g.remove_seq(oldest);
         }
         let seq = g.next;
         g.next += 1;
@@ -1400,21 +1413,24 @@ impl WebhookService {
             .store
             .sign(&hook.tenant_id, &hook.id, &d.event_id, now, &d.body)
             .unwrap_or_default();
-        let mut headers: Vec<(String, String)> = vec![
+        let base_headers: Vec<(String, String)> = vec![
             ("Content-Type".to_owned(), hook.content_type.clone()),
             (ID_HEADER.to_owned(), d.event_id.clone()),
             (TIMESTAMP_HEADER.to_owned(), now.to_string()),
             (SIGNATURE_HEADER.to_owned(), signature),
         ];
-        for (k, v) in &hook.headers {
-            headers.push((k.clone(), v.clone()));
-        }
+        let custom_headers: Vec<(String, String)> = hook
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let auth = match self.auth_header(hook, net, &settings, now).await {
             Ok(a) => a,
             Err(e) => return fail(record, e.message, e.retryable),
         };
-        record.request_headers = headers
+        record.request_headers = base_headers
             .iter()
+            .chain(&custom_headers)
             .map(|(k, v)| {
                 let v = if crate::redact::is_sensitive_name(k) {
                     REDACTED.to_owned()
@@ -1433,16 +1449,19 @@ impl WebhookService {
             Ok(u) => u,
             Err(e) => return fail(record, e.message, false),
         };
-        let mut send_auth = true;
+        let mut same_origin = true;
         let mut hop = 0usize;
         let resp = loop {
             let target = match settings.ssrf.resolve(&url, net.resolver.as_ref()).await {
                 Ok(t) => t,
                 Err(e) => return fail(record, e.message, e.retryable),
             };
-            let mut hs = headers.clone();
-            if send_auth && let Some((name, value)) = &auth {
-                hs.push((name.clone(), value.expose().clone()));
+            let mut hs = base_headers.clone();
+            if same_origin {
+                hs.extend(custom_headers.iter().cloned());
+                if let Some((name, value)) = &auth {
+                    hs.push((name.clone(), value.expose().clone()));
+                }
             }
             let resp = match net
                 .transport
@@ -1477,9 +1496,12 @@ impl WebhookService {
                         return fail(record, format!("redirect refused: {}", e.message), false);
                     }
                 };
-                // Credentials are never forwarded to another host.
-                if next.host != url.host || next.port != url.port {
-                    send_auth = false;
+                // Credentials and custom headers are never forwarded to another origin.
+                if next.https != url.https
+                    || !next.host.eq_ignore_ascii_case(&url.host)
+                    || next.port != url.port
+                {
+                    same_origin = false;
                 }
                 url = next;
                 continue;

@@ -501,37 +501,37 @@ fn window_threshold_counts_within_window_only() {
     let mut eng = engine_with(&[storm_rule(3)]);
     let blocked = |id: &str, ts| ev(id, ts, json!({ "outcome": "blocked" }));
     assert!(eng.process(&blocked("1", T0), T0).is_empty());
-    assert!(eng.process(&blocked("2", T0 + 100), T0).is_empty());
+    assert!(eng.process(&blocked("2", T0 + 100), T0 + 100).is_empty());
     // 400 s after the first: only two events in any 5 minute window.
-    assert!(eng.process(&blocked("3", T0 + 400), T0).is_empty());
+    assert!(eng.process(&blocked("3", T0 + 400), T0 + 400).is_empty());
     // +401 is 301 s after +100: still two.
-    assert!(eng.process(&blocked("3b", T0 + 401), T0).is_empty());
+    assert!(eng.process(&blocked("3b", T0 + 401), T0 + 401).is_empty());
     // +399 completes the window [+100, +399, +400].
-    let d = eng.process(&blocked("4", T0 + 399), T0);
+    let d = eng.process(&blocked("4", T0 + 399), T0 + 401);
     assert_eq!(d.len(), 1);
     assert!(d[0].count >= 3);
     // Another host is counted separately.
     let mut other = blocked("5", T0 + 402);
     other["host"]["id"] = json!("h2");
-    assert!(eng.process(&other, T0).is_empty());
+    assert!(eng.process(&other, T0 + 402).is_empty());
     // A replayed duplicate is ignored.
-    assert!(eng.process(&blocked("4", T0 + 399), T0).is_empty());
+    assert!(eng.process(&blocked("4", T0 + 399), T0 + 402).is_empty());
 }
 
 #[test]
 fn window_handles_late_and_out_of_order_events() {
     let mut eng = engine_with(&[storm_rule(3)]);
     let blocked = |id: &str, ts| ev(id, ts, json!({ "outcome": "blocked" }));
-    eng.process(&blocked("a", T0 + 200), T0);
-    eng.process(&blocked("b", T0 + 250), T0);
+    eng.process(&blocked("a", T0 + 200), T0 + 200);
+    eng.process(&blocked("b", T0 + 250), T0 + 250);
     // Arrives late but belongs inside the window.
-    let d = eng.process(&blocked("c", T0 + 10), T0);
+    let d = eng.process(&blocked("c", T0 + 10), T0 + 250);
     assert_eq!(d.len(), 1, "a late event inside the window counts");
     // Far too late (beyond window + tolerance): dropped.
     let mut eng = engine_with(&[storm_rule(2)]);
-    eng.process(&blocked("x", T0 + 10_000), T0);
-    assert!(eng.process(&blocked("y", T0), T0).is_empty());
-    assert!(eng.process(&blocked("z", T0 + 1), T0).is_empty());
+    eng.process(&blocked("x", T0 + 10_000), T0 + 10_000);
+    assert!(eng.process(&blocked("y", T0), T0 + 10_000).is_empty());
+    assert!(eng.process(&blocked("z", T0 + 1), T0 + 10_000).is_empty());
 }
 
 #[test]
@@ -597,27 +597,27 @@ fn correlation_sequence_within_and_same_key() {
     assert_eq!(d[0].evidence, vec!["1", "3", "4"]);
     // Expired sequence (beyond `within`) does not fire.
     assert!(
-        eng.process(&t("5", T0 + 100, "identity.logon_failed", "h3"), T0)
+        eng.process(&t("5", T0 + 100, "identity.logon_failed", "h3"), T0 + 100)
             .is_empty()
     );
     assert!(
-        eng.process(&t("6", T0 + 200, "identity.logon", "h3"), T0)
+        eng.process(&t("6", T0 + 200, "identity.logon", "h3"), T0 + 200)
             .is_empty()
     );
     assert!(
-        eng.process(&t("7", T0 + 1000, "detection.log_cleared", "h3"), T0)
+        eng.process(&t("7", T0 + 1000, "detection.log_cleared", "h3"), T0 + 1000)
             .is_empty()
     );
     // Out of order steps do not fire.
     assert!(
-        eng.process(&t("8", T0 + 2000, "identity.logon", "h4"), T0)
+        eng.process(&t("8", T0 + 2000, "identity.logon", "h4"), T0 + 2000)
             .is_empty()
     );
     assert!(
-        eng.process(&t("9", T0 + 2001, "detection.log_cleared", "h4"), T0)
+        eng.process(&t("9", T0 + 2001, "detection.log_cleared", "h4"), T0 + 2001)
             .is_empty()
     );
-    eng.process(&ev("late", T0 + 10_000, json!({})), T0);
+    eng.process(&ev("late", T0 + 10_000, json!({})), T0 + 10_000);
     eng.sweep();
     assert_eq!(eng.state_size().1, 0, "correlation states expire (TTL)");
 }
@@ -930,7 +930,9 @@ fn alert_lifecycle_auto_resolve_and_reminders() {
     assert_eq!(a.status, AlertStatus::Resolved);
     assert_eq!(a.resolution.as_deref(), Some("auto"));
     // A later match opens a new alert.
-    let d3 = eng.process(&ev("3", T0 + 9000, json!({})), T0).remove(0);
+    let d3 = eng
+        .process(&ev("3", T0 + 9000, json!({})), T0 + 9000)
+        .remove(0);
     assert!(book.record(&d3, 3600, T0 + 9000).created);
     // Suppressed alerts keep counting silently.
     let new_id = book.alerts().last().unwrap().id.clone();
@@ -943,7 +945,9 @@ fn alert_lifecycle_auto_resolve_and_reminders() {
         T0 + 9001,
     )
     .unwrap();
-    let d4 = eng.process(&ev("4", T0 + 9002, json!({})), T0).remove(0);
+    let d4 = eng
+        .process(&ev("4", T0 + 9002, json!({})), T0 + 9002)
+        .remove(0);
     let o = book.record(&d4, 3600, T0 + 9002);
     assert!(!o.created && o.suppressed);
     assert_eq!(
@@ -982,7 +986,7 @@ fn incidents_group_notes_and_export() {
                 T0 + 90_000,
                 json!({ "event_type": "x", "user": { "sid": "S-1" } }),
             ),
-            T0,
+            T0 + 90_000,
         )
         .remove(0);
     let c = book.record(&dc, 3600, T0 + 90_000).alert_id;
@@ -1576,4 +1580,119 @@ async fn http_routes_require_authentication() {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{m} {uri}");
     }
+}
+
+#[test]
+fn far_future_agent_timestamp_cannot_poison_watermark_or_clear_scores() {
+    let mut score_rule = rule("score", r#"event_type = "agent.tamper""#);
+    score_rule.threat_score_delta = Some(120.0);
+    let mut eng = engine_with(&[storm_rule(2), score_rule]);
+
+    // Legitimate host builds a threat score at T0.
+    let d = eng.process(&ev("t1", T0, json!({ "event_type": "agent.tamper" })), T0);
+    assert_eq!(d.len(), 1);
+    assert!(eng.threat("h1", T0).0 >= 120.0);
+
+    // A compromised endpoint sends an event stamped years in the future.
+    let mut poisoned = ev("poison", T0 + 365 * 86_400, json!({ "outcome": "blocked" }));
+    poisoned["host"]["id"] = json!("evil-host");
+    let _ = eng.process(&poisoned, T0);
+    assert_eq!(
+        eng.watermark(),
+        T0 + super::engine::MAX_FUTURE_SKEW_SECS,
+        "watermark must be clamped to now + MAX_FUTURE_SKEW_SECS"
+    );
+
+    // Sweeping must NOT wipe the legitimate host's threat score.
+    eng.sweep();
+    assert!(
+        eng.threat("h1", T0).0 >= 120.0,
+        "threat score must survive sweep after future-skewed event"
+    );
+
+    // Subsequent real-time events at T0 still count toward aggregation windows.
+    let blocked = |id: &str, ts| ev(id, ts, json!({ "outcome": "blocked" }));
+    assert!(eng.process(&blocked("r1", T0), T0).is_empty());
+    let fired = eng.process(&blocked("r2", T0 + 1), T0 + 1);
+    assert_eq!(
+        fired.len(),
+        1,
+        "real-time events must not be dropped by poisoned watermark"
+    );
+}
+
+#[test]
+fn extreme_i64_timestamps_never_overflow_engine_or_alert_book() {
+    let mut eng = engine_with(&[storm_rule(2), sequence_rule(), rule("any", "true")]);
+
+    // Processing events at i64::MIN and i64::MAX must never panic.
+    let _ = eng.process(
+        &ev("min-1", i64::MIN, json!({ "outcome": "blocked" })),
+        i64::MIN,
+    );
+    let _ = eng.process(
+        &ev("min-2", i64::MIN, json!({ "outcome": "blocked" })),
+        i64::MIN,
+    );
+    let _ = eng.process(&ev("zero-1", 0, json!({ "outcome": "blocked" })), 0);
+    let _ = eng.process(
+        &ev("max-1", i64::MAX, json!({ "outcome": "blocked" })),
+        i64::MAX,
+    );
+    let _ = eng.process(
+        &ev(
+            "seq-min",
+            i64::MIN,
+            json!({ "event_type": "identity.logon_failed" }),
+        ),
+        i64::MIN,
+    );
+    let _ = eng.process(
+        &ev(
+            "seq-max",
+            i64::MAX,
+            json!({ "event_type": "identity.logon" }),
+        ),
+        i64::MAX,
+    );
+    eng.sweep();
+    let _ = eng.threat("h1", i64::MAX);
+    let _ = eng.threat("h1", i64::MIN);
+
+    // AlertBook dedup, context_query, auto_group, auto_resolve and reminders with extreme timestamps.
+    let mut book = AlertBook::new(IdSource::Sequential("ext"));
+    let mut det_min = super::engine::Detection {
+        rule_id: "any".into(),
+        rule_name: "any".into(),
+        severity: Severity::High,
+        mode: RuleMode::Active,
+        event_secs: i64::MIN,
+        dedup_key: "k1".into(),
+        group_key: None,
+        host_id: Some("h1".into()),
+        host_name: None,
+        user: None,
+        process_key: None,
+        sha256: None,
+        evidence: vec!["min-1".into()],
+        count: 1,
+        threat_score: None,
+    };
+    let a1 = book.record(&det_min, 3600, 0).alert_id;
+    let inc1 = book.auto_group(&a1, IncidentGrouping::Host, 0).unwrap();
+
+    // Detection at 0 against incident created at i64::MIN (0 - i64::MIN would overflow/panic).
+    det_min.event_secs = 0;
+    det_min.dedup_key = "k2".into();
+    let a2 = book.record(&det_min, 3600, 0).alert_id;
+    let inc2 = book.auto_group(&a2, IncidentGrouping::Host, 0).unwrap();
+    assert_ne!(inc1, inc2);
+
+    // Detection at i64::MAX against alert at 0 and vice versa.
+    det_min.event_secs = i64::MAX;
+    det_min.dedup_key = "k2".into();
+    let a3 = book.record(&det_min, 3600, i64::MAX).alert_id;
+    let _ = book.auto_group(&a3, IncidentGrouping::Host, i64::MAX);
+    let _ = book.due_reminders(i64::MAX, 3600);
+    let _ = book.auto_resolve(i64::MAX);
 }

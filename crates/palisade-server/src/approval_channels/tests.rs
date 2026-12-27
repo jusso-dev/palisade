@@ -1497,3 +1497,161 @@ fn channel_kinds_map_to_decided_via() {
     assert_eq!(LinkAction::Approve.outcome(), ChannelOutcome::Approve);
     assert_eq!(LinkAction::Reject.outcome(), ChannelOutcome::Reject);
 }
+
+#[test]
+fn inbound_verify_rejects_duplicate_timestamps() {
+    let secret = b"inbound-test-secret";
+    let body = br#"{"approval":{"request":"r1","state":"approved"}}"#;
+    let sig = inbound_webhook::sign(secret, T0, body);
+    assert_eq!(
+        inbound_webhook::verify(secret, Some(&sig), body, T0),
+        Ok(T0)
+    );
+
+    let dup_same = format!("t={T0},{sig}");
+    assert_eq!(
+        inbound_webhook::verify(secret, Some(&dup_same), body, T0),
+        Err(SignatureError::Malformed)
+    );
+    let dup_stale_first = format!("t=1,{sig}");
+    assert_eq!(
+        inbound_webhook::verify(secret, Some(&dup_stale_first), body, T0),
+        Err(SignatureError::Malformed)
+    );
+}
+
+#[test]
+fn inbound_registry_enforces_hard_cap_for_completed_and_inflight_keys() {
+    let reg = InboundRegistry::default();
+    let per_cap = inbound_webhook::MAX_IDEMPOTENCY_KEYS_PER_INTEGRATION;
+    let per_cap_secs = i64::try_from(per_cap).unwrap();
+
+    // Seed Integration A with an active idempotency key that must survive B's flood.
+    assert_eq!(
+        reg.claim("int-a", "a-keep", "da", T0),
+        IdempotencyClaim::Fresh
+    );
+    reg.complete("int-a", "a-keep", "da", 200, json!({ "owner": "a" }), T0);
+
+    // Integration B fills its per-integration cap with unexpired completed entries
+    // (b-0 expires soonest).
+    for i in 0..per_cap {
+        let offset = i64::try_from(i).unwrap();
+        let k = format!("b-{i}");
+        assert_eq!(
+            reg.claim("int-b", &k, "d", T0 + offset),
+            IdempotencyClaim::Fresh
+        );
+        reg.complete("int-b", &k, "d", 200, json!({ "n": i }), T0 + offset);
+    }
+    // Existing key still replays even at full per-integration capacity.
+    assert!(matches!(
+        reg.claim("int-b", "b-0", "d", T0 + per_cap_secs),
+        IdempotencyClaim::Replay(_)
+    ));
+
+    // Integration B exceeding its cap evicts its own soonest-to-expire entries,
+    // leaving Integration A's key untouched.
+    for extra in 0..3 {
+        let k = format!("extra-{extra}");
+        assert_eq!(
+            reg.claim("int-b", &k, "d", T0 + per_cap_secs + extra),
+            IdempotencyClaim::Fresh
+        );
+        reg.complete(
+            "int-b",
+            &k,
+            "d",
+            200,
+            json!({ "extra": extra }),
+            T0 + per_cap_secs + extra,
+        );
+    }
+    for evicted in 0..3 {
+        assert_eq!(
+            reg.claim(
+                "int-b",
+                &format!("b-{evicted}"),
+                "d",
+                T0 + per_cap_secs + 10
+            ),
+            IdempotencyClaim::Fresh
+        );
+        reg.release("int-b", &format!("b-{evicted}"));
+    }
+    assert!(matches!(
+        reg.claim("int-b", "extra-2", "d", T0 + per_cap_secs + 10),
+        IdempotencyClaim::Replay(_)
+    ));
+    assert!(
+        matches!(
+            reg.claim("int-a", "a-keep", "da", T0 + per_cap_secs + 10),
+            IdempotencyClaim::Replay(_)
+        ),
+        "Integration B flooding past its cap must not evict Integration A"
+    );
+
+    // If an integration fills its own cap with active in-flight claims, new keys
+    // for that integration are refused, another integration still succeeds, and
+    // abandoned in-flight claims expire after INFLIGHT_TTL_SECS and self-heal.
+    let inflight = InboundRegistry::default();
+    for i in 0..per_cap {
+        assert_eq!(
+            inflight.claim("int-b", &format!("in-{i}"), "d", T0),
+            IdempotencyClaim::Fresh
+        );
+    }
+    assert_eq!(
+        inflight.claim("int-b", "overflow", "d", T0),
+        IdempotencyClaim::InFlight
+    );
+    assert_eq!(
+        inflight.claim("int-a", "a-1", "d", T0),
+        IdempotencyClaim::Fresh
+    );
+    inflight.release("int-b", "in-0");
+    assert_eq!(
+        inflight.claim("int-b", "overflow", "d", T0),
+        IdempotencyClaim::Fresh
+    );
+    let after_ttl = T0 + inbound_webhook::INFLIGHT_TTL_SECS;
+    assert_eq!(
+        inflight.claim("int-b", "in-1", "d", after_ttl),
+        IdempotencyClaim::Fresh
+    );
+    assert_eq!(
+        inflight.claim("int-b", "brand-new", "d", after_ttl),
+        IdempotencyClaim::Fresh
+    );
+
+    // Legacy `null` persisted in-flight rows deserialize cleanly and self-heal as expired,
+    // while existing completed rows deserialize and replay identically.
+    let legacy = InboundRegistry::default();
+    let legacy_key =
+        crate::mgmt::tracked::Key::to_text(&("int-a".to_owned(), "legacy-null".to_owned()));
+    let done_key =
+        crate::mgmt::tracked::Key::to_text(&("int-a".to_owned(), "legacy-done".to_owned()));
+    let done_body = serde_json::to_vec(&inbound_webhook::StoredResponse {
+        status: 200,
+        body: json!({ "ok": true }),
+        body_digest: "d-done".to_owned(),
+        exp: T0 + 3600,
+    })
+    .unwrap();
+    legacy
+        .part()
+        .objects
+        .replace(vec![
+            (legacy_key, Some(b"null".to_vec())),
+            (done_key, Some(done_body)),
+        ])
+        .unwrap();
+    assert_eq!(
+        legacy.claim("int-a", "legacy-null", "d", T0),
+        IdempotencyClaim::Fresh
+    );
+    assert!(matches!(
+        legacy.claim("int-a", "legacy-done", "d-done", T0),
+        IdempotencyClaim::Replay(r) if r.status == 200
+    ));
+}
