@@ -1382,6 +1382,63 @@ impl Api {
         self.state.root_tenant_id.to_string()
     }
 
+    fn add_user(&self, username: &str, role_id: &str, break_glass: bool) -> String {
+        let tenant = self.tenant();
+        let u = self
+            .state
+            .auth
+            .create_user(
+                self.state.next_id(),
+                tenant.clone(),
+                username.to_owned(),
+                format!("{username}@example.com"),
+                username.to_owned(),
+                "palisade-test-service-passphrase",
+                break_glass,
+                false,
+            )
+            .unwrap();
+        self.state
+            .rbac
+            .grant_binding(
+                crate::mgmt::rbac::RoleBinding {
+                    id: self.state.next_id().to_string(),
+                    principal_id: u.id.clone(),
+                    role_id: role_id.to_owned(),
+                    scope: crate::mgmt::rbac::RoleScope {
+                        tenant_id: tenant,
+                        scope_kind: crate::mgmt::rbac::ScopeKind::TenantAndDescendants,
+                        group_ids: vec![],
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: crate::mgmt::rbac::BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+        u.id
+    }
+
+    fn integration_admin_token(&self) -> String {
+        let mut scopes = vec![
+            "integration.manage".to_owned(),
+            "integration.view".to_owned(),
+        ];
+        if let Some(role) = self.state.rbac.resolve_enabled_role(
+            "Request Manager",
+            &self.tenant(),
+            &std::collections::BTreeSet::new(),
+        ) {
+            scopes.extend(role.permissions.iter().cloned());
+        }
+        let refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+        self.token(&refs)
+    }
+
     fn token(&self, scopes: &[&str]) -> String {
         let issued = self
             .state
@@ -1437,7 +1494,8 @@ impl Api {
 #[tokio::test]
 async fn api_crud_validate_test_and_examples() {
     let api = Api::new();
-    let admin = api.token(&["integration.manage", "integration.view"]);
+    api.add_user("palisade-integration", "Request Manager", false);
+    let admin = api.integration_admin_token();
     let viewer = api.token(&["integration.view"]);
     let yaml = example("table-api").unwrap().yaml;
 
@@ -1543,7 +1601,8 @@ async fn api_crud_validate_test_and_examples() {
 #[tokio::test]
 async fn api_ticket_driven_approval_end_to_end() {
     let api = Api::new();
-    let admin = api.token(&["integration.manage", "integration.view"]);
+    api.add_user("palisade-integration", "Request Manager", false);
+    let admin = api.integration_admin_token();
     let tenant = api.tenant();
     let (st, _) = api
         .call(
@@ -1635,7 +1694,8 @@ async fn api_ticket_driven_approval_end_to_end() {
 #[tokio::test]
 async fn api_ticket_approved_by_the_requester_is_refused() {
     let api = Api::new();
-    let admin = api.token(&["integration.manage", "integration.view"]);
+    api.add_user("palisade-integration", "Request Manager", false);
+    let admin = api.integration_admin_token();
     let tenant = api.tenant();
     api.state
         .itsm
@@ -2031,4 +2091,179 @@ async fn engine_resolves_outbound_and_inbound_secrets_per_tenant() {
         ok.decision.as_ref().map(|d| d.outcome),
         Some(MappedState::Approved)
     );
+}
+
+#[tokio::test]
+async fn api_connector_enforces_grant_ceiling_and_valid_service_user() {
+    let api = Api::new();
+    api.add_user("palisade-integration", "Request Manager", false);
+    api.add_user("bg-admin", "Request Manager", true);
+    let expired_id = api.add_user("expired-svc", "Request Manager", false);
+    let mut expired = api.state.auth.get_user(&expired_id).unwrap();
+    expired.expires_at_secs = Some(api.state.now_secs() - 1);
+    api.state.auth.upsert_hydrated_user(expired);
+
+    // Caller with only integration.manage cannot bind a service user holding approval permissions.
+    let low_priv = api.token(&["integration.manage", "integration.view"]);
+    let (st, body) = api
+        .call(
+            "POST",
+            "/api/v1/integrations/itsm/connectors",
+            &low_priv,
+            Some(serde_json::to_value(table_api()).unwrap()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+    // Even a fully privileged caller cannot bind nonexistent, break-glass, or expired users.
+    let admin = api.integration_admin_token();
+    for bad_user in ["does-not-exist", "bg-admin", "expired-svc"] {
+        let mut def = table_api();
+        def.representative_service_user = Some(bad_user.to_owned());
+        let (st, body) = api
+            .call(
+                "POST",
+                "/api/v1/integrations/itsm/connectors",
+                &admin,
+                Some(serde_json::to_value(def).unwrap()),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {bad_user}, got {st}: {body}"
+        );
+    }
+
+    // Non-approval connectors (ticket_driven_approvals = false) still work with integration.manage alone.
+    let psa = example("psa-generic").unwrap().parse().unwrap();
+    let (st, body) = api
+        .call(
+            "POST",
+            "/api/v1/integrations/itsm/connectors",
+            &low_priv,
+            Some(serde_json::to_value(psa).unwrap()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn api_ticket_decision_enforces_real_rbac_and_account_expiry() {
+    let api = Api::new();
+    // Request Manager has computer/group approval, NOT tenant approval or elevation approval.
+    let svc_id = api.add_user("palisade-integration", "Request Manager", false);
+    let admin = api.integration_admin_token();
+    let tenant = api.tenant();
+    let (st, _) = api
+        .call(
+            "POST",
+            "/api/v1/integrations/itsm/connectors",
+            &admin,
+            Some(serde_json::to_value(table_api()).unwrap()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 1. Elevation request cannot be approved by a service user lacking approval.approve_with_elevation.
+    let mut elev_input: crate::mgmt::approvals::CreateApprovalInput =
+        serde_json::from_value(json!({
+            "computer_id": "c1", "hostname": "WS-0042", "requester_sid": "S-1-5-21-1",
+            "requester_email": "alex@example.com", "file_name": "admin-tool.exe",
+            "file_path": "C:\\admin-tool.exe", "reason": "elevate"
+        }))
+        .unwrap();
+    elev_input.request_type = palisade_proto::approvals::RequestType::Elevate;
+    let elev_req = api.state.approvals.create_request(
+        &tenant,
+        api.state.next_id(),
+        elev_input,
+        api.state.now_secs(),
+    );
+    let mut ctx = approval_ctx(&elev_req.id);
+    ctx.requested.scope = Some(GrantScope::Computer);
+    let (st, _) = api
+        .call(
+            "POST",
+            "/api/v1/integrations/itsm/connectors/table-api/tickets",
+            &admin,
+            Some(json!({ "trigger": "approval_created", "context": ctx })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    api.mock.set_ticket("sys1", |t| {
+        t["approval"] = json!("approved");
+        t["approver"] = json!({"name": "pat.approver"});
+    });
+    let (st, polled) = api
+        .call(
+            "POST",
+            "/api/v1/integrations/itsm/connectors/table-api/poll",
+            &admin,
+            Some(json!({ "force": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{polled}");
+    assert_eq!(polled["decisions"][0]["applied"], false, "{polled}");
+    assert!(
+        polled["decisions"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("approval.approve_with_elevation"),
+        "{polled}"
+    );
+    let (r, _) = api
+        .state
+        .approvals
+        .get_request(&tenant, &elev_req.id)
+        .unwrap();
+    assert_eq!(r.status, palisade_proto::approvals::RequestStatus::Pending);
+
+    // 2. Expiring the representative service user blocks subsequent approvals.
+    let mut svc_user = api.state.auth.get_user(&svc_id).unwrap();
+    svc_user.expires_at_secs = Some(api.state.now_secs() - 1);
+    api.state.auth.upsert_hydrated_user(svc_user);
+
+    let exec_req = api.state.approvals.create_request(
+        &tenant,
+        api.state.next_id(),
+        serde_json::from_value(json!({
+            "computer_id": "c1", "hostname": "WS-0042", "requester_sid": "S-1-5-21-1",
+            "requester_email": "alex@example.com", "file_name": "report.exe",
+            "file_path": "C:\\report.exe", "reason": "run"
+        }))
+        .unwrap(),
+        api.state.now_secs(),
+    );
+    let mut ctx2 = approval_ctx(&exec_req.id);
+    ctx2.requested.scope = Some(GrantScope::Computer);
+    let (st, _) = api
+        .call(
+            "POST",
+            "/api/v1/integrations/itsm/connectors/table-api/tickets",
+            &admin,
+            Some(json!({ "trigger": "approval_created", "context": ctx2 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    api.mock.set_ticket("sys2", |t| {
+        t["approval"] = json!("approved");
+        t["approver"] = json!({"name": "pat.approver"});
+    });
+    let (st, polled2) = api
+        .call(
+            "POST",
+            "/api/v1/integrations/itsm/connectors/table-api/poll",
+            &admin,
+            Some(json!({ "force": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{polled2}");
+    assert_eq!(polled2["decisions"][0]["applied"], false, "{polled2}");
+    let (r2, _) = api
+        .state
+        .approvals
+        .get_request(&tenant, &exec_req.id)
+        .unwrap();
+    assert_eq!(r2.status, palisade_proto::approvals::RequestStatus::Pending);
 }

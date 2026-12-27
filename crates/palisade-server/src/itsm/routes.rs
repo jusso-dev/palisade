@@ -45,7 +45,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::connector::{
-    ItsmConnector, MappedState, TicketContext, TriggerKind, definition_view, parse_definition,
+    GrantScope, ItsmConnector, MappedState, TicketContext, TriggerKind, definition_view,
+    parse_definition,
 };
 use super::engine::{ItsmError, ObjectKind, PollReport, TicketDecision, link_view};
 use super::examples::EXAMPLES;
@@ -57,7 +58,8 @@ use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{
     ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
 };
-use crate::mgmt::auth::Principal;
+use crate::mgmt::auth::{AccountStatus, Principal};
+use crate::mgmt::rbac::{AuthzDecision, ResourceRef};
 use crate::mgmt::routes::{
     RouteAccess, audit_action_required, authorize_request, client_ip_from_headers,
     decode_json_body, parse_query_map, problem_resp, request_id_from_headers,
@@ -254,6 +256,75 @@ async fn list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
         .into_response()
 }
 
+fn validate_representative_service_user(
+    state: &MgmtState,
+    principal: &Principal,
+    def: &ItsmConnector,
+) -> Result<(), Box<Response>> {
+    if !def.ticket_driven_approvals {
+        return Ok(());
+    }
+    let Some(rep) = def
+        .representative_service_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(Box::new(problem_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+            "Validation failed",
+            "representative_service_user is required when ticket_driven_approvals is true",
+        )));
+    };
+    let now = state.now_secs();
+    let Some(user) = state
+        .auth
+        .find_user_in_tenant(&principal.acting_tenant, rep)
+    else {
+        return Err(Box::new(problem_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+            "Validation failed",
+            "representative_service_user must be an existing user of this tenant",
+        )));
+    };
+    if user.status != AccountStatus::Active || user.expires_at_secs.is_some_and(|exp| now >= exp) {
+        return Err(Box::new(problem_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+            "Validation failed",
+            "representative_service_user must be an active, non-expired user",
+        )));
+    }
+    if user.is_break_glass || user.is_instance_operator {
+        return Err(Box::new(problem_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+            "Validation failed",
+            "representative_service_user cannot be a break-glass or instance-operator account",
+        )));
+    }
+    let ancestors = state.tenants.ancestors_of(&principal.acting_tenant);
+    let target_perms =
+        state
+            .rbac
+            .effective_permissions(&user.id, &principal.acting_tenant, &ancestors, now);
+    let over = crate::api_auth::grant_ceiling_violations(target_perms, principal.permissions);
+    if !over.is_empty() {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Forbidden",
+            format!(
+                "cannot bind representative_service_user with permissions you do not hold: {}",
+                over.join(", ")
+            ),
+        )));
+    }
+    Ok(())
+}
+
 async fn create(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
     let principal = match auth(&state, &headers, &Method::POST, MANAGE).await {
         Ok(p) => p,
@@ -263,6 +334,9 @@ async fn create(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes)
         Ok(d) => d,
         Err(r) => return *r,
     };
+    if let Err(r) = validate_representative_service_user(&state, &principal, &def) {
+        return *r;
+    }
     let id = def.id.clone();
     let view = definition_view(&def);
     if let Err(e) = state.itsm.create_connector(&principal.acting_tenant, def) {
@@ -312,6 +386,9 @@ async fn replace(
         Ok(d) => d,
         Err(r) => return *r,
     };
+    if let Err(r) = validate_representative_service_user(&state, &principal, &def) {
+        return *r;
+    }
     let view = definition_view(&def);
     if let Err(e) = state
         .itsm
@@ -897,28 +974,98 @@ fn apply_one(
     tenant: &str,
     d: &TicketDecision,
 ) -> Result<(Value, String), String> {
+    let now = state.now_secs();
+    let (req, _) = state
+        .approvals
+        .get_request(tenant, &d.request_id)
+        .ok_or_else(|| "approval request not found".to_owned())?;
+    let user = state
+        .auth
+        .find_user_in_tenant(tenant, &d.approver_of_record)
+        .filter(|u| {
+            u.status == AccountStatus::Active
+                && u.expires_at_secs.is_none_or(|exp| now < exp)
+                && !u.is_break_glass
+                && !u.is_instance_operator
+        })
+        .ok_or_else(|| {
+            format!(
+                "representative service user `{}` is not an active non-break-glass user in this tenant",
+                d.approver_of_record
+            )
+        })?;
+
+    let mut required_rbac: Vec<&'static str> = Vec::new();
     let (to, resolution, permission) = match d.outcome {
-        MappedState::Approved => (
-            RequestStatus::Approved,
-            Some(if d.grant.is_some_and(|g| g.duration_secs.is_some()) {
-                Resolution::ElevationGrant
-            } else {
-                Resolution::RuleHash
-            }),
-            TransitionPermission::Approve,
-        ),
-        MappedState::Denied => (
-            RequestStatus::Rejected,
-            Some(Resolution::PolicyWorkingAsIntended),
-            TransitionPermission::Reject,
-        ),
-        MappedState::Cancelled => (RequestStatus::Ignored, None, TransitionPermission::Ignore),
+        MappedState::Approved => {
+            let scope = d.grant.map_or(GrantScope::Computer, |g| g.scope);
+            required_rbac.push(match scope {
+                GrantScope::Computer | GrantScope::Computers => "approval.approve_computer",
+                GrantScope::ComputerGroup => "approval.approve_group",
+                GrantScope::Tenant | GrantScope::Global => "approval.approve_tenant",
+            });
+            required_rbac.extend(crate::approval_channels::gateway::request_type_permission(
+                req.request_type,
+            ));
+            (
+                RequestStatus::Approved,
+                Some(if d.grant.is_some_and(|g| g.duration_secs.is_some()) {
+                    Resolution::ElevationGrant
+                } else {
+                    Resolution::RuleHash
+                }),
+                TransitionPermission::Approve,
+            )
+        }
+        MappedState::Denied => {
+            required_rbac.push("approval.reject");
+            (
+                RequestStatus::Rejected,
+                Some(Resolution::PolicyWorkingAsIntended),
+                TransitionPermission::Reject,
+            )
+        }
+        MappedState::Cancelled => {
+            required_rbac.push("approval.reject");
+            (RequestStatus::Ignored, None, TransitionPermission::Ignore)
+        }
         MappedState::Pending => return Err("the ticket has not decided".to_owned()),
     };
+    if req.status == RequestStatus::Escalated {
+        required_rbac.push("approval.approve_escalation");
+    }
+
+    let resource = ResourceRef {
+        tenant_id: req.tenant_id.clone(),
+        group_id: Some(req.computer_group_id.clone()),
+        ..ResourceRef::default()
+    };
+    let ancestors = state.tenants.ancestors_of(&req.tenant_id);
+    for perm_name in &required_rbac {
+        match state
+            .rbac
+            .authorize(&user.id, perm_name, &resource, &ancestors, now)
+        {
+            AuthzDecision::Allowed { .. } => {}
+            AuthzDecision::DeniedMissingPermission { .. } | AuthzDecision::DeniedOutOfScope => {
+                return Err(format!(
+                    "representative service user `{}` lacks required permission `{perm_name}`",
+                    user.username
+                ));
+            }
+        }
+    }
+
+    let mut permissions: std::collections::BTreeSet<TransitionPermission> =
+        [permission].into_iter().collect();
+    if req.status == RequestStatus::Escalated {
+        permissions.insert(TransitionPermission::ApproveEscalated);
+    }
+
     let approver = ApproverIdentity {
         actor_id: d.approver_of_record.clone(),
         actor_type: Some(ActorType::Channel),
-        user_sid: None,
+        user_sid: Some(user.username),
         user_upn: d.ticket_approver.clone(),
         email: d.ticket_approver.clone().filter(|a| a.contains('@')),
         roles: std::collections::BTreeSet::new(),
@@ -928,7 +1075,7 @@ fn apply_one(
         actor_type: ActorType::Channel,
         actor_id: d.approver_of_record.clone(),
         channel: DecidedVia::Itsm,
-        permissions: [permission].into_iter().collect(),
+        permissions,
     };
     let ticket = d.ticket_number.as_deref().unwrap_or(&d.ticket_id);
     let comment = format!(
@@ -958,7 +1105,7 @@ fn apply_one(
             None,
             Some(comment),
             ev_id,
-            state.now_secs(),
+            now,
             true,
         )
         .map_err(|e| format!("{e:?}"))?;

@@ -1156,6 +1156,31 @@ impl AuthStore {
         self.lock().users.get(user_id).cloned()
     }
 
+    /// Looks up one user in `tenant_id` by exact user ID or case-insensitive username.
+    #[must_use]
+    pub fn find_user_in_tenant(
+        &self,
+        tenant_id: &str,
+        id_or_username: &str,
+    ) -> Option<UserAccount> {
+        let key = id_or_username.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let guard = self.lock();
+        if let Some(u) = guard.users.get(key)
+            && u.tenant_id == tenant_id
+        {
+            return Some(u.clone());
+        }
+        let norm = key.to_ascii_lowercase();
+        guard
+            .users
+            .values()
+            .find(|u| u.tenant_id == tenant_id && u.username_norm == norm)
+            .cloned()
+    }
+
     /// Hydrates a persisted user account (e.g. a break-glass admin created by
     /// `palisade-server create-admin`) into the in-memory auth store.
     pub fn upsert_hydrated_user(&self, user: UserAccount) {
@@ -1533,9 +1558,20 @@ impl AuthStore {
         let user = guard
             .users
             .get(&session_snapshot.user_id)
-            .filter(|u| u.status == AccountStatus::Active)
             .cloned()
             .ok_or(AuthError::SessionInvalid("account disabled"))?;
+        if user.status != AccountStatus::Active {
+            if let Some(sess) = guard.sessions.get_mut(&sess_id) {
+                sess.revoked_at_secs = Some(now_secs);
+            }
+            return Err(AuthError::SessionInvalid("account disabled"));
+        }
+        if user.expires_at_secs.is_some_and(|exp| now_secs >= exp) {
+            if let Some(sess) = guard.sessions.get_mut(&sess_id) {
+                sess.revoked_at_secs = Some(now_secs);
+            }
+            return Err(AuthError::SessionInvalid("account expired"));
+        }
         Ok((user, session_snapshot))
     }
 
@@ -2371,5 +2407,83 @@ mod tests {
             Some("csrf456")
         );
         assert_eq!(extract_cookie_from_headers(&headers, "missing"), None);
+    }
+
+    #[test]
+    fn authenticate_session_rejects_and_revokes_expired_account() {
+        let store = AuthStore::with_params(Argon2Params::for_tests());
+        let summary = store
+            .create_user(
+                test_uuid(30),
+                "t1".to_owned(),
+                "temp-admin".to_owned(),
+                "temp@example.com".to_owned(),
+                "Temp Admin".to_owned(),
+                "super-long-expiry-passphrase",
+                false,
+                false,
+            )
+            .unwrap();
+        let mut user = store.get_user(&summary.id).unwrap();
+        user.expires_at_secs = Some(1_700_001_000);
+        store.upsert_hydrated_user(user);
+
+        let (_, issued) = store
+            .login_with_policy(
+                "t1",
+                "temp-admin",
+                "super-long-expiry-passphrase",
+                None,
+                "198.51.100.11",
+                "browser",
+                false,
+                false,
+                1800,
+                7200,
+                test_uuid(31),
+                1_700_000_000,
+            )
+            .unwrap();
+
+        // Valid before account expiry.
+        assert!(
+            store
+                .authenticate_session(
+                    &issued.raw_session_token,
+                    "198.51.100.11",
+                    "browser",
+                    SessionIpBinding::Exact,
+                    true,
+                    1800,
+                    1_700_000_999,
+                )
+                .is_ok()
+        );
+
+        // Rejected once account reaches expires_at_secs and session is revoked.
+        let err = store
+            .authenticate_session(
+                &issued.raw_session_token,
+                "198.51.100.11",
+                "browser",
+                SessionIpBinding::Exact,
+                true,
+                1800,
+                1_700_001_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, AuthError::SessionInvalid("account expired")));
+        let err2 = store
+            .authenticate_session(
+                &issued.raw_session_token,
+                "198.51.100.11",
+                "browser",
+                SessionIpBinding::Exact,
+                true,
+                1800,
+                1_700_000_500,
+            )
+            .unwrap_err();
+        assert!(matches!(err2, AuthError::SessionInvalid("session revoked")));
     }
 }

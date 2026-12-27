@@ -380,10 +380,16 @@ fn resolve_approver(
     approver_id: &str,
     channel: ChannelKind,
 ) -> Result<Approver, GatewayError> {
+    let now_secs = state.now_secs();
     let user = state
         .auth
         .get_user(approver_id)
-        .filter(|u| u.status == AccountStatus::Active)
+        .filter(|u| {
+            u.status == AccountStatus::Active
+                && u.expires_at_secs.is_none_or(|exp| now_secs < exp)
+                && (channel != ChannelKind::InboundWebhook
+                    || (!u.is_break_glass && !u.is_instance_operator))
+        })
         .ok_or(GatewayError::UnknownApprover)?;
     if user.tenant_id != tenant_id
         && !state

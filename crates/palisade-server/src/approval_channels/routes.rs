@@ -59,7 +59,7 @@ use super::{
 };
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{ActorKind, AuditCategory, AuditOutcome, AuditSeverity, AuthMethod};
-use crate::mgmt::auth::Principal;
+use crate::mgmt::auth::{AccountStatus, Principal};
 use crate::mgmt::routes::{
     RouteAccess, audit_action_required, authorize_request, client_ip_from_headers,
     decode_json_body, next_id_or_500, parse_query_map, problem_resp, request_id_from_headers,
@@ -411,35 +411,72 @@ async fn create_integration(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let now = state.now_secs();
     if let IntegrationSpec::InboundWebhook {
         service_approver_id,
         ..
     } = &input.spec
-        && state
+    {
+        let Some(user) = state
             .auth
             .get_user(service_approver_id)
-            .is_none_or(|u| u.tenant_id != p.acting_tenant)
-    {
-        return problem_resp(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation",
-            "Validation failed",
-            "service_approver_id must be a user of this tenant",
-        );
+            .filter(|u| u.tenant_id == p.acting_tenant)
+        else {
+            return problem_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation",
+                "Validation failed",
+                "service_approver_id must be a user of this tenant",
+            );
+        };
+        if user.status != AccountStatus::Active
+            || user.expires_at_secs.is_some_and(|exp| now >= exp)
+        {
+            return problem_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation",
+                "Validation failed",
+                "service_approver_id must be an active, non-expired user",
+            );
+        }
+        if user.is_break_glass || user.is_instance_operator {
+            return problem_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation",
+                "Validation failed",
+                "service_approver_id cannot be a break-glass or instance-operator account",
+            );
+        }
+        let ancestors = state.tenants.ancestors_of(&p.acting_tenant);
+        let target_perms =
+            state
+                .rbac
+                .effective_permissions(&user.id, &p.acting_tenant, &ancestors, now);
+        let over = crate::api_auth::grant_ceiling_violations(target_perms, p.permissions);
+        if !over.is_empty() {
+            return problem_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Forbidden",
+                format!(
+                    "cannot bind service_approver_id with permissions you do not hold: {}",
+                    over.join(", ")
+                ),
+            );
+        }
     }
     let id = match next_id_or_500(&state) {
         Ok(v) => v.to_string(),
         Err(r) => return *r,
     };
-    let (integration, secret) = match state.approval_channels.create_integration(
-        &p.acting_tenant,
-        id,
-        input,
-        state.now_secs(),
-    ) {
-        Ok(v) => v,
-        Err(e) => return channel_error(e),
-    };
+    let (integration, secret) =
+        match state
+            .approval_channels
+            .create_integration(&p.acting_tenant, id, input, now)
+        {
+            Ok(v) => v,
+            Err(e) => return channel_error(e),
+        };
     let view = integration.view();
     if let Err(r) = audit_config(
         &state,

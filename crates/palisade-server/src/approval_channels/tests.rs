@@ -1341,6 +1341,117 @@ async fn inbound_service_approver_without_permission_is_refused() {
 }
 
 #[tokio::test]
+async fn inbound_webhook_enforces_grant_ceiling_and_rejects_break_glass_and_expired_approver() {
+    let h = Harness::new();
+    let admin_id = h.user("admin", "admin@corp.example", "Super Admin");
+    let svc_id = h.user("svc-itsm", "svc@corp.example", "Request Manager");
+
+    // 1. A token with only integration.manage cannot bind a Request Manager or Super Admin
+    //    as service_approver_id (grant ceiling violation).
+    let low_priv = h
+        .state
+        .api_tokens
+        .issue(
+            crate::token::CreateTokenRequest {
+                tenant: palisade_proto::events::TenantId(h.state.root_tenant_id),
+                env: "test".to_owned(),
+                scopes: vec![
+                    "integration.manage".to_owned(),
+                    "integration.view".to_owned(),
+                ],
+                description: "low priv integration admin".to_owned(),
+                created_by: "tester".to_owned(),
+                expires_at: None,
+            },
+            h.state.clock.now(),
+        )
+        .unwrap();
+    let payload = json!({
+        "name": "escalating-hook",
+        "spec": {
+            "kind": "inbound_webhook",
+            "service_approver_id": admin_id,
+            "mapping": serde_json::to_value(mapping()).unwrap(),
+        },
+    })
+    .to_string();
+    let res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/approvals/channels/integrations")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", low_priv.token.expose()),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 2. Break-glass and expired users cannot be bound as service_approver_id even by Super Admin.
+    let bg = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            h.tenant.clone(),
+            "bg-svc".to_owned(),
+            "bg@corp.example".to_owned(),
+            "Break Glass".to_owned(),
+            PASSWORD,
+            true,
+            false,
+        )
+        .unwrap();
+    let s = h.login("admin").await;
+    let (st, body) = h
+        .as_user(
+            &s,
+            "POST",
+            "/api/v1/approvals/channels/integrations",
+            Some(json!({
+                "name": "bg-hook",
+                "spec": {
+                    "kind": "inbound_webhook",
+                    "service_approver_id": bg.id,
+                    "mapping": serde_json::to_value(mapping()).unwrap(),
+                },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // 3. Binding a valid service user succeeds, and expiring that user blocks subsequent callbacks.
+    let (iid, secret) = inbound_integration(&h, &svc_id).await;
+    let mut svc_user = h.state.auth.get_user(&svc_id).unwrap();
+    svc_user.expires_at_secs = Some(h.state.now_secs() - 1);
+    h.state.auth.upsert_hydrated_user(svc_user);
+
+    let req = h.request("default", None);
+    let now = h.state.now_secs();
+    let cb = json!({ "approval": { "request": req.id, "state": "approved" } }).to_string();
+    let (st, _, out) = h
+        .signed(
+            &format!("/api/v1/approvals/channels/inbound/{iid}"),
+            &[
+                (
+                    "x-palisade-signature",
+                    inbound_webhook::sign(secret.as_bytes(), now, cb.as_bytes()),
+                ),
+                ("idempotency-key", "expired-1".to_owned()),
+            ],
+            cb.as_bytes(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(h.status(&req.id).status, RequestStatus::Pending);
+}
+
+#[tokio::test]
 async fn config_api_round_trips_and_validates() {
     let h = Harness::new();
     h.user("admin", "admin@corp.example", "Super Admin");
