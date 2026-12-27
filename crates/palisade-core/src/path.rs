@@ -151,24 +151,53 @@ pub fn normalize_with(raw: &str, volumes: &VolumeMap) -> NormalizedPath {
     path
 }
 
+/// Strips a leading Win32 or NT object-manager device-namespace prefix.
+fn strip_leading_nt_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("\\\\?\\")
+        .or_else(|| s.strip_prefix("\\\\.\\"))
+        .or_else(|| s.strip_prefix("\\??\\"))
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "\\GLOBAL??\\"))
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "\\DosDevices\\"))
+}
+
+/// Strips a nested NT object-manager DOS-device namespace prefix.
+fn strip_nested_nt_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("??\\")
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "GLOBAL??\\"))
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "DosDevices\\"))
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "Global\\"))
+}
+
 /// One pass of the rules.
 fn normalize_once(raw: &str, volumes: &VolumeMap) -> NormalizedPath {
     let s = collapse_separators(raw);
 
-    if let Some(rest) = ["\\\\?\\", "\\??\\", "\\\\.\\"]
-        .iter()
-        .find_map(|p| s.strip_prefix(p))
-    {
+    if let Some(mut rest) = strip_leading_nt_prefix(&s) {
+        loop {
+            if let Some(after_gr) = strip_prefix_ignore_ascii_case(rest, "GLOBALROOT\\") {
+                if starts_with_ignore_ascii_case(after_gr, "Device\\") {
+                    let mut device = String::with_capacity(1 + after_gr.len());
+                    device.push('\\');
+                    device.push_str(after_gr);
+                    return device_path(&device, volumes);
+                }
+                if let Some(next) = strip_nested_nt_prefix(after_gr) {
+                    rest = next;
+                    continue;
+                }
+                break;
+            }
+            if let Some(next) = strip_nested_nt_prefix(rest) {
+                rest = next;
+                continue;
+            }
+            break;
+        }
         if let Some(unc) = strip_prefix_ignore_ascii_case(rest, "UNC\\") {
             return unc_path(unc);
         }
         if let Some(path) = drive_path(rest) {
             return path;
-        }
-        if let Some(device) = strip_prefix_ignore_ascii_case(rest, "GLOBALROOT")
-            && starts_with_ignore_ascii_case(device, DEVICE_PREFIX)
-        {
-            return device_path(device, volumes);
         }
         return opaque_device(rest);
     }
@@ -415,7 +444,13 @@ fn relative_path(s: &str) -> NormalizedPath {
         ("", Some(p)) => {
             p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':'
         }
-        ("\\", Some(p)) => parts.len() >= 2 && (p.eq_ignore_ascii_case("Device") || p == "??"),
+        ("\\", Some(p)) => {
+            parts.len() >= 2
+                && (p.eq_ignore_ascii_case("Device")
+                    || p == "??"
+                    || p.eq_ignore_ascii_case("GLOBAL??")
+                    || p.eq_ignore_ascii_case("DosDevices"))
+        }
         _ => false,
     };
     if reads_as_prefix {

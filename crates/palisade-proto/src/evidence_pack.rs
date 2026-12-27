@@ -967,4 +967,72 @@ mod tests {
         assert_eq!(parse_public_key(pem.as_bytes()).unwrap(), key);
         assert_eq!(parse_public_key(key.spki_der()).unwrap(), key);
     }
+
+    #[test]
+    fn zip_smuggling_against_signed_evidence_pack_is_rejected() {
+        let (pack, public) = signed_pack();
+        let opts = pinned(&public);
+        let base = &pack.zip;
+        let eocd = base.len() - 22;
+        let cd_offset = u32::from_le_bytes(base[eocd + 16..eocd + 20].try_into().unwrap());
+        let total_entries = u16::from_le_bytes(base[eocd + 10..eocd + 12].try_into().unwrap());
+
+        // Prepend a forged local entry and shift every CD local_offset and EOCD cd_offset.
+        let forged_zip = rezip(&[ZipEntry {
+            name: "index.html".into(),
+            data: b"<html>forged</html>".to_vec(),
+        }]);
+        let forged_eocd = forged_zip.len() - 22;
+        let shift = u32::from_le_bytes(
+            forged_zip[forged_eocd + 16..forged_eocd + 20]
+                .try_into()
+                .unwrap(),
+        );
+        let shift_usize = usize::try_from(shift).unwrap();
+        let mut smuggled = Vec::with_capacity(shift_usize + base.len());
+        smuggled.extend_from_slice(&forged_zip[..shift_usize]);
+        smuggled.extend_from_slice(base);
+        let new_eocd = smuggled.len() - 22;
+        let new_cd_offset = cd_offset + shift;
+        smuggled[new_eocd + 16..new_eocd + 20].copy_from_slice(&new_cd_offset.to_le_bytes());
+        let mut cur = usize::try_from(new_cd_offset).unwrap();
+        for _ in 0..total_entries {
+            let old_loc = u32::from_le_bytes(smuggled[cur + 42..cur + 46].try_into().unwrap());
+            smuggled[cur + 42..cur + 46].copy_from_slice(&(old_loc + shift).to_le_bytes());
+            let nlen = usize::from(u16::from_le_bytes(
+                smuggled[cur + 28..cur + 30].try_into().unwrap(),
+            ));
+            let elen = usize::from(u16::from_le_bytes(
+                smuggled[cur + 30..cur + 32].try_into().unwrap(),
+            ));
+            let clen = usize::from(u16::from_le_bytes(
+                smuggled[cur + 32..cur + 34].try_into().unwrap(),
+            ));
+            cur += 46 + nlen + elen + clen;
+        }
+        assert!(matches!(
+            verify(&smuggled, &opts),
+            Err(EvidenceError::Archive(_))
+        ));
+
+        // Appending a trailing comment to a signed pack must also fail.
+        let mut commented = base.clone();
+        commented[eocd + 20..eocd + 22].copy_from_slice(&5u16.to_le_bytes());
+        commented.extend_from_slice(b"extra");
+        assert!(matches!(
+            verify(&commented, &opts),
+            Err(EvidenceError::Archive(_))
+        ));
+
+        // Flipping data-descriptor flag on the first entry must fail.
+        let mut data_desc = base.clone();
+        let flags = (0x0800u16 | 0x0008).to_le_bytes();
+        data_desc[6..8].copy_from_slice(&flags);
+        let cd_pos = usize::try_from(cd_offset).unwrap();
+        data_desc[cd_pos + 8..cd_pos + 10].copy_from_slice(&flags);
+        assert!(matches!(
+            verify(&data_desc, &opts),
+            Err(EvidenceError::Archive(_))
+        ));
+    }
 }

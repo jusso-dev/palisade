@@ -270,7 +270,83 @@ mod path {
                 "C:\\x",
                 PathKind::Drive,
             ),
+            // NT object-manager prefixes (`\GLOBAL??\`, `\DosDevices\`, `GLOBALROOT\...`).
+            (
+                "\\GLOBAL??\\C:\\Windows\\System32\\cmd.exe",
+                "C:\\Windows\\System32\\cmd.exe",
+                PathKind::Drive,
+            ),
+            (
+                "\\global??\\c:\\Tools\\a.exe::$DATA",
+                "C:\\Tools\\a.exe",
+                PathKind::Drive,
+            ),
+            (
+                "\\DosDevices\\C:\\Windows\\System32\\cmd.exe",
+                "C:\\Windows\\System32\\cmd.exe",
+                PathKind::Drive,
+            ),
+            (
+                "\\dosdevices\\Global\\C:\\Tools\\a.exe",
+                "C:\\Tools\\a.exe",
+                PathKind::Drive,
+            ),
+            (
+                "\\\\?\\GLOBALROOT\\??\\C:\\Windows\\System32\\cmd.exe",
+                "C:\\Windows\\System32\\cmd.exe",
+                PathKind::Drive,
+            ),
+            (
+                "\\\\?\\GLOBALROOT\\GLOBAL??\\C:\\Windows\\System32\\cmd.exe",
+                "C:\\Windows\\System32\\cmd.exe",
+                PathKind::Drive,
+            ),
+            (
+                "\\\\?\\GLOBALROOT\\DosDevices\\C:\\Windows\\System32\\cmd.exe",
+                "C:\\Windows\\System32\\cmd.exe",
+                PathKind::Drive,
+            ),
+            (
+                "\\\\?\\GLOBALROOT\\??\\GLOBALROOT\\DosDevices\\C:\\a.exe::$DATA",
+                "C:\\a.exe",
+                PathKind::Drive,
+            ),
+            (
+                "\\GLOBAL??\\UNC\\srv\\share\\a.exe",
+                "\\\\srv\\share\\a.exe",
+                PathKind::Unc,
+            ),
+            (
+                "\\DosDevices\\UNC\\srv\\share\\a.exe",
+                "\\\\srv\\share\\a.exe",
+                PathKind::Unc,
+            ),
+            (
+                "\\\\?\\GLOBALROOT\\??\\UNC\\srv\\share\\a.exe",
+                "\\\\srv\\share\\a.exe",
+                PathKind::Unc,
+            ),
+            (
+                "\\\\?\\GLOBALROOT\\??\\GLOBALROOT\\Device\\HarddiskVolume3\\x",
+                "C:\\x",
+                PathKind::Drive,
+            ),
+            (
+                "\\\\?\\GLOBALROOT\\a\\..\\GLOBAL??\\C:\\x",
+                "C:\\x",
+                PathKind::Drive,
+            ),
             // A relative path never becomes an absolute one.
+            (
+                "\\GLOBAL??::$INDEX_ALLOCATION\\C:\\x",
+                "\\.\\GLOBAL??\\C:\\x",
+                PathKind::Relative,
+            ),
+            (
+                "\\DosDevices::$INDEX_ALLOCATION\\C:\\x",
+                "\\.\\DosDevices\\C:\\x",
+                PathKind::Relative,
+            ),
             (
                 "\\Device::$INDEX_ALLOCATION\\HarddiskVolume3\\x",
                 "\\.\\Device\\HarddiskVolume3\\x",
@@ -419,6 +495,9 @@ mod path {
             Just(String::from("HarddiskVolume3")),
             Just(String::from("GLOBALROOT")),
             Just(String::from("??")),
+            Just(String::from("GLOBAL??")),
+            Just(String::from("DosDevices")),
+            Just(String::from("Global")),
             Just(String::from("C:")),
             Just(String::from("UNC")),
             Just(String::from("..::$INDEX_ALLOCATION")),
@@ -441,13 +520,20 @@ mod path {
                 Just("\\\\"),
                 Just("\\\\?\\"),
                 Just("\\??\\"),
+                Just("\\GLOBAL??\\"),
+                Just("\\DosDevices\\"),
                 Just("\\\\.\\"),
                 Just("\\\\?\\UNC\\"),
                 Just("\\Device\\HarddiskVolume3"),
                 Just("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3"),
+                Just("\\\\?\\GLOBALROOT\\??\\"),
+                Just("\\\\?\\GLOBALROOT\\GLOBAL??\\"),
+                Just("\\\\?\\GLOBALROOT\\DosDevices\\"),
                 Just("\\\\?\\GLOBALROOT\\"),
                 Just("\\::$INDEX_ALLOCATION\\"),
                 Just("\\??::$INDEX_ALLOCATION\\"),
+                Just("\\GLOBAL??::$INDEX_ALLOCATION\\"),
+                Just("\\DosDevices::$INDEX_ALLOCATION\\"),
             ],
             proptest::collection::vec(segment(), 0..6),
             prop_oneof![Just("\\"), Just("/"), Just("\\\\")],
@@ -472,6 +558,12 @@ mod path {
             let b = flat.as_bytes();
             let absolute_start = flat.starts_with("\\\\")
                 || flat.starts_with("\\??\\")
+                || flat
+                    .get(..10)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("\\GLOBAL??\\"))
+                || flat
+                    .get(..12)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("\\DosDevices\\"))
                 || flat.get(..8).is_some_and(|h| h.eq_ignore_ascii_case("\\Device\\"))
                 || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\');
             if !absolute_start {

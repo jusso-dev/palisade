@@ -110,10 +110,24 @@ impl AllowedType {
         matches!(self, Self::Script(_))
     }
 
-    /// Classifies a filename or path by its extension (case-insensitive).
+    /// Classifies a filename or path by its extension (case-insensitive),
+    /// stripping device prefixes, collapsing `.`/`..`, and removing NTFS ADS
+    /// suffixes (`:stream`, `::$DATA`) and trailing dots/spaces first.
     #[must_use]
     pub fn from_path(path: &str) -> Self {
-        let leaf = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        let norm = normalize_path(path);
+        let leaf = match norm.rsplit_once('\\') {
+            Some((_, name)) => name,
+            None => {
+                let b = norm.as_bytes();
+                if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                    &norm[2..]
+                } else {
+                    norm.as_str()
+                }
+            }
+        };
+        let leaf = strip_segment_ads(leaf);
         let Some((_, ext)) = leaf.rsplit_once('.') else {
             return Self::Other;
         };
@@ -353,44 +367,232 @@ impl fmt::Display for PathExpandError {
 
 impl std::error::Error for PathExpandError {}
 
-/// Normalizes path separators to `\` and strips trailing separators (preserving UNC `\\` prefix).
-#[must_use]
-pub fn normalize_path(path: &str) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let replaced = trimmed.replace('/', "\\");
-    let is_unc = replaced.starts_with("\\\\");
-    let body = if is_unc {
-        replaced.trim_start_matches('\\')
-    } else {
-        replaced.as_str()
-    };
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
 
-    let mut out = String::with_capacity(replaced.len());
-    if is_unc {
-        out.push_str("\\\\");
+fn strip_leading_nt_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("\\\\?\\")
+        .or_else(|| s.strip_prefix("\\\\.\\"))
+        .or_else(|| s.strip_prefix("\\??\\"))
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "\\GLOBAL??\\"))
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "\\DosDevices\\"))
+}
+
+fn strip_nested_nt_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("??\\")
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "GLOBAL??\\"))
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "DosDevices\\"))
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "Global\\"))
+}
+
+const MAX_CANONICALIZE_PASSES: usize = 8;
+
+fn is_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\')
+}
+
+fn is_drive_relative(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] != b'\\'
+}
+
+fn collapse_separators(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .peekable();
+    let mut leading = 0usize;
+    while chars.peek() == Some(&'\\') {
+        chars.next();
+        leading += 1;
     }
-    let mut prev_sep = false;
-    for ch in body.chars() {
-        if ch == '\\' {
-            if !prev_sep {
-                out.push('\\');
-                prev_sep = true;
-            }
-        } else {
+    out.push_str(match leading {
+        0 => "",
+        1 => "\\",
+        _ => "\\\\",
+    });
+    let mut prev_sep = leading > 0;
+    for ch in chars {
+        let is_sep = ch == '\\';
+        if !(is_sep && prev_sep) {
             out.push(ch);
-            prev_sep = false;
         }
-    }
-    while out.len() > if is_unc { 2 } else { 1 } && out.ends_with('\\') {
-        out.pop();
+        prev_sep = is_sep;
     }
     out
 }
 
-/// Returns `true` if `path` is a UNC network share path (`\\server\share` or `\\?\UNC\...`).
+fn strip_segment_ads(seg: &str) -> &str {
+    let b = seg.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b':')
+    {
+        return &seg[..2];
+    }
+    let without_stream = seg.split_once(':').map_or(seg, |(name, _)| name);
+    if matches!(without_stream, "" | "." | "..") {
+        without_stream
+    } else {
+        without_stream.trim_end_matches(['.', ' '])
+    }
+}
+
+fn canonicalize_path_once(path: &str, reject_escape: bool) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let collapsed = collapse_separators(trimmed);
+
+    // Iteratively normalize Win32 / NT object-manager device prefixes.
+    let mut normalized_base = collapsed;
+    let mut opaque_device = false;
+    let mut became_unc = false;
+    if let Some(mut rest) = strip_leading_nt_prefix(&normalized_base) {
+        loop {
+            if let Some(after_gr) = strip_prefix_ignore_ascii_case(rest, "GLOBALROOT\\") {
+                if let Some(next) = strip_nested_nt_prefix(after_gr) {
+                    rest = next;
+                    continue;
+                }
+                break;
+            }
+            if let Some(next) = strip_nested_nt_prefix(rest) {
+                rest = next;
+                continue;
+            }
+            if let Some(unc_rest) = strip_prefix_ignore_ascii_case(rest, "UNC\\") {
+                rest = unc_rest;
+                became_unc = true;
+                break;
+            }
+            break;
+        }
+        if became_unc {
+            normalized_base = format!("\\\\{rest}");
+        } else if is_drive_prefix(rest) {
+            normalized_base = rest.to_owned();
+        } else {
+            opaque_device = true;
+            normalized_base = format!("\\\\?\\{rest}");
+        }
+    }
+
+    let mut drive_relative = false;
+    let (root_prefix, tail): (String, &str) = if opaque_device {
+        let body = normalized_base
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&normalized_base);
+        let (dev, rest) = body.split_at(body.find('\\').unwrap_or(body.len()));
+        (format!("\\\\?\\{dev}"), rest)
+    } else if became_unc || normalized_base.starts_with("\\\\") {
+        let body = normalized_base.trim_start_matches('\\');
+        let (raw_server, after_server) = body.split_at(body.find('\\').unwrap_or(body.len()));
+        let server = strip_segment_ads(raw_server);
+        if matches!(server, "" | "." | ".." | "?" | "??") {
+            return if reject_escape {
+                None
+            } else {
+                Some(normalized_base)
+            };
+        }
+        let after_server = after_server.trim_start_matches('\\');
+        let (raw_share, rest) =
+            after_server.split_at(after_server.find('\\').unwrap_or(after_server.len()));
+        let share = strip_segment_ads(raw_share);
+        if matches!(share, "." | "..") {
+            return if reject_escape {
+                None
+            } else {
+                Some(normalized_base)
+            };
+        }
+        if share.is_empty() {
+            (format!("\\\\{server}"), rest)
+        } else {
+            (format!("\\\\{server}\\{share}"), rest)
+        }
+    } else if is_drive_prefix(&normalized_base) {
+        (normalized_base[..2].to_owned(), &normalized_base[2..])
+    } else if is_drive_relative(&normalized_base) {
+        drive_relative = true;
+        (normalized_base[..2].to_owned(), &normalized_base[2..])
+    } else if let Some(rest) = normalized_base.strip_prefix('\\') {
+        ("\\".to_owned(), rest)
+    } else {
+        let (first, rest) =
+            normalized_base.split_at(normalized_base.find('\\').unwrap_or(normalized_base.len()));
+        if first.len() > 2 && first.starts_with('%') && first.ends_with('%') {
+            (first.to_owned(), rest)
+        } else {
+            (String::new(), normalized_base.as_str())
+        }
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for raw_seg in tail.split('\\') {
+        let seg = strip_segment_ads(raw_seg);
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() && reject_escape {
+                    return None;
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+
+    let out = if root_prefix.is_empty() {
+        stack.join("\\")
+    } else if root_prefix == "\\" {
+        format!("\\{}", stack.join("\\"))
+    } else if stack.is_empty() {
+        root_prefix
+    } else if drive_relative {
+        format!("{root_prefix}{}", stack.join("\\"))
+    } else {
+        format!("{root_prefix}\\{}", stack.join("\\"))
+    };
+    Some(out)
+}
+
+fn canonicalize_path_inner(path: &str, reject_escape: bool) -> Option<String> {
+    let mut current = canonicalize_path_once(path, reject_escape)?;
+    for _ in 1..MAX_CANONICALIZE_PASSES {
+        let next = canonicalize_path_once(&current, reject_escape)?;
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    Some(current)
+}
+
+/// Canonicalizes a path for security-sensitive matching: normalizes separators
+/// and device prefixes, strips NTFS ADS suffixes (`:stream`/`::$DATA`), and
+/// lexically collapses `.`/`..`, returning `None` if the path is empty or any
+/// `..` segment attempts to escape above the root.
+#[must_use]
+pub(crate) fn canonicalize_path(path: &str) -> Option<String> {
+    let out = canonicalize_path_inner(path, true)?;
+    (!out.is_empty()).then_some(out)
+}
+
+/// Normalizes path separators to `\`, strips Win32/NT device prefixes and NTFS
+/// ADS suffixes, lexically collapses `.`/`..`, and strips trailing separators
+/// (preserving UNC `\\` prefix).
+#[must_use]
+pub fn normalize_path(path: &str) -> String {
+    canonicalize_path_inner(path, false).unwrap_or_default()
+}
+
+/// Returns `true` if `path` is a UNC network share path (`\\server\share`,
+/// `\\?\UNC\...`, `\??\UNC\...`, `\GLOBAL??\UNC\...`, or `\DosDevices\UNC\...`).
 #[must_use]
 pub fn is_unc_path(path: &str) -> bool {
     let norm = normalize_path(path);
@@ -401,14 +603,9 @@ pub fn is_unc_path(path: &str) -> bool {
     norm.starts_with("\\\\") && !lower.starts_with("\\\\?\\") && !lower.starts_with("\\\\.\\")
 }
 
-/// Expands `%VAR%` environment placeholders in `pattern` using `env` (ASCII case-insensitive).
-///
-/// # Errors
-///
-/// Returns [`PathExpandError::UnterminatedVariable`] if a `%` has no matching
-/// closing `%`, or [`PathExpandError::MissingVariable`] if a referenced variable
-/// is absent or empty.
-pub fn expand_env_vars(
+/// Expands `%VAR%` environment placeholders in `pattern` without normalizing or
+/// clamping `..` escapes, so callers can enforce strict root-escape rejection.
+pub(crate) fn expand_env_vars_raw(
     pattern: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<String, PathExpandError> {
@@ -434,7 +631,21 @@ pub fn expand_env_vars(
         rest = &after_start[end + 1..];
     }
     out.push_str(rest);
-    Ok(normalize_path(&out))
+    Ok(out)
+}
+
+/// Expands `%VAR%` environment placeholders in `pattern` using `env` (ASCII case-insensitive).
+///
+/// # Errors
+///
+/// Returns [`PathExpandError::UnterminatedVariable`] if a `%` has no matching
+/// closing `%`, or [`PathExpandError::MissingVariable`] if a referenced variable
+/// is absent or empty.
+pub fn expand_env_vars(
+    pattern: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<String, PathExpandError> {
+    expand_env_vars_raw(pattern, env).map(|out| normalize_path(&out))
 }
 
 /// Checks whether `path` falls in or equals one of the hard-coded denied locations.
@@ -443,6 +654,11 @@ pub fn expand_env_vars(
 #[must_use]
 pub fn is_hardcoded_denied_root(path: &str) -> Option<&'static str> {
     let lower = normalize_path(path).to_ascii_lowercase();
+    let haystack = if is_drive_relative(&lower) {
+        format!("\\{}", &lower[2..])
+    } else {
+        lower.clone()
+    };
     for &(needle, reason) in DENIED_ROOT_PATTERNS {
         if needle.starts_with('%') {
             if lower == needle
@@ -451,7 +667,7 @@ pub fn is_hardcoded_denied_root(path: &str) -> Option<&'static str> {
             {
                 return Some(reason);
             }
-        } else if segment_subpath_match(&lower, needle) {
+        } else if segment_subpath_match(&haystack, needle) {
             return Some(reason);
         }
     }
@@ -512,8 +728,12 @@ fn opt_eq_ascii_ci(actual: Option<&str>, expected: &str) -> bool {
 /// - `?` matches any single character other than `\`.
 #[must_use]
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let pat = normalize_path(pattern).to_ascii_lowercase();
-    let txt = normalize_path(text).to_ascii_lowercase();
+    let Some(pat) = canonicalize_path(pattern).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    let Some(txt) = canonicalize_path(text).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
     let pat_segs: Vec<&str> = pat.split('\\').collect();
     let txt_segs: Vec<&str> = txt.split('\\').collect();
     match_segments(&pat_segs, &txt_segs)
@@ -568,8 +788,12 @@ fn match_segment(pat: &str, txt: &str) -> bool {
 /// The root may contain wildcards only in its final segment (e.g., `D:\dev\proj-*`).
 #[must_use]
 pub(crate) fn path_under_root(expanded_root: &str, candidate_path: &str) -> bool {
-    let root_norm = normalize_path(expanded_root).to_ascii_lowercase();
-    let cand_norm = normalize_path(candidate_path).to_ascii_lowercase();
+    let Some(root_norm) = canonicalize_path(expanded_root).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    let Some(cand_norm) = canonicalize_path(candidate_path).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
     let root_segs: Vec<&str> = root_norm.split('\\').collect();
     let cand_segs: Vec<&str> = cand_norm.split('\\').collect();
     if cand_segs.len() < root_segs.len() {

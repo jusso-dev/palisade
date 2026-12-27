@@ -233,11 +233,64 @@ const SCRIPT_HOSTS: &[&str] = &[
 
 fn basename(path: &str) -> String {
     let folded = palisade_core::upcase::fold(&path.replace('/', "\\"));
-    folded
-        .rsplit('\\')
-        .next()
-        .unwrap_or_default()
+    let leaf = match folded.rsplit_once('\\') {
+        Some((_, name)) => name,
+        None => {
+            let b = folded.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                &folded[2..]
+            } else {
+                folded.as_str()
+            }
+        }
+    };
+    let without_ads = leaf.split_once(':').map_or(leaf, |(name, _)| name);
+    without_ads
+        .trim_end_matches(['.', ' '])
         .to_ascii_lowercase()
+}
+
+fn strip_flag_prefix(arg: &str) -> Option<&str> {
+    arg.strip_prefix('/').or_else(|| arg.strip_prefix('-'))
+}
+
+fn parse_canonical_u64(raw: &str) -> Option<u64> {
+    let mut s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        s = inner.trim();
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        let s = s.strip_prefix('+').unwrap_or(s);
+        if s.is_empty() {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    }
+}
+
+fn contains_ordinal_24(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'#' {
+            continue;
+        }
+        let mut rest = &text[idx + 1..];
+        if let Some(after_plus) = rest.strip_prefix('+') {
+            rest = after_plus;
+        }
+        let digits_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digits_end > 0 && rest[..digits_end].parse::<u32>() == Ok(24) {
+            return true;
+        }
+    }
+    false
 }
 
 fn eq_ci(a: &str, b: &str) -> bool {
@@ -479,7 +532,7 @@ impl CredentialGuard {
                 None
             }
             RegistryOp::SetValue { data } => {
-                let on = data.trim() == "1" || data.trim().eq_ignore_ascii_case("0x1");
+                let on = parse_canonical_u64(data) == Some(1);
                 if on
                     && value_is(os_ids::WDIGEST_USE_LOGON_CREDENTIAL)
                     && under(os_ids::WDIGEST_KEY)
@@ -609,7 +662,9 @@ impl CredentialGuard {
                     .then(|| suspicious("suspicious_actions.shadow_copy_create"))?
             }
             "cmdkey.exe" => {
-                let listing = rest.iter().any(|a| a == "/list" || a.starts_with("/list:"));
+                let listing = rest.iter().any(|a| {
+                    strip_flag_prefix(a).is_some_and(|f| f == "list" || f.starts_with("list:"))
+                });
                 let from_script = who
                     .parent_image
                     .as_deref()
@@ -626,7 +681,7 @@ impl CredentialGuard {
             "rundll32.exe" => {
                 let joined = rest.join(" ");
                 let comsvcs = joined.contains("comsvcs");
-                let dump = joined.contains("minidump") || joined.contains("#24");
+                let dump = joined.contains("minidump") || contains_ordinal_24(&joined);
                 if !(comsvcs && dump) || self.os_exempt_for_dump(who) {
                     return None;
                 }
@@ -703,14 +758,26 @@ impl CredentialGuard {
             }
             "add" => {
                 let key = rest.get(1)?;
-                let flag = |name: &str| {
-                    rest.iter()
-                        .position(|a| a == name)
-                        .and_then(|i| rest.get(i + 1))
-                        .map(String::as_str)
+                let args_after_key = rest.get(2..).unwrap_or_default();
+                let flag = |name: &str| -> Option<&str> {
+                    for (i, arg) in args_after_key.iter().enumerate() {
+                        let Some(stripped) = strip_flag_prefix(arg) else {
+                            continue;
+                        };
+                        if stripped == name {
+                            return args_after_key.get(i + 1).map(String::as_str);
+                        }
+                        if let Some(val) = stripped
+                            .strip_prefix(name)
+                            .and_then(|s| s.strip_prefix(':'))
+                        {
+                            return Some(val);
+                        }
+                    }
+                    None
                 };
-                let value = flag("/v")?;
-                let data = flag("/d").unwrap_or_default();
+                let value = flag("v")?;
+                let data = flag("d").unwrap_or_default();
                 self.check_registry(
                     who,
                     key,
@@ -736,22 +803,39 @@ impl CredentialGuard {
         who: &ProcessIdentity,
         host: &HostScope,
     ) -> Option<Finding> {
-        let on = |a: Option<&String>| a.is_some_and(|v| v == "on" || v == "yes" || v == "true");
+        let on = |a: Option<&String>| {
+            a.is_some_and(|v| {
+                matches!(v.as_str(), "on" | "yes" | "true") || parse_canonical_u64(v) == Some(1)
+            })
+        };
+        let has_flag = |name: &str| rest.iter().any(|a| strip_flag_prefix(a) == Some(name));
+        let has_set = has_flag("set");
+        let has_delete = has_flag("deletevalue");
+        let debug_val = |idx: usize| {
+            let next = rest.get(idx + 1);
+            if next.is_some_and(|v| v.starts_with('{') && v.ends_with('}')) {
+                rest.get(idx + 2)
+            } else {
+                next
+            }
+        };
         let mut hit = None;
         for (i, a) in rest.iter().enumerate() {
             let next = rest.get(i + 1);
-            let setting = match a.as_str() {
-                "/debug" | "debug" if on(next) => "boot_tamper.debug",
-                "/bootdebug" | "bootdebug" if on(next) => "boot_tamper.debug",
-                "testsigning" if on(next) => "boot_tamper.testsigning",
-                "nointegritychecks" if on(next) => "boot_tamper.nointegritychecks",
-                "safeboot" => "boot_tamper.safeboot",
+            let (setting, is_direct_flag) = match a.as_str() {
+                "/debug" | "-debug" | "/bootdebug" | "-bootdebug" if on(debug_val(i)) => {
+                    ("boot_tamper.debug", true)
+                }
+                "debug" | "bootdebug" if on(next) => ("boot_tamper.debug", false),
+                "testsigning" if on(next) => ("boot_tamper.testsigning", false),
+                "nointegritychecks" if on(next) => ("boot_tamper.nointegritychecks", false),
+                "safeboot" => ("boot_tamper.safeboot", false),
                 _ => continue,
             };
-            // Only `/set` (and `/debug on`) change the boot; `/deletevalue
-            // safeboot` restores it.
-            let is_set = rest.iter().any(|a| a == "/set") || setting == "boot_tamper.debug";
-            if is_set && !rest.iter().any(|a| a == "/deletevalue") {
+            // Only `/set`/`-set` (and `/debug`/`-debug` or `/bootdebug`/`-bootdebug` on)
+            // change the boot; `/deletevalue` or `-deletevalue` restores it.
+            let is_set = has_set || is_direct_flag;
+            if is_set && !has_delete {
                 hit = Some(setting);
                 break;
             }

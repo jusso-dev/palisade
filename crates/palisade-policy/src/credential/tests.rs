@@ -1772,3 +1772,224 @@ fn bootdebug_on_is_boot_tamper() {
         .is_none()
     );
 }
+
+#[test]
+fn nt_object_manager_prefixes_and_ads_cannot_bypass_credential_guard() {
+    let g = guard_with(block_all());
+    let stealer = unsigned(r"C:\Temp\stealer.exe");
+
+    for sam_path in [
+        r"\GLOBAL??\C:\Windows\System32\config\SAM",
+        r"\global??\C:\Windows\System32\config\SAM::$DATA",
+        r"\DosDevices\C:\Windows\System32\config\SAM",
+        r"\DosDevices\Global\C:\Windows\System32\config\SAM",
+        r"\\?\GLOBALROOT\??\C:\Windows\System32\config\SAM",
+        r"\\?\GLOBALROOT\GLOBAL??\C:\Windows\System32\config\SAM",
+        r"\\?\GLOBALROOT\DosDevices\C:\Windows\System32\config\SAM",
+        r"\\?\GLOBALROOT\??\GLOBALROOT\DosDevices\C:\Windows\System32\config\SAM::$DATA",
+        r"C:\Windows\System32::$INDEX_ALLOCATION\config\SAM",
+        r"C:\Windows\System32:$I30:$INDEX_ALLOCATION\config\SAM::$DATA",
+    ] {
+        let f = g
+            .check_file(&stealer, sam_path, &FileOp::Read, &host())
+            .unwrap_or_else(|| panic!("expected SAM block for {sam_path}"));
+        assert_eq!(f.rule_id, "os_stores.sam_hive", "{sam_path}");
+        assert!(f.blocks());
+    }
+
+    // Shadow copies accessed via \GLOBAL??\ or \DosDevices\ still resolve and set via_shadow_copy.
+    for shadow_path in [
+        r"\GLOBAL??\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\Windows\System32\config\SAM",
+        r"\DosDevices\GLOBALROOT\Device\HarddiskVolumeShadowCopy7\Windows\System32\config\SAM::$DATA",
+    ] {
+        let f = g
+            .check_file(&stealer, shadow_path, &FileOp::Read, &host())
+            .unwrap_or_else(|| panic!("expected shadow SAM block for {shadow_path}"));
+        assert_eq!(f.rule_id, "os_stores.sam_hive", "{shadow_path}");
+        assert!(f.via_shadow_copy, "{shadow_path}");
+    }
+
+    // LSASS handle checks catch NT object-manager spellings and ADS suffixes.
+    for lsass_path in [
+        r"\GLOBAL??\C:\Windows\System32\lsass.exe",
+        r"\DosDevices\C:\Windows\System32\lsass.exe::$DATA",
+        r"\\?\GLOBALROOT\??\C:\Windows\System32\lsass.exe",
+        r"\\?\GLOBALROOT\GLOBAL??\C:\Windows\System32\lsass.exe",
+        r"\\?\GLOBALROOT\DosDevices\C:\Windows\System32\lsass.exe",
+    ] {
+        let f = g
+            .check_process_access(&stealer, lsass_path, PROCESS_VM_READ, &host())
+            .unwrap_or_else(|| panic!("expected LSASS finding for {lsass_path}"));
+        assert_eq!(f.rule_id, "os_stores.lsass_access", "{lsass_path}");
+    }
+
+    // UNC prefixes normalize consistently and never pop the share root via `..`.
+    let unc = normalise(r"\\?\UNC\filesrv\share\..\..\secret.db::$DATA", &env());
+    assert_eq!(unc.folded, r"\\FILESRV\SHARE\SECRET.DB");
+    let unc_global = normalise(r"\GLOBAL??\UNC\filesrv\share\dir\..\secret.db", &env());
+    assert_eq!(unc_global.folded, r"\\FILESRV\SHARE\SECRET.DB");
+    let unc_nested = normalise(r"\\?\UNC\?\C:\Windows\System32\config\SAM", &env());
+    assert_eq!(unc_nested.folded, r"C:\WINDOWS\SYSTEM32\CONFIG\SAM");
+
+    // ADS and drive-relative spellings on a dual-use OS tool image path cannot obtain OS exemption.
+    for tool_path in [
+        r"C:\Windows\System32\reg.exe::$DATA",
+        r"C:reg.exe",
+        r"C:reg.exe::$DATA",
+    ] {
+        let mut reg_ads = os(tool_path);
+        reg_ads.command_line = Some(r"reg save HKLM\SAM C:\t\sam.hiv".to_owned());
+        assert!(g.check_command(&reg_ads, &host()).is_some(), "{tool_path}");
+        assert!(
+            g.check_file(
+                &reg_ads,
+                r"C:\Windows\System32\config\SAM",
+                &FileOp::Read,
+                &host()
+            )
+            .is_some(),
+            "{tool_path}"
+        );
+    }
+
+    // Drive-relative script host parent image still triggers cmdkey -list detection.
+    let mut cmdkey_rel = cmd("C:cmdkey.exe", "cmdkey -list");
+    cmdkey_rel.parent_image = Some("C:powershell.exe::$DATA".to_owned());
+    let f = g.check_command(&cmdkey_rel, &host()).unwrap();
+    assert_eq!(f.rule_id, "suspicious_actions.cmdkey_list");
+
+    // Quoted numeric/hex values passed directly via RegistryOp::SetValue are parsed canonically.
+    for data in ["\"1\"", "\"0x01\"", " \" 0x00000001 \" "] {
+        let f = g
+            .check_registry(
+                &unsigned(r"C:\t.exe"),
+                os_ids::WDIGEST_KEY,
+                Some(os_ids::WDIGEST_USE_LOGON_CREDENTIAL),
+                &RegistryOp::SetValue {
+                    data: data.to_owned(),
+                },
+                &host(),
+            )
+            .unwrap_or_else(|| panic!("expected WDigest finding for {data}"));
+        assert_eq!(f.rule_id, "suspicious_actions.wdigest_cleartext", "{data}");
+    }
+    assert!(
+        g.check_registry(
+            &unsigned(r"C:\t.exe"),
+            os_ids::WDIGEST_KEY,
+            Some(os_ids::WDIGEST_USE_LOGON_CREDENTIAL),
+            &RegistryOp::SetValue {
+                data: "\"0\"".to_owned(),
+            },
+            &host(),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn cli_flag_dash_prefixes_and_canonical_numeric_values_are_caught() {
+    let g = guard_with(block_all());
+
+    // `reg add` with `-v`/`-d`, colon-joined forms, and padded decimal/hex representations of 1.
+    for line in [
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest -v UseLogonCredential -t REG_DWORD -d 1 -f",
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest -v UseLogonCredential -d 0x01",
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest /v UseLogonCredential /d 0x00000001",
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest -v:UseLogonCredential -d:01",
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest /v:UseLogonCredential /d:+1",
+    ] {
+        let f = g
+            .check_command(&cmd(r"C:\Windows\System32\reg.exe", line), &host())
+            .unwrap_or_else(|| panic!("expected WDigest finding for {line}"));
+        assert_eq!(f.rule_id, "suspicious_actions.wdigest_cleartext", "{line}");
+    }
+    for benign in [
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest -v UseLogonCredential -d 0x00000000",
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest -v UseLogonCredential -d 0x",
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest -v UseLogonCredential -d +",
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest -v UseLogonCredential -d 2",
+    ] {
+        assert!(
+            g.check_command(&cmd(r"C:\Windows\System32\reg.exe", benign), &host())
+                .is_none(),
+            "unexpected finding for {benign}"
+        );
+    }
+
+    // `bcdedit` with `-set`, `-debug`, `-bootdebug`, `{id}`, and `"1"` / `0x01` / `0x00000001`.
+    for (line, id) in [
+        (
+            "bcdedit -set {current} testsigning on",
+            "boot_tamper.testsigning",
+        ),
+        ("bcdedit -set testsigning 1", "boot_tamper.testsigning"),
+        ("bcdedit /set testsigning \"1\"", "boot_tamper.testsigning"),
+        (
+            "bcdedit -set nointegritychecks 0x01",
+            "boot_tamper.nointegritychecks",
+        ),
+        (
+            "bcdedit /set {default} nointegritychecks 0x00000001",
+            "boot_tamper.nointegritychecks",
+        ),
+        (
+            "bcdedit -set {current} safeboot minimal",
+            "boot_tamper.safeboot",
+        ),
+        ("bcdedit -debug on", "boot_tamper.debug"),
+        ("bcdedit -debug {current} 1", "boot_tamper.debug"),
+        ("bcdedit -bootdebug 1", "boot_tamper.debug"),
+        ("bcdedit /bootdebug {bootmgr} 0x01", "boot_tamper.debug"),
+    ] {
+        let f = g
+            .check_command(&cmd(r"C:\Windows\System32\bcdedit.exe", line), &host())
+            .unwrap_or_else(|| panic!("expected bcdedit finding for {line}"));
+        assert_eq!(f.rule_id, id, "{line}");
+    }
+    for benign in [
+        "bcdedit -deletevalue {current} safeboot",
+        "bcdedit -set testsigning 0",
+        "bcdedit -debug off",
+        "bcdedit -bootdebug 0x00",
+    ] {
+        assert!(
+            g.check_command(&cmd(r"C:\Windows\System32\bcdedit.exe", benign), &host())
+                .is_none(),
+            "unexpected finding for {benign}"
+        );
+    }
+
+    // `cmdkey -list` and `-list:target` from a script host (including ADS on parent image).
+    for line in ["cmdkey -list", "cmdkey -list:target"] {
+        let mut who = cmd(r"C:\Windows\System32\cmdkey.exe", line);
+        who.parent_image =
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe::$DATA".to_owned());
+        let f = g
+            .check_command(&who, &host())
+            .unwrap_or_else(|| panic!("expected cmdkey finding for {line}"));
+        assert_eq!(f.rule_id, "suspicious_actions.cmdkey_list", "{line}");
+        assert_eq!(f.mode, ProtectionMode::Detect);
+    }
+
+    // `rundll32 comsvcs.dll` ordinal `#024` / `#+24` caught, `#240` not falsely treated as `#24`.
+    for line in [
+        "rundll32 comsvcs.dll, #024 620 dump.bin full",
+        "rundll32 comsvcs.dll,#+24 620 dump.bin full",
+    ] {
+        let f = g
+            .check_command(&cmd(r"C:\Windows\System32\rundll32.exe", line), &host())
+            .unwrap_or_else(|| panic!("expected rundll32 dump finding for {line}"));
+        assert_eq!(f.rule_id, "os_stores.lsass_dump_command", "{line}");
+    }
+    assert!(
+        g.check_command(
+            &cmd(
+                r"C:\Windows\System32\rundll32.exe",
+                "rundll32 comsvcs.dll, #240 620"
+            ),
+            &host()
+        )
+        .is_none()
+    );
+}
