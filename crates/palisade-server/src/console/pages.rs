@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use palisade_console::html::url_encode;
 use palisade_console::pages::approvals::ApprovalsSection;
@@ -33,7 +33,9 @@ use palisade_console::pages::policies::{
 use palisade_console::pages::search::{SearchHit, render_catalogue_page, render_search_page};
 use palisade_console::shell::Breadcrumb;
 use palisade_policy::model::Timestamp as PolicyTimestamp;
-use palisade_policy::static_lint::{LintConfig, LintContext, lint_policy};
+use palisade_policy::static_lint::{
+    FolderAllowRisk, LintConfig, LintContext, classify_folder_allow_risk, lint_policy,
+};
 use palisade_proto::events::TenantId;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -1199,19 +1201,41 @@ pub(super) async fn console_policy_add_rule(
     if matches!(req.rule_type.as_str(), "path" | "process") && value.chars().all(|c| c == '*') {
         return invalid("a rule that matches every path is not accepted here");
     }
-    let tid = &principal.acting_tenant;
+    let folder_warning = if req.action == "allow"
+        && matches!(
+            req.rule_type.as_str(),
+            "path" | "process" | "script" | "dll" | "driver"
+        ) {
+        match classify_folder_allow_risk(value, &[]) {
+            Some(risk @ FolderAllowRisk::UserWritable(_)) => Some(risk),
+            Some(risk @ FolderAllowRisk::CustomNonProtectedRoot(_)) => {
+                let norm = value.replace('/', "\\");
+                (norm.ends_with('\\') || norm.ends_with("\\*") || norm.ends_with("\\**"))
+                    .then_some(risk)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let tid = principal.acting_tenant.clone();
     let rule_id = match next_id_or_500(&state) {
         Ok(v) => v.to_string(),
         Err(r) => return *r,
     };
     let mut document = state
         .policies
-        .active_draft(tid, &id)
+        .active_draft(&tid, &id)
         .map(|d| d.document)
-        .or_else(|| state.policies.active_revision(tid, &id).map(|r| r.document))
+        .or_else(|| {
+            state
+                .policies
+                .active_revision(&tid, &id)
+                .map(|r| r.document)
+        })
         .unwrap_or_default();
     document.rules.push(PolicyRule {
-        id: rule_id,
+        id: rule_id.clone(),
         name: req.name.trim().to_owned(),
         rule_type: req.rule_type,
         action: req.action,
@@ -1224,7 +1248,30 @@ pub(super) async fn console_policy_add_rule(
         tags: Vec::new(),
     });
     let payload = json!({ "document": document }).to_string();
-    policies_save_draft(State(state), scoped, Path(id), Bytes::from(payload)).await
+    let policy_id = id.clone();
+    let mut res = policies_save_draft(State(state), scoped, Path(id), Bytes::from(payload)).await;
+    if res.status().is_success()
+        && let Some(risk) = folder_warning
+    {
+        let (kind, reason) = match &risk {
+            FolderAllowRisk::UserWritable(r) => ("user_writable", r.as_str()),
+            FolderAllowRisk::CustomNonProtectedRoot(r) => ("custom_non_protected_root", r.as_str()),
+        };
+        tracing::warn!(
+            tenant_id = %tid,
+            policy_id = %policy_id,
+            rule_id = %rule_id,
+            match_value = %value,
+            risk = kind,
+            reason,
+            "console draft added risky folder allow rule (PAL2001)"
+        );
+        if let Ok(val) = HeaderValue::from_str(&format!("PAL2001 ({kind}): {reason}")) {
+            res.headers_mut()
+                .insert(HeaderName::from_static("x-palisade-policy-warning"), val);
+        }
+    }
+    res
 }
 
 fn rule_group_row(g: RuleGroup, used_by: Vec<String>) -> RuleGroupRow {

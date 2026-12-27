@@ -273,6 +273,12 @@ fn wildcard_breadth_and_user_writable_paths() {
     assert!(wildcard_breadth("C:\\*\\*.exe") > 3);
     assert!(is_user_writable_path("C:\\Users\\alex\\AppData\\tool.exe"));
     assert!(is_user_writable_path("%TEMP%\\setup.exe"));
+    assert!(is_user_writable_path(
+        "C:\\Program Files\\..\\Users\\alex\\tool.exe"
+    ));
+    assert!(is_user_writable_path(
+        "C:\\Windows\\System32\\Tasks\\job.exe"
+    ));
     assert!(!is_user_writable_path("C:\\Program Files\\App\\app.exe"));
 }
 

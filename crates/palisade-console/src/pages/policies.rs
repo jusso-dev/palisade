@@ -521,6 +521,15 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                 "The rule is added to the draft. It takes effect after the draft is published and deployed. Prefer publisher or hash rules: a path rule trusts anything placed at that path.",
             ))
             .elem(
+                el("div")
+                    .class("card")
+                    .attr("role", "note")
+                    .child(render_badge("Path Rule Warning", "warn"))
+                    .elem(el("p").text(
+                        "Folder rules targeting user-writable locations (%UserProfile%, %Temp%, %AppData%, %WinDir%\\Temp, System32\\Tasks) or custom directories outside %ProgramFiles% and %WinDir% (such as C:\\Apps\\* or network shares) allow standard users to run arbitrary binaries unless non-admin write permissions are removed.",
+                    )),
+            )
+            .elem(
                 api_form(
                     "POST",
                     &format!("/policies/{}/rules", view.policy.id),

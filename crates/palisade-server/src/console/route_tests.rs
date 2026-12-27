@@ -596,6 +596,94 @@ async fn adding_a_rule_edits_the_draft_only() {
 }
 
 #[tokio::test]
+async fn custom_folder_allow_rule_surfaces_pal2001_warning_and_header() {
+    let state = MgmtState::for_tests();
+    let tid = state.root_tenant_id.to_string();
+    let admin = seed_user_with_role(&state, &tid, "admin", PASSWORD, "builtin:super_admin");
+    let policy = seed_policy(&state, &tid, &admin);
+    let app = full_admin_router(state.clone());
+    let (cookie, csrf) = login_cookie_header(&app, "admin", PASSWORD).await;
+
+    let add_allow = |name: &str, path: &str| {
+        let body = json!({
+            "name": name,
+            "rule_type": "path",
+            "action": "allow",
+            "match_value": path,
+            "owner": "secops",
+            "justification": "custom folder rule test"
+        });
+        app.clone().oneshot(
+            Request::post(format!("/policies/{policy}/rules"))
+                .header(header::COOKIE, &cookie)
+                .header(CSRF_HEADER_NAME, &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+
+    // Protected OS root emits no warning header.
+    let safe_res = add_allow("Safe vendor", r"C:\Program Files\Vendor\*")
+        .await
+        .unwrap();
+    assert_eq!(safe_res.status(), StatusCode::OK);
+    assert!(
+        safe_res
+            .headers()
+            .get("x-palisade-policy-warning")
+            .is_none(),
+        "protected OS root should not emit PAL2001 warning header"
+    );
+
+    // Custom non-protected root emits warning header and PAL2001 warning on GET /policies/{id}.
+    let custom_res = add_allow("Allow Apps", r"C:\Apps\*").await.unwrap();
+    assert_eq!(custom_res.status(), StatusCode::OK);
+    let custom_hdr = custom_res
+        .headers()
+        .get("x-palisade-policy-warning")
+        .expect("custom non-protected folder allow rule must emit warning header")
+        .to_str()
+        .unwrap();
+    assert!(
+        custom_hdr.contains("PAL2001") && custom_hdr.contains("custom_non_protected_root"),
+        "{custom_hdr}"
+    );
+
+    let (status, html, _) = get(&app, &format!("/policies/{policy}"), &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("PAL2001"), "expected PAL2001 in policy page");
+    assert!(
+        html.contains("badge badge-warn\">warning</span>"),
+        "expected warning badge for PAL2001 custom folder rule"
+    );
+    assert!(
+        html.contains("badge badge-warn\">Path Rule Warning</span>"),
+        "expected Path Rule Warning notice card with warn tone"
+    );
+    assert!(
+        html.contains(r"C:\Apps"),
+        "expected custom folder path in PAL2001 finding"
+    );
+
+    // Traversal escaping a protected root into Users emits user_writable warning header.
+    let trav_res = add_allow("Traversal", r"C:\Program Files\..\Users\alex\*")
+        .await
+        .unwrap();
+    assert_eq!(trav_res.status(), StatusCode::OK);
+    let trav_hdr = trav_res
+        .headers()
+        .get("x-palisade-policy-warning")
+        .expect("user-writable traversal path must emit warning header")
+        .to_str()
+        .unwrap();
+    assert!(
+        trav_hdr.contains("PAL2001") && trav_hdr.contains("user_writable"),
+        "{trav_hdr}"
+    );
+}
+
+#[tokio::test]
 async fn the_tenant_switcher_is_checked_and_scopes_every_page() {
     let state = MgmtState::for_tests();
     let root = state.root_tenant_id.to_string();

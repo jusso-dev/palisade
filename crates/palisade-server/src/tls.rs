@@ -137,6 +137,16 @@ impl Identity {
             .first()
             .ok_or_else(|| "the certificate chain is empty".to_owned())
     }
+
+    /// Returns the leaf certificate's `notAfter` expiry as Unix epoch seconds,
+    /// if the X.509 certificate parses cleanly.
+    #[must_use]
+    pub fn leaf_not_after_secs(&self) -> Option<i64> {
+        let leaf = self.leaf().ok()?;
+        palisade_fileid::authenticode::CertSummary::from_der(leaf.as_ref())
+            .ok()
+            .map(|summary| summary.not_after)
+    }
 }
 
 /// Reads one or more PEM certificates. Fails if there are none.

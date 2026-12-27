@@ -889,3 +889,164 @@ fn prepare_rejects_interface_and_literal_resolving_to_one_address() {
     let e = server::prepare(&cfg, &host).unwrap_err().join("\n");
     assert!(e.contains("both resolve to 127.0.0.1"), "{e}");
 }
+
+#[tokio::test]
+async fn metrics_and_version_are_served_only_on_metrics_listener() {
+    let pki = pki("metrics-endpoint", &["localhost"]);
+    let metrics_port = free_port();
+    let extra = format!("[listen.metrics]\nbind = \"127.0.0.1\"\nport = {metrics_port}\n");
+    let (cfg, ports) = base_config(&pki, &extra);
+    let running = start(cfg, None);
+    wait_ready(&running).await;
+
+    // Admin listener must NOT expose /metrics or /version.
+    assert_eq!(admin_get(&pki, ports.admin, "/metrics").await.status, 404);
+    assert_eq!(admin_get(&pki, ports.admin, "/version").await.status, 404);
+
+    // Hit /healthz on admin so HTTP counters & histograms record a real route.
+    assert_eq!(admin_get(&pki, ports.admin, "/healthz").await.status, 200);
+
+    // Metrics listener serves /version as JSON and /metrics as Prometheus text.
+    let ver = admin_get(&pki, metrics_port, "/version").await;
+    assert_eq!(ver.status, 200, "{}", ver.body);
+    assert_eq!(ver.json()["name"], "palisade-server");
+    assert_eq!(ver.json()["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(ver.json()["api_version"], "v1");
+    assert_eq!(
+        ver.json()["schema_version"],
+        palisade_proto::events::CURRENT.to_string()
+    );
+
+    let met = admin_get(&pki, metrics_port, "/metrics").await;
+    assert_eq!(met.status, 200, "{}", met.body);
+    assert!(
+        met.header("content-type")
+            .unwrap()
+            .starts_with("text/plain; version=0.0.4"),
+        "{:?}",
+        met.header("content-type")
+    );
+    assert!(met.body.contains("palisade_ready 1\n"), "{}", met.body);
+    assert!(
+        met.body.contains("palisade_tls_cert_remaining_seconds "),
+        "{}",
+        met.body
+    );
+    assert!(
+        met.body.contains(
+            "palisade_http_requests_total{listener=\"admin\",method=\"GET\",route=\"/healthz\",status_class=\"2xx\"} 1\n"
+        ),
+        "{}",
+        met.body
+    );
+    assert!(
+        met.body
+            .contains("palisade_http_request_duration_seconds_count{listener=\"admin\",method=\"GET\",route=\"/healthz\"} 1\n"),
+        "{}",
+        met.body
+    );
+
+    // Negotiating OpenMetrics returns OpenMetrics content type and `# EOF`.
+    let om_req = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAccept: application/openmetrics-text; version=1.0.0\r\nConnection: close\r\n\r\n";
+    let cfg_client = client_config(&pki, &[&TLS13], None, &[b"http/1.1"]);
+    let mut s = connect(cfg_client, addr(metrics_port), "localhost")
+        .await
+        .unwrap();
+    let om = http1(&mut s, om_req.as_bytes()).await;
+    assert_eq!(om.status, 200);
+    assert!(
+        om.header("content-type")
+            .unwrap()
+            .starts_with("application/openmetrics-text"),
+        "{:?}",
+        om.header("content-type")
+    );
+    assert!(om.body.ends_with("# EOF\n"), "{}", om.body);
+
+    assert_eq!(running.shutdown().await, ShutdownOutcome::Drained);
+}
+
+#[tokio::test]
+async fn tls_hot_reload_rotates_server_cert_and_client_ca_and_keeps_active_on_error() {
+    let pki1 = pki("reload-1", &["localhost"]);
+    let pki2 = pki("reload-2", &["localhost"]);
+    let metrics_port = free_port();
+    let extra = format!("[listen.metrics]\nbind = \"127.0.0.1\"\nport = {metrics_port}\n");
+    let (cfg, ports) = base_config(&pki1, &extra);
+    let running = start(cfg, None);
+    wait_ready(&running).await;
+
+    // 1. Before reload: pki1 server & client certs work; pki2 fails.
+    assert_eq!(admin_get(&pki1, ports.admin, "/healthz").await.status, 200);
+    let agent1_cfg = client_config(
+        &pki1,
+        &[&TLS13],
+        Some((&pki1.client_cert_pem, &pki1.client_key_pem)),
+        &[b"http/1.1"],
+    );
+    let mut a1 = connect(agent1_cfg, addr(ports.agent), "localhost")
+        .await
+        .unwrap();
+    assert_eq!(http1(&mut a1, &get_request("/healthz")).await.status, 200);
+
+    // Hold an active connection open across the reload.
+    let kept_cfg = client_config(&pki1, &[&TLS13], None, &[b"http/1.1"]);
+    let mut kept = connect(kept_cfg, addr(ports.admin), "localhost")
+        .await
+        .unwrap();
+
+    // 2. Replace server cert, server key, and agent CA on disk with pki2 and hot-reload.
+    std::fs::write(&pki1.server_cert, std::fs::read(&pki2.server_cert).unwrap()).unwrap();
+    write_secret(
+        &pki1.server_key,
+        &std::fs::read_to_string(&pki2.server_key).unwrap(),
+    );
+    std::fs::write(&pki1.agent_ca, std::fs::read(&pki2.agent_ca).unwrap()).unwrap();
+    running.reload_tls().unwrap();
+
+    // Active pre-reload connection still completes cleanly.
+    assert_eq!(http1(&mut kept, &get_request("/healthz")).await.status, 200);
+
+    // New connections immediately present pki2's server cert and require pki2's agent CA.
+    assert_eq!(admin_get(&pki2, ports.admin, "/healthz").await.status, 200);
+    let old_client_cfg = client_config(&pki1, &[&TLS13], None, &[b"http/1.1"]);
+    assert!(
+        connect(old_client_cfg, addr(ports.admin), "localhost")
+            .await
+            .is_err(),
+        "new handshake against rotated server cert must fail with old CA"
+    );
+    let agent2_cfg = client_config(
+        &pki2,
+        &[&TLS13],
+        Some((&pki2.client_cert_pem, &pki2.client_key_pem)),
+        &[b"http/1.1"],
+    );
+    let mut a2 = connect(agent2_cfg, addr(ports.agent), "localhost")
+        .await
+        .unwrap();
+    assert_eq!(http1(&mut a2, &get_request("/healthz")).await.status, 200);
+
+    // 3. Corrupt the cert on disk: reload fails, previous valid pki2 certs stay active.
+    std::fs::write(&pki1.server_cert, b"not a valid pem").unwrap();
+    assert!(running.reload_tls().is_err());
+    assert_eq!(admin_get(&pki2, ports.admin, "/healthz").await.status, 200);
+
+    // Metrics record 1 ok reload and 1 error reload.
+    let met = admin_get(&pki2, metrics_port, "/metrics").await;
+    assert_eq!(met.status, 200);
+    assert!(
+        met.body
+            .contains("palisade_tls_reloads_total{result=\"ok\"} 1\n"),
+        "{}",
+        met.body
+    );
+    assert!(
+        met.body
+            .contains("palisade_tls_reloads_total{result=\"error\"} 1\n"),
+        "{}",
+        met.body
+    );
+
+    assert_eq!(running.shutdown().await, ShutdownOutcome::Drained);
+}

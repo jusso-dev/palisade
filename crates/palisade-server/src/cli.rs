@@ -1117,8 +1117,8 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     let evidence_settings = config.evidence.clone();
     let management_settings = config.management.clone();
     let mut server = Server::new(config, prepared);
-    if database.is_some() {
-        server = server.with_database();
+    if let Some(db) = database.clone() {
+        server = server.with_database_pool(db);
     }
     if let Some(stack) = &enrol_stack {
         server = stack.mount(server);
@@ -1350,8 +1350,21 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
         }
     };
 
-    signals.next().await;
+    let tls_reloader = running.tls_reloader();
+    let tls_watcher = tokio::spawn(
+        tls_reloader
+            .clone()
+            .watch_files(std::time::Duration::from_secs(30)),
+    );
+
+    while signals.next_event().await == SignalEvent::Reload {
+        tracing::info!("reload signal received; reloading TLS certificates");
+        let reloader = tls_reloader.clone();
+        // The outcome is logged and counted by the reloader.
+        let _ = tokio::task::spawn_blocking(move || reloader.reload()).await;
+    }
     tracing::info!("shutdown signal received");
+    tls_watcher.abort();
     governance_sweeper.abort();
     fleet_controller.abort();
     event_retention.abort();
@@ -1538,14 +1551,26 @@ fn print_json(v: &serde_json::Value) {
     }
 }
 
-/// The shutdown requests the server listens for: Ctrl-C everywhere, plus
-/// SIGTERM on Unix, and Ctrl-Break and the console close, logoff and
-/// shutdown events on Windows.
+/// Signal event delivered to the `serve` main loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalEvent {
+    /// Reload TLS certificates and client CA bundles (`SIGHUP` on Unix).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Reload,
+    /// Graceful shutdown (`SIGINT`/`SIGTERM` on Unix; console/service events on Windows).
+    Shutdown,
+}
+
+/// The signals the server listens for: Ctrl-C everywhere, plus SIGTERM and
+/// SIGHUP (certificate hot reload) on Unix, and Ctrl-Break and the console
+/// close, logoff and shutdown events on Windows.
 struct Signals {
     #[cfg(unix)]
     int: tokio::signal::unix::Signal,
     #[cfg(unix)]
     term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    hup: tokio::signal::unix::Signal,
     #[cfg(windows)]
     c: tokio::signal::windows::CtrlC,
     #[cfg(windows)]
@@ -1561,6 +1586,12 @@ struct Signals {
 #[cfg(not(any(unix, windows)))]
 compile_error!("palisade-server supports Unix and Windows only");
 
+async fn recv_or_pending(r: Option<()>) {
+    if r.is_none() {
+        std::future::pending::<()>().await;
+    }
+}
+
 impl Signals {
     fn new() -> std::io::Result<Self> {
         #[cfg(unix)]
@@ -1569,6 +1600,7 @@ impl Signals {
             Ok(Self {
                 int: signal(SignalKind::interrupt())?,
                 term: signal(SignalKind::terminate())?,
+                hup: signal(SignalKind::hangup())?,
             })
         }
         #[cfg(windows)]
@@ -1584,14 +1616,33 @@ impl Signals {
         }
     }
 
-    /// Resolves on the next request. A stream that has ended (it cannot,
-    /// while the runtime runs) never resolves.
-    async fn next(&mut self) {
-        async fn recv_or_pending(r: Option<()>) {
-            if r.is_none() {
-                std::future::pending::<()>().await;
+    /// Resolves on the next reload or shutdown signal.
+    async fn next_event(&mut self) -> SignalEvent {
+        #[cfg(unix)]
+        tokio::select! {
+            r = self.int.recv() => {
+                recv_or_pending(r).await;
+                SignalEvent::Shutdown
+            }
+            r = self.term.recv() => {
+                recv_or_pending(r).await;
+                SignalEvent::Shutdown
+            }
+            r = self.hup.recv() => {
+                recv_or_pending(r).await;
+                SignalEvent::Reload
             }
         }
+        #[cfg(windows)]
+        {
+            self.next().await;
+            SignalEvent::Shutdown
+        }
+    }
+
+    /// Resolves on the next shutdown signal (ignoring `SIGHUP`). A stream that
+    /// has ended (it cannot, while the runtime runs) never resolves.
+    async fn next(&mut self) {
         #[cfg(unix)]
         tokio::select! {
             r = self.int.recv() => recv_or_pending(r).await,
