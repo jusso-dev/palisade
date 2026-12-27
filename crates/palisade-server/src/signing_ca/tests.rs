@@ -1392,13 +1392,55 @@ fn service_enforces_presign_policies_mfa_malware_and_two_person_approval() {
 
     // Self-approval rejected (separation of duties).
     assert!(matches!(
-        svc.approve_signing_job(TENANT, &pending.id, "alice", BASE_TIME + 5010),
+        svc.approve_signing_job_with_mfa(
+            TENANT,
+            &pending.id,
+            "alice",
+            Some(BASE_TIME + 5000),
+            BASE_TIME + 5010
+        ),
         Err(SigningError::ApprovalError(_))
     ));
 
-    // Distinct second approver succeeds.
+    // Release-tier approval without step-up MFA is rejected.
+    assert!(matches!(
+        svc.approve_signing_job(TENANT, &pending.id, "bob", BASE_TIME + 5020),
+        Err(SigningError::MfaStepUpRequired { .. })
+    ));
+
+    // Release-tier approval with stale MFA (> max_mfa_age_secs) is rejected.
+    assert!(matches!(
+        svc.approve_signing_job_with_mfa(
+            TENANT,
+            &pending.id,
+            "bob",
+            Some(BASE_TIME + 1000),
+            BASE_TIME + 5020
+        ),
+        Err(SigningError::MfaStepUpRequired { .. })
+    ));
+
+    // Approval before certificate not_before_secs is rejected.
+    assert!(matches!(
+        svc.approve_signing_job_with_mfa(
+            TENANT,
+            &pending.id,
+            "bob",
+            Some(BASE_TIME - 10),
+            BASE_TIME - 1
+        ),
+        Err(SigningError::PolicyDenied(_))
+    ));
+
+    // Distinct second approver with fresh step-up MFA succeeds.
     let approved = svc
-        .approve_signing_job(TENANT, &pending.id, "bob", BASE_TIME + 5020)
+        .approve_signing_job_with_mfa(
+            TENANT,
+            &pending.id,
+            "bob",
+            Some(BASE_TIME + 5000),
+            BASE_TIME + 5020,
+        )
         .unwrap();
     assert_eq!(approved.status, SigningJobStatus::Signed);
     assert_eq!(approved.approved_by.as_deref(), Some("bob"));
@@ -1702,10 +1744,109 @@ fn issue_bearer(state: &MgmtState, scopes: Vec<&str>) -> String {
 
 #[tokio::test]
 async fn http_signing_ca_end_to_end_lifecycle() {
+    use crate::mgmt::auth::{CSRF_HEADER_NAME, TotpAlgorithm, base32_decode, hotp_code};
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+
     let state = MgmtState::for_tests();
     let admin = issue_bearer(&state, vec!["admin:all"]);
-    let approver = issue_bearer(&state, vec!["policy.approve_change"]);
+    let approver_bearer = issue_bearer(&state, vec!["policy.approve_change"]);
+
+    // Create a human second approver with enrolled & verified TOTP MFA.
+    let approver_user = state
+        .auth
+        .create_user(
+            state.next_id(),
+            state.root_tenant_id.to_string(),
+            "release-approver".to_owned(),
+            "approver@acme.example".to_owned(),
+            "Release Approver".to_owned(),
+            "palisade-release-approver-passphrase-2026",
+            false,
+            false,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: approver_user.id.clone(),
+                role_id: "Super Admin".to_owned(),
+                scope: RoleScope {
+                    tenant_id: state.root_tenant_id.to_string(),
+                    scope_kind: ScopeKind::TenantAndDescendants,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let enrol = state
+        .auth
+        .enrol_totp(
+            state.next_id(),
+            &approver_user.id,
+            "Palisade",
+            "Approver TOTP".to_owned(),
+            TotpAlgorithm::Sha1,
+        )
+        .unwrap();
+    let secret = base32_decode(&enrol.secret_base32).unwrap();
+    let now_u64 = u64::try_from(state.now_secs().max(60)).unwrap();
+    let enrol_code = format!(
+        "{:06}",
+        hotp_code(
+            &secret,
+            (now_u64 / 30).saturating_sub(1),
+            6,
+            TotpAlgorithm::Sha1
+        )
+    );
+    state
+        .auth
+        .verify_totp_enrolment(&approver_user.id, &enrol.factor_id, &enrol_code, now_u64)
+        .unwrap();
+    let login_code = format!(
+        "{:06}",
+        hotp_code(&secret, now_u64 / 30, 6, TotpAlgorithm::Sha1)
+    );
+
     let app = crate::mgmt::routes::router(state);
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "release-approver",
+                        "password": "palisade-release-approver-passphrase-2026",
+                        "totp_code": login_code
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let approver_cookies: Vec<String> = login_resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    let approver_cookie_hdr = approver_cookies.join("; ");
+    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
+    let login_body: Value = serde_json::from_slice(&login_bytes).unwrap();
+    let approver_csrf = login_body["csrf_token"].as_str().unwrap().to_owned();
 
     // 1. Status before creation -> configured=false.
     let (st, body) = send_json(
@@ -1794,11 +1935,23 @@ async fn http_signing_ca_end_to_end_lifecycle() {
     assert_eq!(st, StatusCode::ACCEPTED, "{job_body}");
     let job_id = job_body["id"].as_str().unwrap().to_owned();
 
-    // 5. Distinct second approver approves -> Signed!
+    // 5a. Bearer token without step-up MFA is refused for release-tier approval!
+    let (st, mfa_err_body) = send_json(
+        &app,
+        Request::post(format!("/api/v1/signing/jobs/{job_id}/approve"))
+            .header(header::AUTHORIZATION, &approver_bearer)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{mfa_err_body}");
+
+    // 5b. Distinct human approver with fresh TOTP step-up MFA approves -> Signed!
     let (st, approved_body) = send_json(
         &app,
         Request::post(format!("/api/v1/signing/jobs/{job_id}/approve"))
-            .header(header::AUTHORIZATION, &approver)
+            .header(header::COOKIE, &approver_cookie_hdr)
+            .header(CSRF_HEADER_NAME, &approver_csrf)
             .body(Body::empty())
             .unwrap(),
     )
@@ -1905,4 +2058,527 @@ async fn http_signing_ca_end_to_end_lifecycle() {
     .await;
     assert_eq!(st, StatusCode::OK, "{crl_body}");
     assert_eq!(crl_body["entries"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn msix_publisher_requires_exact_cn_rdn_equality() {
+    let (svc, _) = setup_hsm_service();
+    let cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Store App".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "apps@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+    let cn = cert.subject_cn.clone();
+    let submit = |pub_str: &str, ts: i64| {
+        svc.submit_signing_job(
+            TENANT,
+            machine_requester("ci-msix", "release-ci", "org/store-app"),
+            SubmitSigningJobRequest {
+                signing_cert_id: cert.id.clone(),
+                format: SigningFormat::Msix,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"PK\x03\x04msix"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    msix_publisher: Some(pub_str.to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: false,
+                external_tsa_url: None,
+            },
+            ts,
+        )
+    };
+
+    // Exact CN= RDN variants (and X.500 2.5.4.3 OID) succeed.
+    assert!(submit(&format!("CN={cn}"), BASE_TIME + 1).is_ok());
+    assert!(submit(&format!("CN={cn}, O=Acme Corp, C=AU"), BASE_TIME + 2).is_ok());
+    assert!(submit(&format!("O=Acme Corp, CN=\"{cn}\""), BASE_TIME + 3).is_ok());
+    assert!(submit(&format!("2.5.4.3={cn}"), BASE_TIME + 4).is_ok());
+    assert!(submit(&cn, BASE_TIME + 5).is_ok());
+
+    // Substring spoofing, O= masquerading, duplicate CN=/2.5.4.3, multi-valued RDNs (`+`),
+    // embedded quotes, and unescaped `=` are DENIED.
+    for bad in [
+        format!("CN=Evil {cn}"),
+        format!("CN={cn} Evil"),
+        format!("O={cn}, CN=Evil Signer"),
+        format!("CN={cn}, CN=Evil Signer"),
+        format!("CN={cn}+OU=Evil"),
+        format!("O=Acme+CN=Attacker, CN={cn}"),
+        format!("2.5.4.3=Evil, CN={cn}"),
+        format!("OID.2.5.4.3=Evil, CN={cn}"),
+        format!("O=\"a\"\"b\", CN={cn}"),
+        format!("O=a=b, CN={cn}"),
+        format!("OU={cn}"),
+    ] {
+        assert!(
+            matches!(
+                submit(&bad, BASE_TIME + 10),
+                Err(SigningError::PolicyDenied(_))
+            ),
+            "expected MSIX publisher '{bad}' to be denied"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_two_person_approval_requires_mfa_even_when_not_release_tier() {
+    use crate::mgmt::auth::{CSRF_HEADER_NAME, TotpAlgorithm, base32_decode, hotp_code};
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+
+    let state = MgmtState::for_tests();
+    let admin = issue_bearer(&state, vec!["admin:all"]);
+    let approver_bearer = issue_bearer(&state, vec!["policy.approve_change"]);
+
+    // Human second approver with TOTP MFA.
+    let approver_user = state
+        .auth
+        .create_user(
+            state.next_id(),
+            state.root_tenant_id.to_string(),
+            "non-release-approver".to_owned(),
+            "approver2@acme.example".to_owned(),
+            "Approver Two".to_owned(),
+            "palisade-non-release-approver-passphrase-2026",
+            false,
+            false,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: approver_user.id.clone(),
+                role_id: "Super Admin".to_owned(),
+                scope: RoleScope {
+                    tenant_id: state.root_tenant_id.to_string(),
+                    scope_kind: ScopeKind::TenantAndDescendants,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let enrol = state
+        .auth
+        .enrol_totp(
+            state.next_id(),
+            &approver_user.id,
+            "Palisade",
+            "Approver TOTP".to_owned(),
+            TotpAlgorithm::Sha1,
+        )
+        .unwrap();
+    let secret = base32_decode(&enrol.secret_base32).unwrap();
+    let now_u64 = u64::try_from(state.now_secs().max(60)).unwrap();
+    let enrol_code = format!(
+        "{:06}",
+        hotp_code(
+            &secret,
+            (now_u64 / 30).saturating_sub(1),
+            6,
+            TotpAlgorithm::Sha1
+        )
+    );
+    state
+        .auth
+        .verify_totp_enrolment(&approver_user.id, &enrol.factor_id, &enrol_code, now_u64)
+        .unwrap();
+    let login_code = format!(
+        "{:06}",
+        hotp_code(&secret, now_u64 / 30, 6, TotpAlgorithm::Sha1)
+    );
+
+    let app = crate::mgmt::routes::router(state);
+
+    let (st, _) = send_json(
+        &app,
+        Request::post("/api/v1/signing/ca")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "organisation": "Acme NonRelease",
+                    "algorithm": "rsa_2048",
+                    "offline_root_passphrase": "acme-nonrelease-passphrase-2026",
+                    "owner": "pki@acme.example"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Issue a cert with require_two_person_approval=true, release_tier=false.
+    let (st, cert_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/certs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "profile": "code_signing",
+                    "product_or_team": "Internal Tool",
+                    "algorithm": "rsa_2048",
+                    "owner": "tools@acme.example",
+                    "signing_policy": {
+                        "release_tier": false,
+                        "require_two_person_approval": true
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cert_body}");
+    let cert_id = cert_body["id"].as_str().unwrap().to_owned();
+
+    let (st, job_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/jobs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "signing_cert_id": cert_id,
+                    "format": "detached_pkcs7",
+                    "input": {
+                        "mode": "full_artefact",
+                        "payload_b64": B64.encode(b"payload")
+                    },
+                    "timestamp": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{job_body}");
+    let job_id = job_body["id"].as_str().unwrap().to_owned();
+
+    // Bearer token without human step-up MFA is refused (403) even though release_tier=false!
+    let (st, err_body) = send_json(
+        &app,
+        Request::post(format!("/api/v1/signing/jobs/{job_id}/approve"))
+            .header(header::AUTHORIZATION, &approver_bearer)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{err_body}");
+
+    // Human approver with fresh TOTP MFA succeeds (200).
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "non-release-approver",
+                        "password": "palisade-non-release-approver-passphrase-2026",
+                        "totp_code": login_code
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let cookies: Vec<String> = login_resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    let cookie_hdr = cookies.join("; ");
+    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
+    let login_body: Value = serde_json::from_slice(&login_bytes).unwrap();
+    let csrf = login_body["csrf_token"].as_str().unwrap().to_owned();
+
+    let (st, ok_body) = send_json(
+        &app,
+        Request::post(format!("/api/v1/signing/jobs/{job_id}/approve"))
+            .header(header::COOKIE, &cookie_hdr)
+            .header(CSRF_HEADER_NAME, &csrf)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_body}");
+    assert_eq!(ok_body["status"], "signed");
+}
+
+#[tokio::test]
+async fn service_account_cannot_spoof_workload_repository_or_pipeline_from_metadata() {
+    use crate::api_auth::{CredentialBinding, NewApiClient};
+    use crate::mgmt::rbac::ScopeKind;
+
+    // 1. Direct service test: MachineWorkload ignores spoofed req.metadata.repository
+    //    and req.metadata.pipeline_name.
+    let (svc, _) = setup_hsm_service();
+    let repo_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Repo Bound".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy {
+                    allowed_repositories: vec!["org/trusted".to_owned()],
+                    expected_pipelines: vec!["release-ci".to_owned()],
+                    ..CertSigningPolicy::default()
+                },
+                owner: "sec@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+
+    // MachineWorkload bound to evil/repo trying to spoof metadata.repository = org/trusted -> Denied.
+    let spoof_repo = svc.submit_signing_job(
+        TENANT,
+        machine_requester("runner-rogue", "rogue-ci", "evil/repo"),
+        SubmitSigningJobRequest {
+            signing_cert_id: repo_cert.id.clone(),
+            format: SigningFormat::DetachedPkcs7,
+            input: SigningInput::FullArtefact {
+                payload_b64: B64.encode(b"payload"),
+                declared_size_bytes: None,
+            },
+            digest_algorithm: None,
+            metadata: BuildMetadata {
+                repository: Some("org/trusted".to_owned()),
+                pipeline_name: Some("release-ci".to_owned()),
+                ..BuildMetadata::default()
+            },
+            signed_metadata: SignedMetadataAttributes::default(),
+            timestamp: false,
+            external_tsa_url: None,
+        },
+        BASE_TIME + 5,
+    );
+    assert!(matches!(spoof_repo, Err(SigningError::PolicyDenied(_))));
+
+    // MachineWorkload bound to org/trusted but running in rogue-ci trying to spoof
+    // metadata.pipeline_name = release-ci -> still flags OffPipeline anomaly!
+    let spoof_pipe = svc
+        .submit_signing_job(
+            TENANT,
+            machine_requester("runner-1", "rogue-ci", "org/trusted"),
+            SubmitSigningJobRequest {
+                signing_cert_id: repo_cert.id,
+                format: SigningFormat::DetachedPkcs7,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"payload"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    pipeline_name: Some("release-ci".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: false,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 6,
+        )
+        .unwrap();
+    assert!(
+        spoof_pipe
+            .anomalies
+            .iter()
+            .any(|a| a.kind == SigningAnomalyKind::OffPipeline),
+        "expected OffPipeline anomaly despite spoofed metadata.pipeline_name"
+    );
+
+    // 2. HTTP route test: an API client (ServiceAccount) cannot bypass allowed_repositories
+    //    or suppress OffPipeline via untrusted req.metadata.
+    let state = MgmtState::for_tests();
+    let tenant_id = state.root_tenant_id.to_string();
+    let admin = issue_bearer(&state, vec!["admin:all"]);
+    let (_, svc_secret, _) = state
+        .api_auth
+        .create_client(
+            &tenant_id,
+            true,
+            NewApiClient {
+                name: "arbitrary-svc-account".to_owned(),
+                description: "service account without OIDC repo claim".to_owned(),
+                owner_user_id: Some("admin".to_owned()),
+                contact: "sec@acme.example".to_owned(),
+                aup_accepted: true,
+                bindings: vec![CredentialBinding {
+                    tenant_id: tenant_id.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    role: None,
+                    scopes: vec!["policy.edit_draft".to_owned()],
+                }],
+                expires_in_days: Some(30),
+                inactivity_expiry_days: Some(0),
+                allowed_cidrs: vec![],
+                cert_thumbprint: None,
+                token_ttl_secs: None,
+            },
+            "admin",
+            state.now_secs(),
+        )
+        .unwrap();
+    let svc_bearer = format!("Bearer {}", svc_secret.expose());
+    let app = crate::mgmt::routes::router(state);
+
+    // Create CA + two certs: one with allowed_repositories, one with expected_pipelines.
+    let (st, _) = send_json(
+        &app,
+        Request::post("/api/v1/signing/ca")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "organisation": "Acme Spoof Test",
+                    "algorithm": "rsa_2048",
+                    "offline_root_passphrase": "acme-spoof-root-passphrase-2026",
+                    "owner": "pki@acme.example"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, repo_cert_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/certs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "profile": "code_signing",
+                    "product_or_team": "Repo Policy App",
+                    "algorithm": "rsa_2048",
+                    "owner": "sec@acme.example",
+                    "signing_policy": {
+                        "allowed_repositories": ["org/allowed-repo"]
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{repo_cert_body}");
+    let repo_cert_id = repo_cert_body["id"].as_str().unwrap().to_owned();
+
+    let (st, pipe_cert_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/certs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "profile": "code_signing",
+                    "product_or_team": "Pipeline Policy App",
+                    "algorithm": "rsa_2048",
+                    "owner": "sec@acme.example",
+                    "signing_policy": {
+                        "expected_pipelines": ["release-ci"]
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pipe_cert_body}");
+    let pipe_cert_id = pipe_cert_body["id"].as_str().unwrap().to_owned();
+
+    // ServiceAccount trying to spoof metadata.repository -> 403 Forbidden.
+    let (st, denied_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/jobs")
+            .header(header::AUTHORIZATION, &svc_bearer)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "signing_cert_id": repo_cert_id,
+                    "format": "detached_pkcs7",
+                    "input": {
+                        "mode": "full_artefact",
+                        "payload_b64": B64.encode(b"payload")
+                    },
+                    "metadata": {
+                        "repository": "org/allowed-repo",
+                        "pipeline_name": "release-ci"
+                    },
+                    "timestamp": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied_body}");
+
+    // ServiceAccount trying to suppress OffPipeline via metadata.pipeline_name -> OffPipeline still recorded.
+    let (st, pipe_job_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/jobs")
+            .header(header::AUTHORIZATION, &svc_bearer)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "signing_cert_id": pipe_cert_id,
+                    "format": "detached_pkcs7",
+                    "input": {
+                        "mode": "full_artefact",
+                        "payload_b64": B64.encode(b"payload")
+                    },
+                    "metadata": {
+                        "pipeline_name": "release-ci"
+                    },
+                    "timestamp": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pipe_job_body}");
+    let anomalies = pipe_job_body["anomalies"].as_array().unwrap();
+    assert!(
+        anomalies.iter().any(|a| a["kind"] == "off_pipeline"),
+        "expected off_pipeline anomaly, got {anomalies:?}"
+    );
 }

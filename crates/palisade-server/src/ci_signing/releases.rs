@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part, part_value, secret_bytes};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, PoisonError};
@@ -16,12 +16,15 @@ use palisade_policy::build_trust::{
     generate_emergency_revocation_rule, generate_ring_policy, has_errors, is_dev_ring_name,
 };
 use palisade_policy::model::Rule;
+use ring::rand::SystemRandom;
+use ring::signature::{self, EcdsaKeyPair};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::ci_identity::{
     AuthenticatedCiIdentity, CiAuthMethod, CiIdentityError, ClaimMappingRule, FallbackTokenSpec,
     InlineJwksResolver, JwksResolver, LintWarning, OidcProviderConfig, match_claim_mapping,
-    validate_fallback_token, verify_oidc_workload_token,
+    matches_any_pattern, validate_fallback_token, verify_oidc_workload_token,
 };
 use super::provenance::{
     ArtefactVersionResource, IN_TOTO_STATEMENT_TYPE, ProvenanceError, ProvenanceInput,
@@ -492,18 +495,60 @@ impl TenantCiState {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredProvenanceKey {
+    #[serde(with = "secret_bytes")]
+    pkcs8: Zeroizing<Vec<u8>>,
+}
+
+struct PersistedProvenanceSigner {
+    pkcs8: Zeroizing<Vec<u8>>,
+    signer: ProvenanceSigner,
+}
+
+impl PersistedProvenanceSigner {
+    fn generate() -> Result<Self, ProvenanceError> {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| ProvenanceError::CryptoError("failed to generate P-256 key".to_owned()))?;
+        Self::from_pkcs8(Zeroizing::new(pkcs8.as_ref().to_vec()))
+    }
+
+    fn from_pkcs8(pkcs8: Zeroizing<Vec<u8>>) -> Result<Self, ProvenanceError> {
+        let signer = ProvenanceSigner::from_pkcs8(&pkcs8)?;
+        Ok(Self { pkcs8, signer })
+    }
+}
+
+impl Serialize for PersistedProvenanceSigner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        StoredProvenanceKey {
+            pkcs8: self.pkcs8.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PersistedProvenanceSigner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = StoredProvenanceKey::deserialize(deserializer)?;
+        Self::from_pkcs8(stored.pkcs8).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Thread-safe, tenant-scoped store managing CI build signing, OIDC federation,
 /// provenance, release rings, revocations, and observability (#167).
 pub struct CiSigningStore {
     tenants: Tracked<BTreeMap<String, TenantCiState>>,
     jwks_resolver: Arc<dyn JwksResolver>,
-    provenance_signer: ProvenanceSigner,
+    provenance_signer: Tracked<Option<PersistedProvenanceSigner>>,
+    injected_signer: Option<ProvenanceSigner>,
 }
 
 impl std::fmt::Debug for CiSigningStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CiSigningStore")
-            .field("provenance_key_id", &self.provenance_signer.key_id())
+            .field("provenance_key_id", &self.provenance_key_id())
             .finish()
     }
 }
@@ -511,18 +556,24 @@ impl std::fmt::Debug for CiSigningStore {
 impl Default for CiSigningStore {
     #[allow(clippy::expect_used)]
     fn default() -> Self {
-        let signer = ProvenanceSigner::generate()
+        let persisted = PersistedProvenanceSigner::generate()
             .expect("OS CSPRNG generates ECDSA P-256 key for CI provenance signing");
-        Self::with_dependencies(Arc::new(InlineJwksResolver), signer)
+        Self {
+            tenants: Tracked::new(BTreeMap::new()),
+            jwks_resolver: Arc::new(InlineJwksResolver),
+            provenance_signer: Tracked::new(Some(persisted)),
+            injected_signer: None,
+        }
     }
 }
 
 impl CiSigningStore {
     /// The stored state (ADR 0023).
     pub(crate) fn parts(&self) -> Vec<Part<'_>> {
-        vec![part!(self.tenants, "ci_signing", self, |k, _| Some(
-            k.clone()
-        ))]
+        vec![
+            part!(self.tenants, "ci_signing", self, |k, _| Some(k.clone())),
+            part_value!(self.provenance_signer, "ci_signing_provenance_key", self),
+        ]
     }
 
     /// Creates a store with custom [`JwksResolver`] and [`ProvenanceSigner`].
@@ -534,7 +585,8 @@ impl CiSigningStore {
         Self {
             tenants: Tracked::new(BTreeMap::new()),
             jwks_resolver,
-            provenance_signer,
+            provenance_signer: Tracked::new(None),
+            injected_signer: Some(provenance_signer),
         }
     }
 
@@ -542,10 +594,33 @@ impl CiSigningStore {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn with_provenance_signer<R>(
+        &self,
+        f: impl FnOnce(&ProvenanceSigner) -> R,
+    ) -> Result<R, ProvenanceError> {
+        let mut guard = self
+            .provenance_signer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(persisted) = guard.as_ref() {
+            return Ok(f(&persisted.signer));
+        }
+        if let Some(injected) = self.injected_signer.as_ref() {
+            return Ok(f(injected));
+        }
+        // Backward-compatible startup: old persisted state had no provenance signer
+        // part yet. Generate a keypair once and store it in `Tracked` so it is
+        // persisted and remains stable across restarts.
+        let generated = PersistedProvenanceSigner::generate()?;
+        let inserted = guard.insert(generated);
+        Ok(f(&inserted.signer))
+    }
+
     /// Returns the service's provenance public key fingerprint.
     #[must_use]
-    pub fn provenance_key_id(&self) -> &str {
-        self.provenance_signer.key_id()
+    pub fn provenance_key_id(&self) -> String {
+        self.with_provenance_signer(|s| s.key_id().to_owned())
+            .unwrap_or_default()
     }
 
     /// Configures GitOps mode and anomaly volume spike detection for a tenant.
@@ -766,6 +841,45 @@ impl CiSigningStore {
         let mut map = self.lock();
         let st = map.entry(tenant_id.to_owned()).or_default();
 
+        // Guard against release key collision / cross-ring or cross-profile poisoning
+        // BEFORE mutating provenance, job, alert, or release state.
+        let release_key = release_id(&req.product_name, req.version);
+        if let Some(existing) = st.releases.get(&release_key) {
+            if existing.cert_profile != auth_identity.cert_profile {
+                return Err(CiSigningError::Conflict(format!(
+                    "release `{release_key}` already exists with cert profile `{}` and cannot be updated with `{}`",
+                    existing.cert_profile.as_str(),
+                    auth_identity.cert_profile.as_str()
+                )));
+            }
+            if existing.cert_id != auth_identity.cert_id {
+                return Err(CiSigningError::Conflict(format!(
+                    "release `{release_key}` already exists with signing certificate `{}` and cannot be updated with `{}`",
+                    existing.cert_id, auth_identity.cert_id
+                )));
+            }
+            if !existing
+                .repository
+                .trim()
+                .eq_ignore_ascii_case(auth_identity.repository.trim())
+            {
+                return Err(CiSigningError::Conflict(format!(
+                    "release `{release_key}` already exists for repository `{}` and cannot be updated from `{}`",
+                    existing.repository, auth_identity.repository
+                )));
+            }
+            if existing
+                .rings
+                .keys()
+                .any(|ring| !ring.eq_ignore_ascii_case(&auth_identity.target_ring))
+            {
+                return Err(CiSigningError::Conflict(format!(
+                    "release `{release_key}` has already been promoted past `{}` and cannot be modified by a new build submission",
+                    auth_identity.target_ring
+                )));
+            }
+        }
+
         // Check fallback token lint alert.
         if auth_identity.method == CiAuthMethod::FallbackApiToken {
             st.push_alert(
@@ -851,8 +965,7 @@ impl CiSigningStore {
             transparency_log_hook: req.transparency_log_hook,
         };
         let signed_prov = self
-            .provenance_signer
-            .sign(prov_id.clone(), statement, now_secs)?;
+            .with_provenance_signer(|signer| signer.sign(prov_id.clone(), statement, now_secs))??;
         st.provenances.insert(prov_id.clone(), signed_prov.clone());
 
         let artefact_hashes: Vec<String> = subjects.iter().map(|s| s.sha256.clone()).collect();
@@ -876,7 +989,6 @@ impl CiSigningStore {
         st.jobs.push(job.clone());
 
         // 4. Register/update release on the initial ring.
-        let release_key = release_id(&req.product_name, req.version);
         let ring_state = ReleaseRingState {
             ring: auth_identity.target_ring.clone(),
             promoted_at_unix_secs: now_secs,
@@ -887,9 +999,17 @@ impl CiSigningStore {
             .releases
             .entry(release_key.clone())
             .and_modify(|existing| {
-                existing
+                // Reuse the existing canonical ring key when `target_ring` differs only
+                // in ASCII case so case-variant duplicates cannot accumulate in `rings`.
+                let ring_key = existing
                     .rings
-                    .insert(auth_identity.target_ring.clone(), ring_state.clone());
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(&auth_identity.target_ring))
+                    .cloned()
+                    .unwrap_or_else(|| auth_identity.target_ring.clone());
+                let mut updated_ring_state = ring_state.clone();
+                updated_ring_state.ring.clone_from(&ring_key);
+                existing.rings.insert(ring_key, updated_ring_state);
                 existing.provenance_id = prov_id.clone();
                 existing.has_valid_provenance = true;
                 for h in &artefact_hashes {
@@ -971,32 +1091,59 @@ impl CiSigningStore {
 
                 let jwks = self.jwks_resolver.resolve(&provider)?;
                 let claims = verify_oidc_workload_token(token, &provider, &jwks, now_secs)?;
-                match match_claim_mapping(&provider, &mappings, &claims, *requested_profile) {
-                    Ok(identity) => Ok(identity),
-                    Err(err) => {
-                        if let CiIdentityError::RepositoryOrRefRejected {
-                            ref repository,
-                            ref git_ref,
-                            ref reason,
-                        } = err
-                        {
-                            let mut map = self.lock();
-                            let st = map.entry(tenant_id.to_owned()).or_default();
-                            st.push_alert(
-                                CiSigningAlertKind::UnexpectedRepositoryOrBranch,
-                                "high",
-                                product_name,
-                                Some(repository.clone()),
-                                Some(git_ref.clone()),
-                                reason.clone(),
-                                now_secs,
-                            );
+                let identity =
+                    match match_claim_mapping(&provider, &mappings, &claims, *requested_profile) {
+                        Ok(identity) => identity,
+                        Err(err) => {
+                            if let CiIdentityError::RepositoryOrRefRejected {
+                                ref repository,
+                                ref git_ref,
+                                ref reason,
+                            } = err
+                            {
+                                let mut map = self.lock();
+                                let st = map.entry(tenant_id.to_owned()).or_default();
+                                st.push_alert(
+                                    CiSigningAlertKind::UnexpectedRepositoryOrBranch,
+                                    "high",
+                                    product_name,
+                                    Some(repository.clone()),
+                                    Some(git_ref.clone()),
+                                    reason.clone(),
+                                    now_secs,
+                                );
+                            }
+                            return Err(CiSigningError::Identity(err));
                         }
-                        Err(CiSigningError::Identity(err))
-                    }
+                    };
+                {
+                    let map = self.lock();
+                    let Some(st) = map.get(tenant_id) else {
+                        return Err(CiSigningError::Identity(CiIdentityError::MappingRejected(
+                            format!(
+                                "signing certificate `{}` is not registered",
+                                identity.cert_id
+                            ),
+                        )));
+                    };
+                    validate_identity_cert(st, &identity)?;
                 }
+                Ok(identity)
             }
-            SubmitBuildAuth::FallbackToken(spec) => Ok(validate_fallback_token(spec, now_secs)?),
+            SubmitBuildAuth::FallbackToken(spec) => {
+                let identity = validate_fallback_token(spec, now_secs)?;
+                let map = self.lock();
+                let Some(st) = map.get(tenant_id) else {
+                    return Err(CiSigningError::Identity(
+                        CiIdentityError::FallbackTokenRejected(format!(
+                            "signing certificate `{}` is not registered",
+                            identity.cert_id
+                        )),
+                    ));
+                };
+                authorize_fallback_against_tenant(st, product_name, &identity)?;
+                Ok(identity)
+            }
         }
     }
 
@@ -1246,7 +1393,20 @@ impl CiSigningStore {
     ) -> VerifyArtefactReport {
         let map = self.lock();
         let Some(st) = map.get(tenant_id) else {
-            return verify_artefact(req, None, &self.provenance_signer, &[], &[], &[]);
+            return self
+                .with_provenance_signer(|signer| verify_artefact(req, None, signer, &[], &[], &[]))
+                .unwrap_or_else(|e| VerifyArtefactReport {
+                    verified: false,
+                    signature_valid: false,
+                    chain_valid: false,
+                    revoked: false,
+                    revocation_reason: None,
+                    provenance_valid: false,
+                    provenance_id: None,
+                    cert_profile: None,
+                    trusted_rings: Vec::new(),
+                    failure_reasons: vec![e.to_string()],
+                });
         };
         let cert_profile = st.signing_certs.get(&req.cert_id).map(|c| c.profile);
         let provs: Vec<&SignedProvenance> = st.provenances.values().collect();
@@ -1255,14 +1415,21 @@ impl CiSigningStore {
         for src in st.sources.values() {
             floors.extend(compute_all_ring_floors(src, &releases, now_secs));
         }
-        verify_artefact(
-            req,
+        self.with_provenance_signer(|signer| {
+            verify_artefact(req, cert_profile, signer, &provs, &st.revocations, &floors)
+        })
+        .unwrap_or_else(|e| VerifyArtefactReport {
+            verified: false,
+            signature_valid: false,
+            chain_valid: false,
+            revoked: false,
+            revocation_reason: None,
+            provenance_valid: false,
+            provenance_id: None,
             cert_profile,
-            &self.provenance_signer,
-            &provs,
-            &st.revocations,
-            &floors,
-        )
+            trusted_rings: Vec::new(),
+            failure_reasons: vec![e.to_string()],
+        })
     }
 
     /// Lists all tracked releases for a tenant (optional product filter).
@@ -1429,6 +1596,96 @@ impl CiSigningStore {
             alerts: st.alerts.clone(),
         }
     }
+}
+
+fn validate_identity_cert(
+    st: &TenantCiState,
+    identity: &AuthenticatedCiIdentity,
+) -> Result<(), CiIdentityError> {
+    let Some(cert) = st.signing_certs.get(&identity.cert_id) else {
+        return Err(CiIdentityError::MappingRejected(format!(
+            "signing certificate `{}` is not registered",
+            identity.cert_id
+        )));
+    };
+    if cert.profile != identity.cert_profile {
+        return Err(CiIdentityError::MappingRejected(format!(
+            "signing certificate `{}` has profile `{}`, not `{}`",
+            identity.cert_id,
+            cert.profile.as_str(),
+            identity.cert_profile.as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn authorize_fallback_against_tenant(
+    st: &TenantCiState,
+    product_name: &str,
+    identity: &AuthenticatedCiIdentity,
+) -> Result<(), CiIdentityError> {
+    validate_identity_cert(st, identity)?;
+
+    if !st.claim_mappings.is_empty() {
+        let matched = st.claim_mappings.values().any(|rule| {
+            rule.cert_id == identity.cert_id
+                && rule.cert_profile == identity.cert_profile
+                && rule.target_ring == identity.target_ring
+                && matches_any_pattern(&rule.allowed_repositories, &identity.repository)
+                && matches_any_pattern(&rule.allowed_refs, &identity.git_ref)
+                && (rule.allowed_workflows.is_empty()
+                    || matches_any_pattern(&rule.allowed_workflows, &identity.workflow))
+                && (rule.allowed_actors.is_empty()
+                    || matches_any_pattern(
+                        &rule.allowed_actors,
+                        identity.actor.as_deref().unwrap_or(""),
+                    ))
+                && (!rule.require_run_id
+                    || identity
+                        .run_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()))
+        });
+        if !matched {
+            return Err(CiIdentityError::MappingRejected(format!(
+                "fallback token submission for repository `{}` ref `{}` cert `{}` ring `{}` does not match any configured claim mapping rule",
+                identity.repository, identity.git_ref, identity.cert_id, identity.target_ring
+            )));
+        }
+        return Ok(());
+    }
+
+    let matching_sources: Vec<&TrustedBuildSource> = st
+        .sources
+        .values()
+        .filter(|src| {
+            src.product_names
+                .iter()
+                .any(|p| p.trim().eq_ignore_ascii_case(product_name.trim()))
+        })
+        .collect();
+    if matching_sources.is_empty() {
+        return Err(CiIdentityError::FallbackTokenRejected(format!(
+            "no claim mapping or trusted_build_source authorises product `{product_name}`"
+        )));
+    }
+    let authorised = matching_sources.iter().any(|src| {
+        let cert_ok = src.cert_ids.iter().any(|c| c == &identity.cert_id);
+        let repo_ok = !src.allowed_repositories.is_empty()
+            && matches_any_pattern(&src.allowed_repositories, &identity.repository);
+        let ring_ok = src.find_ring(&identity.target_ring).is_some_and(|rb| {
+            rb.allowed_cert_profiles.contains(&identity.cert_profile)
+                && (!rb.dev_profile_only || identity.cert_profile.is_dev_only())
+        });
+        cert_ok && repo_ok && ring_ok
+    });
+    if !authorised {
+        return Err(CiIdentityError::MappingRejected(format!(
+            "fallback token submission for product `{product_name}` repository `{}` cert `{}` ring `{}` is not authorised by any trusted_build_source",
+            identity.repository, identity.cert_id, identity.target_ring
+        )));
+    }
+    Ok(())
 }
 
 fn release_id(product_name: &str, version: BuildVersion) -> String {

@@ -1280,13 +1280,55 @@ impl SigningCaService {
         Ok(signed)
     }
 
-    /// Second-person approval for a pending release-tier signing job.
-    /// Enforces separation of duties (`approver_id != job.requester.id()`).
+    /// Second-person approval for a pending signing job.
+    /// Enforces separation of duties (`approver_id != job.requester.id()`),
+    /// certificate validity (`not_before_secs <= now_secs <= not_after_secs`),
+    /// and fresh step-up MFA for release-tier certificates.
+    ///
+    /// For HTTP/interactive approvals (which unconditionally require fresh
+    /// step-up MFA), use [`Self::approve_signing_job_with_mfa`].
     pub fn approve_signing_job(
         &self,
         tenant_id: &str,
         job_id: &str,
         approver_id: &str,
+        now_secs: i64,
+    ) -> Result<SigningJobRecord, SigningError> {
+        self.approve_signing_job_inner(tenant_id, job_id, approver_id, None, false, now_secs)
+    }
+
+    /// Second-person approval for a pending signing job with an explicit
+    /// approver step-up MFA verification timestamp.
+    ///
+    /// Enforces separation of duties (`approver_id != job.requester.id()`),
+    /// certificate validity (`not_before_secs <= now_secs <= not_after_secs`),
+    /// and unconditionally requires fresh step-up MFA
+    /// (`0 <= now_secs - mfa_ts <= max_mfa_age_secs`).
+    pub fn approve_signing_job_with_mfa(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        approver_id: &str,
+        approver_mfa_verified_at_secs: Option<i64>,
+        now_secs: i64,
+    ) -> Result<SigningJobRecord, SigningError> {
+        self.approve_signing_job_inner(
+            tenant_id,
+            job_id,
+            approver_id,
+            approver_mfa_verified_at_secs,
+            true,
+            now_secs,
+        )
+    }
+
+    fn approve_signing_job_inner(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        approver_id: &str,
+        approver_mfa_verified_at_secs: Option<i64>,
+        require_mfa: bool,
         now_secs: i64,
     ) -> Result<SigningJobRecord, SigningError> {
         let mut guard = self.lock_tenants();
@@ -1317,10 +1359,34 @@ impl SigningCaService {
             .and_then(|ca| ca.certs.get(&job.signing_cert_id))
             .ok_or_else(|| CaError::CertificateNotFound(job.signing_cert_id.clone()))?
             .clone();
-        if cert.status != CertificateStatus::Active || now_secs > cert.not_after_secs {
+        if cert.status != CertificateStatus::Active
+            || now_secs < cert.not_before_secs
+            || now_secs > cert.not_after_secs
+        {
             return Err(SigningError::PolicyDenied(
                 "signing certificate is no longer active or valid".to_owned(),
             ));
+        }
+
+        let max_age = cert
+            .signing_policy
+            .max_mfa_age_secs
+            .clamp(60, MAX_HUMAN_MFA_CACHE_SECS);
+        if cert.signing_policy.release_tier
+            || require_mfa
+            || approver_mfa_verified_at_secs.is_some()
+        {
+            let Some(mfa_ts) = approver_mfa_verified_at_secs else {
+                return Err(SigningError::MfaStepUpRequired {
+                    max_age_secs: max_age,
+                });
+            };
+            let age = now_secs.saturating_sub(mfa_ts);
+            if age < 0 || age > max_age {
+                return Err(SigningError::MfaStepUpRequired {
+                    max_age_secs: max_age,
+                });
+            }
         }
 
         let mut exec = t.pending_exec.remove(job_id).ok_or_else(|| {
@@ -1672,19 +1738,17 @@ fn evaluate_pre_sign_policy(
 
     // 5. Per-cert RBAC: allowed repositories.
     if !policy.allowed_repositories.is_empty() {
-        let repo = req
-            .metadata
-            .repository
-            .as_deref()
-            .or(match requester {
-                SigningRequester::MachineWorkload { repository, .. } => repository.as_deref(),
-                SigningRequester::Human { .. } => None,
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let repo = match requester {
+            // For machine workloads, trust ONLY the server-bound repository claim
+            // on the workload identity — never untrusted `req.metadata.repository`.
+            SigningRequester::MachineWorkload { repository, .. } => repository.as_deref(),
+            SigningRequester::Human { .. } => req.metadata.repository.as_deref(),
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
         let Some(repo) = repo else {
             return Err(SigningError::PolicyDenied(
-                "repository metadata is required by this certificate's policy".to_owned(),
+                "verified repository claim is required by this certificate's policy".to_owned(),
             ));
         };
         if !policy
@@ -1726,7 +1790,7 @@ fn evaluate_pre_sign_policy(
         }
     }
 
-    // 7. MSIX publisher must match certificate subject.
+    // 7. MSIX publisher must match certificate subject via exact CN= RDN equality.
     if req.format == SigningFormat::Msix
         && let Some(msix_pub) = req
             .metadata
@@ -1734,8 +1798,7 @@ fn evaluate_pre_sign_policy(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        && !msix_pub.eq_ignore_ascii_case(&cert.subject_cn)
-        && !msix_pub.contains(&cert.subject_cn)
+        && !msix_publisher_matches_cn(msix_pub, &cert.subject_cn)
     {
         return Err(SigningError::PolicyDenied(format!(
             "MSIX manifest publisher '{msix_pub}' does not match certificate subject '{}'",
@@ -1793,6 +1856,118 @@ fn evaluate_pre_sign_policy(
     }
 
     Ok(())
+}
+
+/// Parses an MSIX manifest Publisher Distinguished Name (RFC 4514) and checks
+/// that it contains exactly one `CN=` (or X.500 `id-at-commonName` OID `2.5.4.3`)
+/// RDN whose unescaped value equals `subject_cn` (case-insensitively).
+/// Multi-valued RDNs (`+` outside quotes/escapes) and malformed values
+/// (unescaped `=` or embedded `"`) are rejected. Plain non-DN strings (no `=`)
+/// must equal `subject_cn` exactly.
+fn msix_publisher_matches_cn(msix_pub: &str, subject_cn: &str) -> bool {
+    let expected = subject_cn.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let trimmed = msix_pub.trim();
+    if !trimmed.contains('=') {
+        return trimmed.eq_ignore_ascii_case(expected);
+    }
+
+    let Some(rdns) = split_dn_rdns(trimmed) else {
+        return false;
+    };
+    let mut matched_cn: Option<String> = None;
+    for rdn in rdns {
+        let Some((raw_attr, raw_val)) = rdn.split_once('=') else {
+            return false;
+        };
+        let attr = raw_attr.trim();
+        if attr.is_empty() {
+            return false;
+        }
+        let Some(val) = unescape_dn_value(raw_val) else {
+            return false;
+        };
+        if is_cn_attr(attr) {
+            if matched_cn.is_some() {
+                // Reject ambiguous multiple CN= / 2.5.4.3= RDNs.
+                return false;
+            }
+            matched_cn = Some(val);
+        }
+    }
+    matched_cn.is_some_and(|cn| cn.eq_ignore_ascii_case(expected))
+}
+
+fn is_cn_attr(attr: &str) -> bool {
+    attr.eq_ignore_ascii_case("CN") || attr == "2.5.4.3" || attr.eq_ignore_ascii_case("OID.2.5.4.3")
+}
+
+fn split_dn_rdns(dn: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in dn.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            // Reject multi-valued RDNs (unescaped `+` outside quotes) so
+            // `O=Acme+CN=Attacker, CN=<subject_cn>` can never slip past.
+            '+' if !in_quotes => return None,
+            ',' if !in_quotes => {
+                let seg = dn[start..idx].trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                parts.push(seg);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    let tail = dn[start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    parts.push(tail);
+    Some(parts)
+}
+
+fn unescape_dn_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (quoted, inner) = if trimmed.starts_with('"') {
+        (true, trimmed.strip_prefix('"')?.strip_suffix('"')?)
+    } else {
+        (false, trimmed)
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let next = chars.next()?;
+            out.push(next);
+        } else if ch == '"' || (!quoted && ch == '=') {
+            // Reject unescaped embedded quotes (e.g. `O="a""b"`) or unescaped `=`
+            // inside unquoted values (e.g. `O=a=b`).
+            return None;
+        } else {
+            out.push(ch);
+        }
+    }
+    let out = out.trim().to_owned();
+    (!out.is_empty()).then_some(out)
 }
 
 fn detect_existing_foreign_signature(
@@ -1906,17 +2081,15 @@ fn detect_anomalies(
 
     // 2. Off-pipeline signing anomaly.
     if !cert.signing_policy.expected_pipelines.is_empty() {
-        let pipeline = metadata
-            .pipeline_name
-            .as_deref()
-            .or(match requester {
-                SigningRequester::MachineWorkload { pipeline_name, .. } => {
-                    Some(pipeline_name.as_str())
-                }
-                SigningRequester::Human { .. } => None,
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let _ = metadata;
+        // Derive pipeline identity strictly from the server-bound requester,
+        // never from untrusted `metadata.pipeline_name`.
+        let pipeline = match requester {
+            SigningRequester::MachineWorkload { pipeline_name, .. } => Some(pipeline_name.as_str()),
+            SigningRequester::Human { .. } => None,
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
         let in_expected = pipeline.is_some_and(|p| {
             cert.signing_policy
                 .expected_pipelines

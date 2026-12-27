@@ -297,12 +297,20 @@ pub struct WorkloadClaims {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FallbackTokenSpec {
     /// Stable identifier of the scoped API token (never the raw secret).
+    /// Populated server-side from the verified bearer credential on HTTP submit.
+    #[serde(default)]
     pub token_id: String,
     /// Granted scopes (must contain `signing:submit`).
+    /// Populated server-side from the verified bearer credential on HTTP submit.
+    #[serde(default)]
     pub scopes: Vec<String>,
     /// UTC Unix seconds when the token was minted.
+    /// Populated server-side from the verified bearer credential on HTTP submit.
+    #[serde(default)]
     pub issued_at_secs: i64,
     /// UTC Unix seconds when the token expires (`expires_at - issued_at <= 86400`).
+    /// Populated server-side from the verified bearer credential on HTTP submit.
+    #[serde(default)]
     pub expires_at_secs: i64,
     /// Repository bound to this fallback token.
     pub repository: String,
@@ -659,6 +667,11 @@ pub fn validate_fallback_token(
             "fallback CI API token must specify repository and git_ref".to_owned(),
         ));
     }
+    if spec.cert_id.trim().is_empty() || spec.target_ring.trim().is_empty() {
+        return Err(CiIdentityError::FallbackTokenRejected(
+            "fallback CI API token must specify cert_id and target_ring".to_owned(),
+        ));
+    }
     if spec.cert_profile.is_dev_only()
         && !palisade_policy::build_trust::is_dev_ring_name(&spec.target_ring)
     {
@@ -909,7 +922,7 @@ fn optional_num(
     Ok(Some(val))
 }
 
-fn matches_any_pattern(patterns: &[String], value: &str) -> bool {
+pub(crate) fn matches_any_pattern(patterns: &[String], value: &str) -> bool {
     let val_norm = value.trim().to_ascii_lowercase();
     patterns
         .iter()

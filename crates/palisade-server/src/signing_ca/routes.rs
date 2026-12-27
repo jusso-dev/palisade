@@ -269,33 +269,41 @@ fn signing_error_resp(err: SigningError) -> Response {
     }
 }
 
-fn requester_from_principal(
-    principal: &Principal,
-    req: &SubmitSigningJobRequest,
-) -> SigningRequester {
-    if principal.actor_kind == ActorKind::User {
-        let mfa_verified_at_secs = match principal.auth_method {
-            AuthMethod::PasswordTotp
-            | AuthMethod::Passkey
-            | AuthMethod::Oidc
-            | AuthMethod::Saml => Some(principal.auth_time_secs),
-            _ => None,
-        };
+fn human_mfa_verified_at_secs(principal: &Principal) -> Option<i64> {
+    if !matches!(
+        principal.actor_kind,
+        ActorKind::User | ActorKind::InstanceOperator
+    ) {
+        return None;
+    }
+    match principal.auth_method {
+        AuthMethod::PasswordTotp | AuthMethod::Passkey | AuthMethod::Oidc | AuthMethod::Saml => {
+            Some(principal.auth_time_secs)
+        }
+        _ => None,
+    }
+}
+
+fn requester_from_principal(principal: &Principal) -> SigningRequester {
+    if matches!(
+        principal.actor_kind,
+        ActorKind::User | ActorKind::InstanceOperator
+    ) {
         SigningRequester::Human {
             principal_id: principal.id.clone(),
             display_name: principal.display_name.clone(),
-            mfa_verified_at_secs,
+            mfa_verified_at_secs: human_mfa_verified_at_secs(principal),
         }
     } else {
+        // Never populate workload `repository` or `pipeline_name` from untrusted
+        // caller request metadata; non-OIDC service accounts / API tokens carry no
+        // server-verified repository or CI pipeline binding.
         SigningRequester::MachineWorkload {
             workload_id: principal.id.clone(),
-            pipeline_name: req
-                .metadata
-                .pipeline_name
-                .clone()
-                .unwrap_or_else(|| "api".to_owned()),
-            repository: req.metadata.repository.clone(),
-            oidc_subject: Some(principal.username.clone()),
+            pipeline_name: String::new(),
+            repository: None,
+            oidc_subject: (principal.auth_method == AuthMethod::Oidc)
+                .then(|| principal.username.clone()),
         }
     }
 }
@@ -670,7 +678,7 @@ async fn jobs_submit(State(state): State<MgmtState>, headers: HeaderMap, body: B
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let requester = requester_from_principal(&principal, &req);
+    let requester = requester_from_principal(&principal);
     let job = match state.signing_ca.submit_signing_job(
         &principal.acting_tenant,
         requester,
@@ -763,10 +771,12 @@ async fn jobs_approve(
             "separation of duties: requester cannot approve their own signing job".to_owned(),
         ));
     }
-    let job = match state.signing_ca.approve_signing_job(
+    let approver_mfa = human_mfa_verified_at_secs(&principal);
+    let job = match state.signing_ca.approve_signing_job_with_mfa(
         &principal.acting_tenant,
         &id,
         &principal.id,
+        approver_mfa,
         state.now_secs(),
     ) {
         Ok(j) => j,
