@@ -905,15 +905,25 @@ fn prune_lockout_map(map: &mut BTreeMap<String, LockoutBucket>, now_secs: i64) {
         b.locked_until_secs > idle_cutoff
     });
     if map.len() > MAX_LOCKOUT_BUCKETS {
-        // Evict oldest inactive buckets first while preserving active lockouts.
+        // Evict by `(is_locked, failure_count, last_activity_secs)` rather than
+        // lexicographic key order: lowest-count / oldest unlocked spray buckets
+        // are dropped first, and if locked entries alone exceed the cap, the
+        // soonest-expiring lockouts are evicted to keep memory strictly bounded.
         let excess = map.len() - MAX_LOCKOUT_BUCKETS;
-        let evict_keys: Vec<String> = map
+        let mut ranked: Vec<((bool, usize, i64), String)> = map
             .iter()
-            .filter(|(_, b)| b.remaining_lockout(now_secs).is_none())
-            .take(excess)
-            .map(|(k, _)| k.clone())
+            .map(|(k, b)| {
+                let is_locked = b.remaining_lockout(now_secs).is_some();
+                let key = if is_locked {
+                    (true, usize::MAX, b.locked_until_secs)
+                } else {
+                    (false, b.failures.len(), b.last_activity())
+                };
+                (key, k.clone())
+            })
             .collect();
-        for k in evict_keys {
+        ranked.select_nth_unstable_by(excess - 1, |a, b| a.0.cmp(&b.0));
+        for (_, k) in ranked.into_iter().take(excess) {
             map.remove(&k);
         }
     }
@@ -924,9 +934,17 @@ struct LockoutBucket {
     failures: VecDeque<i64>,
     lockout_count: u32,
     locked_until_secs: i64,
+    #[serde(default)]
+    last_activity_secs: i64,
 }
 
 impl LockoutBucket {
+    fn last_activity(&self) -> i64 {
+        self.last_activity_secs
+            .max(self.failures.back().copied().unwrap_or(0))
+            .max(self.locked_until_secs)
+    }
+
     fn prune(&mut self, now_secs: i64) {
         let cutoff = now_secs - LOCKOUT_WINDOW_SECS;
         while self.failures.front().is_some_and(|&ts| ts < cutoff) {
@@ -945,6 +963,7 @@ impl LockoutBucket {
     fn record_failure(&mut self, now_secs: i64, threshold: usize) -> Option<i64> {
         self.prune(now_secs);
         self.failures.push_back(now_secs);
+        self.last_activity_secs = self.last_activity_secs.max(now_secs);
         if self.failures.len() >= threshold {
             let shift = self.lockout_count.min(4);
             let duration = BASE_LOCKOUT_SECS
@@ -963,6 +982,7 @@ impl LockoutBucket {
         self.failures.clear();
         self.lockout_count = 0;
         self.locked_until_secs = 0;
+        self.last_activity_secs = 0;
     }
 }
 
@@ -2819,5 +2839,48 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn prune_lockout_map_preserves_victim_against_lexicographic_flood_and_caps_locked_entries() {
+        let now = 1_700_000_000;
+        let mut map = BTreeMap::new();
+
+        // Victim "admin" is lexicographically smallest and has 5 recent failures.
+        let mut admin_bucket = LockoutBucket::default();
+        for i in 0..5 {
+            admin_bucket.record_failure(now - 50 + i, MAX_USER_FAILURES);
+        }
+        map.insert("admin".to_owned(), admin_bucket);
+
+        // Attacker floods 10,500 single-failure keys lexicographically greater than "admin".
+        for i in 0..10_500usize {
+            let mut b = LockoutBucket::default();
+            b.record_failure(now - 10, MAX_USER_FAILURES);
+            map.insert(format!("z{i:05}"), b);
+        }
+
+        prune_lockout_map(&mut map, now);
+        assert_eq!(map.len(), MAX_LOCKOUT_BUCKETS);
+        let kept = map
+            .get("admin")
+            .expect("victim lockout bucket must not be evicted by lexicographic spray");
+        assert_eq!(kept.failures.len(), 5);
+
+        // Even when > MAX_LOCKOUT_BUCKETS entries are actively locked, the map stays
+        // strictly bounded at MAX_LOCKOUT_BUCKETS by evicting soonest-expiring lockouts.
+        let mut locked_map = BTreeMap::new();
+        for i in 0..10_200usize {
+            let b = LockoutBucket {
+                locked_until_secs: now + 100 + i64::try_from(i).unwrap(),
+                lockout_count: 1,
+                ..LockoutBucket::default()
+            };
+            locked_map.insert(format!("locked-{i:05}"), b);
+        }
+        prune_lockout_map(&mut locked_map, now);
+        assert_eq!(locked_map.len(), MAX_LOCKOUT_BUCKETS);
+        assert!(!locked_map.contains_key("locked-00000"));
+        assert!(locked_map.contains_key("locked-10199"));
     }
 }

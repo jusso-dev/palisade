@@ -1208,7 +1208,9 @@ impl PolicyStore {
             })
             .map(|d| d.id.clone());
 
-        let content_sha256 = document.content_sha256();
+        let resolved_groups =
+            snapshot_rule_groups(&guard.rule_groups, tenant_id, &document.rule_group_ids)?;
+        let content_sha256 = compute_revision_digest(&document, &resolved_groups);
         let draft = if let Some(did) = existing_id
             && let Some(d) = guard.drafts.get_mut(&did)
         {
@@ -1248,23 +1250,71 @@ impl PolicyStore {
         Ok(draft)
     }
 
-    /// Submits a policy's active draft for review.
+    /// Submits a policy's active draft for review, refreshing its resolved
+    /// transitive content digest and enforcing any live check-out lock.
     pub fn submit_draft_for_review(
         &self,
         tenant_id: &str,
         policy_id: &str,
         now_secs: i64,
     ) -> Result<PolicyDraft, PolicyError> {
+        self.submit_draft_for_review_inner(tenant_id, policy_id, None, now_secs)
+    }
+
+    /// Submits a policy's active draft for review on behalf of `actor_id`,
+    /// rejecting if another principal holds an active check-out lock.
+    pub fn submit_draft_for_review_by(
+        &self,
+        tenant_id: &str,
+        policy_id: &str,
+        actor_id: &str,
+        now_secs: i64,
+    ) -> Result<PolicyDraft, PolicyError> {
+        self.submit_draft_for_review_inner(tenant_id, policy_id, Some(actor_id), now_secs)
+    }
+
+    fn submit_draft_for_review_inner(
+        &self,
+        tenant_id: &str,
+        policy_id: &str,
+        actor_id: Option<&str>,
+        now_secs: i64,
+    ) -> Result<PolicyDraft, PolicyError> {
         let mut guard = self.lock();
-        let draft = guard
+        let (draft_id, editor_id, doc) = guard
             .drafts
-            .values_mut()
+            .values()
             .find(|d| {
                 d.tenant_id == tenant_id
                     && d.policy_id == policy_id
                     && d.status != DraftStatus::Published
             })
+            .map(|d| (d.id.clone(), d.editor_id.clone(), d.document.clone()))
             .ok_or_else(|| PolicyError::NotFound("no active draft for policy".to_owned()))?;
+
+        if let Some(existing_lock) = guard.locks.get(policy_id)
+            && existing_lock.tenant_id == tenant_id
+            && existing_lock.expires_at_secs > now_secs
+        {
+            let allowed_holder = actor_id.unwrap_or(editor_id.as_str());
+            if existing_lock.holder_id != allowed_holder {
+                return Err(PolicyError::Locked {
+                    holder_id: existing_lock.holder_id.clone(),
+                    holder_display: existing_lock.holder_display.clone(),
+                    expires_at_secs: existing_lock.expires_at_secs,
+                });
+            }
+        }
+
+        let resolved_groups =
+            snapshot_rule_groups(&guard.rule_groups, tenant_id, &doc.rule_group_ids)?;
+        let content_sha256 = compute_revision_digest(&doc, &resolved_groups);
+
+        let draft = guard
+            .drafts
+            .get_mut(&draft_id)
+            .ok_or_else(|| PolicyError::NotFound("no active draft for policy".to_owned()))?;
+        draft.content_sha256 = content_sha256;
         draft.status = DraftStatus::InReview;
         draft.submitted_at_secs = Some(now_secs);
         draft.approvals.clear();
@@ -1325,7 +1375,7 @@ impl PolicyStore {
             .map(|p| usize::from(p.required_reviewers.max(1)))
             .ok_or_else(|| PolicyError::NotFound(format!("policy '{policy_id}' not found")))?;
 
-        let (draft_id, author_id, current_sha) = guard
+        let (draft_id, author_id, stored_sha, draft_doc) = guard
             .drafts
             .values()
             .find(|d| {
@@ -1333,10 +1383,28 @@ impl PolicyStore {
                     && d.policy_id == policy_id
                     && matches!(d.status, DraftStatus::InReview | DraftStatus::Approved)
             })
-            .map(|d| (d.id.clone(), d.editor_id.clone(), d.content_sha256.clone()))
+            .map(|d| {
+                (
+                    d.id.clone(),
+                    d.editor_id.clone(),
+                    d.content_sha256.clone(),
+                    d.document.clone(),
+                )
+            })
             .ok_or_else(|| {
                 PolicyError::Validation("no draft currently submitted for review".to_owned())
             })?;
+
+        let resolved_groups =
+            snapshot_rule_groups(&guard.rule_groups, tenant_id, &draft_doc.rule_group_ids)?;
+        let current_sha = compute_revision_digest(&draft_doc, &resolved_groups);
+        if current_sha != stored_sha {
+            return Err(PolicyError::Conflict {
+                message: "stale review: referenced rule groups changed since draft was submitted"
+                    .to_owned(),
+                references: Vec::new(),
+            });
+        }
 
         if let Some(exp_id) = expected_draft_id
             && exp_id != draft_id
@@ -1443,11 +1511,33 @@ impl PolicyStore {
             .map(|d| d.id.clone())
             .ok_or_else(|| PolicyError::NotFound("no active draft to publish".to_owned()))?;
 
+        if let Some(existing_lock) = guard.locks.get(policy_id)
+            && existing_lock.tenant_id == tenant_id
+            && existing_lock.expires_at_secs > now_secs
+            && existing_lock.holder_id != publisher_id
+        {
+            return Err(PolicyError::Locked {
+                holder_id: existing_lock.holder_id.clone(),
+                holder_display: existing_lock.holder_display.clone(),
+                expires_at_secs: existing_lock.expires_at_secs,
+            });
+        }
+
         let draft = guard
             .drafts
             .get(&draft_id)
             .cloned()
             .ok_or_else(|| PolicyError::NotFound("draft not found".to_owned()))?;
+
+        // Snapshot all referenced rule groups (recursively) BEFORE checking
+        // review approval so the review digest covers the exact transitive
+        // rule contents that will be published.
+        let resolved_rule_groups = snapshot_rule_groups(
+            &guard.rule_groups,
+            tenant_id,
+            &draft.document.rule_group_ids,
+        )?;
+        let content_sha256 = compute_revision_digest(&draft.document, &resolved_rule_groups);
 
         if policy.require_review {
             let matching_approvers: BTreeSet<String> = guard
@@ -1457,12 +1547,13 @@ impl PolicyStore {
                 .flatten()
                 .filter(|r| {
                     r.decision == ReviewDecision::Approved
-                        && r.reviewed_content_sha256 == draft.content_sha256
+                        && r.reviewed_content_sha256 == content_sha256
                         && r.reviewer_id != draft.editor_id
                 })
                 .map(|r| r.reviewer_id.clone())
                 .collect();
             if draft.status != DraftStatus::Approved
+                || draft.content_sha256 != content_sha256
                 || matching_approvers.len() < usize::from(policy.required_reviewers)
             {
                 return Err(PolicyError::ReviewRequired(format!(
@@ -1472,13 +1563,6 @@ impl PolicyStore {
             }
         }
 
-        // Snapshot all referenced rule groups (recursively) so this revision's
-        // effective rules and content_sha256 are completely immutable.
-        let resolved_rule_groups = snapshot_rule_groups(
-            &guard.rule_groups,
-            tenant_id,
-            &draft.document.rule_group_ids,
-        )?;
         // A published revision cannot be edited, so one that no computer could
         // be sent must not become one.
         let extra: Vec<PolicyRule> = resolved_rule_groups
@@ -1490,7 +1574,6 @@ impl PolicyStore {
                 PolicyError::Validation(m)
             }
         })?;
-        let content_sha256 = compute_revision_digest(&draft.document, &resolved_rule_groups);
 
         let revs = guard.revisions.entry(policy_id.to_owned()).or_default();
         let next_rev_no = revs.last().map_or(1, |r| r.revision_no + 1);
@@ -1819,16 +1902,51 @@ impl PolicyStore {
             "entries": entries,
             "child_group_ids": child_group_ids,
         }));
-        let rg = guard
-            .rule_groups
-            .get_mut(group_id)
-            .ok_or_else(|| PolicyError::NotFound("rule group not found".to_owned()))?;
-        rg.entries = entries;
-        rg.child_group_ids = child_group_ids;
-        rg.content_sha256 = content_sha256;
-        rg.group_revision_no += 1;
-        rg.revision += 1;
-        Ok(rg.clone())
+        let updated = {
+            let rg = guard
+                .rule_groups
+                .get_mut(group_id)
+                .ok_or_else(|| PolicyError::NotFound("rule group not found".to_owned()))?;
+            rg.entries = entries;
+            rg.child_group_ids = child_group_ids;
+            rg.content_sha256 = content_sha256;
+            rg.group_revision_no += 1;
+            rg.revision += 1;
+            rg.clone()
+        };
+
+        // Invalidate any open draft in this tenant whose transitive rule-group
+        // snapshot includes `group_id` (or whose resolved digest changed) so
+        // unreviewed rule-group mutations cannot slip past two-person approval.
+        let draft_updates: Vec<(String, String)> = guard
+            .drafts
+            .values()
+            .filter(|d| d.tenant_id == tenant_id && d.status != DraftStatus::Published)
+            .filter_map(|d| {
+                let resolved =
+                    snapshot_rule_groups(&guard.rule_groups, tenant_id, &d.document.rule_group_ids)
+                        .ok()?;
+                let new_digest = compute_revision_digest(&d.document, &resolved);
+                if resolved.contains_key(group_id) || new_digest != d.content_sha256 {
+                    Some((d.id.clone(), new_digest))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (draft_id, new_digest) in draft_updates {
+            if let Some(draft) = guard.drafts.get_mut(&draft_id) {
+                draft.content_sha256 = new_digest;
+                if matches!(draft.status, DraftStatus::InReview | DraftStatus::Approved) {
+                    draft.status = DraftStatus::Editing;
+                    draft.approvals.clear();
+                    draft.submitted_at_secs = None;
+                    draft.revision += 1;
+                }
+            }
+        }
+
+        Ok(updated)
     }
 
     /// Deletes a rule group; returns `409 Conflict` listing referencing policies
@@ -1968,6 +2086,9 @@ fn compute_revision_digest(
 /// Validates that adding `proposed_children` to `node_id` creates no cycle
 /// (returning the full cycle path `A -> B -> A` on violation) and respects
 /// [`MAX_RULE_GROUP_DEPTH`] across all ancestor chains reaching `node_id`.
+///
+/// Runs in `O(V + E)` using 3-color cycle detection and memoized DAG depth
+/// calculation so dense diamond DAGs cannot cause exponential backtracking.
 fn validate_rule_group_graph(
     all: &BTreeMap<String, RuleGroup>,
     tenant_id: &str,
@@ -1987,67 +2108,121 @@ fn validate_rule_group_graph(
         }
     }
 
-    // Compute maximum ancestor chain length above `node_id` (0 if root).
-    fn max_ancestor_depth(
-        all: &BTreeMap<String, RuleGroup>,
-        tenant_id: &str,
-        target: &str,
-        visited: &mut BTreeSet<String>,
-    ) -> usize {
-        let mut best = 0usize;
-        for rg in all.values() {
-            if rg.tenant_id == tenant_id
-                && rg.child_group_ids.iter().any(|c| c == target)
-                && visited.insert(rg.id.clone())
-            {
-                let d = 1 + max_ancestor_depth(all, tenant_id, &rg.id, visited);
-                best = best.max(d);
-                visited.remove(&rg.id);
+    // Build tenant-scoped adjacency lists in O(V + E) with `proposed_children`
+    // substituted for `node_id`.
+    let mut children_map: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut parents_map: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for rg in all.values().filter(|rg| rg.tenant_id == tenant_id) {
+        if rg.id == node_id {
+            continue;
+        }
+        let ch: Vec<&str> = rg.child_group_ids.iter().map(String::as_str).collect();
+        for &c in &ch {
+            parents_map.entry(c).or_default().push(rg.id.as_str());
+        }
+        children_map.insert(rg.id.as_str(), ch);
+    }
+    let proposed: Vec<&str> = proposed_children.iter().map(String::as_str).collect();
+    children_map.insert(node_id, proposed.clone());
+
+    // 1. O(V + E) 3-color DFS cycle detection starting from `node_id`.
+    //    Colors: 0 = unvisited, 1 = visiting (on stack), 2 = done.
+    fn detect_cycle<'a>(
+        u: &'a str,
+        children_map: &BTreeMap<&'a str, Vec<&'a str>>,
+        color: &mut BTreeMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<(), PolicyError> {
+        color.insert(u, 1);
+        stack.push(u);
+        if let Some(children) = children_map.get(u) {
+            for &v in children {
+                match color.get(v).copied().unwrap_or(0) {
+                    1 => {
+                        let start = stack.iter().position(|&n| n == v).unwrap_or(0);
+                        let mut cycle: Vec<&str> = stack[start..].to_vec();
+                        cycle.push(v);
+                        return Err(PolicyError::Validation(format!(
+                            "circular rule group reference detected: {}",
+                            cycle.join(" -> ")
+                        )));
+                    }
+                    0 => detect_cycle(v, children_map, color, stack)?,
+                    _ => {}
+                }
             }
         }
+        stack.pop();
+        color.insert(u, 2);
+        Ok(())
+    }
+
+    let mut color = BTreeMap::new();
+    let mut stack = Vec::new();
+    detect_cycle(node_id, &children_map, &mut color, &mut stack)?;
+
+    // 2. O(V + E) memoized maximum ancestor edge count above `node_id` (0 if root).
+    fn max_ancestor_depth<'a>(
+        u: &'a str,
+        parents_map: &BTreeMap<&'a str, Vec<&'a str>>,
+        memo: &mut BTreeMap<&'a str, usize>,
+        visiting: &mut BTreeSet<&'a str>,
+    ) -> usize {
+        if let Some(&cached) = memo.get(u) {
+            return cached;
+        }
+        if !visiting.insert(u) {
+            return 0;
+        }
+        let mut best = 0usize;
+        if let Some(parents) = parents_map.get(u) {
+            for &p in parents {
+                let d = 1 + max_ancestor_depth(p, parents_map, memo, visiting);
+                best = best.max(d);
+            }
+        }
+        visiting.remove(u);
+        memo.insert(u, best);
         best
     }
+
+    let mut ancestor_memo = BTreeMap::new();
+    let mut ancestor_visiting = BTreeSet::new();
     let ancestor_depth = max_ancestor_depth(
-        all,
-        tenant_id,
         node_id,
-        &mut BTreeSet::from([node_id.to_owned()]),
+        &parents_map,
+        &mut ancestor_memo,
+        &mut ancestor_visiting,
     );
 
-    // DFS from each proposed child checking for cycles back to `node_id` and max depth.
-    fn dfs(
-        all: &BTreeMap<String, RuleGroup>,
-        target_root: &str,
-        current: &str,
-        ancestor_depth: usize,
-        path: &mut Vec<String>,
-    ) -> Result<(), PolicyError> {
-        if ancestor_depth + path.len() > MAX_RULE_GROUP_DEPTH {
+    // 3. O(V + E) memoized maximum descendant node count (leaf = 1).
+    fn max_descendant_nodes<'a>(
+        u: &'a str,
+        children_map: &BTreeMap<&'a str, Vec<&'a str>>,
+        memo: &mut BTreeMap<&'a str, usize>,
+    ) -> usize {
+        if let Some(&cached) = memo.get(u) {
+            return cached;
+        }
+        let mut best_child = 0usize;
+        if let Some(children) = children_map.get(u) {
+            for &c in children {
+                best_child = best_child.max(max_descendant_nodes(c, children_map, memo));
+            }
+        }
+        let nodes = 1 + best_child;
+        memo.insert(u, nodes);
+        nodes
+    }
+
+    let mut desc_memo = BTreeMap::new();
+    for &cid in &proposed {
+        let desc_nodes = max_descendant_nodes(cid, &children_map, &mut desc_memo);
+        if ancestor_depth + 1 + desc_nodes > MAX_RULE_GROUP_DEPTH {
             return Err(PolicyError::Validation(format!(
                 "rule group nesting exceeds maximum depth of {MAX_RULE_GROUP_DEPTH}"
             )));
         }
-        if let Some(rg) = all.get(current) {
-            for child in &rg.child_group_ids {
-                if child == target_root || path.iter().any(|p| p == child) {
-                    let mut cycle = path.clone();
-                    cycle.push(child.clone());
-                    return Err(PolicyError::Validation(format!(
-                        "circular rule group reference detected: {}",
-                        cycle.join(" -> ")
-                    )));
-                }
-                path.push(child.clone());
-                dfs(all, target_root, child, ancestor_depth, path)?;
-                path.pop();
-            }
-        }
-        Ok(())
-    }
-
-    for cid in proposed_children {
-        let mut path = vec![node_id.to_owned(), cid.clone()];
-        dfs(all, node_id, cid, ancestor_depth, &mut path)?;
     }
     Ok(())
 }
@@ -2656,5 +2831,299 @@ mod tests {
         let md23 = render_diff_markdown(&d23);
         assert!(md23.contains("- `-`"), "{md23}");
         assert!(!md23.contains("v4-unpublished.exe"), "{md23}");
+    }
+
+    #[test]
+    fn mutating_referenced_rule_group_invalidates_approved_draft_and_blocks_publish() {
+        let store = PolicyStore::default();
+        let pol = store
+            .create_policy(
+                test_uuid(70),
+                "t1".to_owned(),
+                "ReviewedPolicy".to_owned(),
+                String::new(),
+                Platform::Windows,
+                PolicyScopeLevel::Group,
+                None,
+                OverridePermission::None,
+                true,
+                1,
+            )
+            .unwrap();
+        let rg_child = store
+            .create_rule_group(
+                test_uuid(71),
+                "t1".to_owned(),
+                "ChildGroup".to_owned(),
+                String::new(),
+                RuleGroupAction::Allow,
+                Platform::Windows,
+                "alice".to_owned(),
+                false,
+                vec![rule("c1", "allow", r"C:\Signed\good.exe")],
+                vec![],
+            )
+            .unwrap();
+        let rg_parent = store
+            .create_rule_group(
+                test_uuid(72),
+                "t1".to_owned(),
+                "ParentGroup".to_owned(),
+                String::new(),
+                RuleGroupAction::Allow,
+                Platform::Windows,
+                "alice".to_owned(),
+                false,
+                vec![],
+                vec![rg_child.id.clone()],
+            )
+            .unwrap();
+        let doc = PolicyDocument {
+            mode: EnforcementMode::Enforce,
+            self_approval_enabled: false,
+            rules: vec![],
+            rule_group_ids: vec![rg_parent.id.clone()],
+            settings: BTreeMap::new(),
+        };
+        let draft = store
+            .upsert_draft(test_uuid(73), "t1", &pol.id, "alice", doc, false, 1000)
+            .unwrap();
+        let submitted = store.submit_draft_for_review("t1", &pol.id, 1010).unwrap();
+        assert_eq!(submitted.content_sha256, draft.content_sha256);
+        let (approved, _) = store
+            .review_draft(
+                test_uuid(74),
+                "t1",
+                &pol.id,
+                "bob",
+                ReviewDecision::Approved,
+                "looks good".to_owned(),
+                BTreeMap::new(),
+                1020,
+            )
+            .unwrap();
+        assert_eq!(approved.status, DraftStatus::Approved);
+
+        // Mutating the transitively referenced child rule group must invalidate
+        // the Approved draft and prevent publishing unreviewed rules.
+        store
+            .update_rule_group(
+                "t1",
+                &rg_child.id,
+                "alice",
+                false,
+                vec![
+                    rule("c1", "allow", r"C:\Signed\good.exe"),
+                    rule("c2", "allow", r"C:\Temp\evil.exe"),
+                ],
+                vec![],
+            )
+            .unwrap();
+        let invalidated = store.active_draft("t1", &pol.id).unwrap();
+        assert_eq!(invalidated.status, DraftStatus::Editing);
+        assert!(invalidated.approvals.is_empty());
+        assert_ne!(invalidated.content_sha256, approved.content_sha256);
+        assert!(matches!(
+            store.publish_draft(
+                test_uuid(75),
+                "t1",
+                &pol.id,
+                "alice",
+                "sneak unreviewed".to_owned(),
+                None,
+                "api".to_owned(),
+                1030,
+            ),
+            Err(PolicyError::ReviewRequired(_))
+        ));
+
+        // Re-submitting and obtaining a fresh approval on the new digest succeeds.
+        store.submit_draft_for_review("t1", &pol.id, 1040).unwrap();
+        store
+            .review_draft(
+                test_uuid(76),
+                "t1",
+                &pol.id,
+                "bob",
+                ReviewDecision::Approved,
+                "reviewed c2".to_owned(),
+                BTreeMap::new(),
+                1050,
+            )
+            .unwrap();
+        let rev = store
+            .publish_draft(
+                test_uuid(77),
+                "t1",
+                &pol.id,
+                "alice",
+                "approved publish".to_owned(),
+                None,
+                "api".to_owned(),
+                1060,
+            )
+            .unwrap();
+        assert_eq!(rev.revision_no, 1);
+    }
+
+    #[test]
+    fn dense_diamond_dag_validates_in_linear_time_and_enforces_depth_and_cycles() {
+        let store = PolicyStore::default();
+        // Build 4 layers of 16 nodes each, with complete bipartite links between
+        // adjacent layers (16^3 = 4096 paths per layer-4 node, 16^4 = 65536 from root).
+        let mut layers: Vec<Vec<String>> = Vec::new();
+        let mut seq = 1u16;
+        for layer in 0..4 {
+            let children = if layer == 0 {
+                Vec::new()
+            } else {
+                layers[layer - 1].clone()
+            };
+            let mut ids = Vec::new();
+            for i in 0..16 {
+                let mut bytes = [0u8; 16];
+                bytes[0..2].copy_from_slice(&seq.to_be_bytes());
+                bytes[6] = 0x70;
+                bytes[8] = 0x80;
+                let id = Uuid7::from_bytes(bytes).unwrap();
+                seq += 1;
+                let rg = store
+                    .create_rule_group(
+                        id,
+                        "t1".to_owned(),
+                        format!("L{layer}-N{i}"),
+                        String::new(),
+                        RuleGroupAction::Allow,
+                        Platform::Any,
+                        "alice".to_owned(),
+                        false,
+                        vec![],
+                        children.clone(),
+                    )
+                    .unwrap();
+                ids.push(rg.id);
+            }
+            layers.push(ids);
+        }
+
+        // Layer 5 root connecting to all 16 layer-4 nodes reaches MAX_RULE_GROUP_DEPTH (5)
+        // and must validate cleanly in O(V + E).
+        let root_id =
+            Uuid7::from_bytes([0xff, 0x01, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1])
+                .unwrap();
+        let root = store
+            .create_rule_group(
+                root_id,
+                "t1".to_owned(),
+                "Root".to_owned(),
+                String::new(),
+                RuleGroupAction::Allow,
+                Platform::Any,
+                "alice".to_owned(),
+                false,
+                vec![],
+                layers[3].clone(),
+            )
+            .unwrap();
+
+        // Layer 6 above root must fail depth check.
+        let too_deep_id =
+            Uuid7::from_bytes([0xff, 0x02, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 2])
+                .unwrap();
+        assert!(matches!(
+            store.create_rule_group(
+                too_deep_id,
+                "t1".to_owned(),
+                "TooDeep".to_owned(),
+                String::new(),
+                RuleGroupAction::Allow,
+                Platform::Any,
+                "alice".to_owned(),
+                false,
+                vec![],
+                vec![root.id.clone()],
+            ),
+            Err(PolicyError::Validation(_))
+        ));
+
+        // Back-edge from layer 0 to root must be rejected as circular.
+        let err = store
+            .update_rule_group("t1", &layers[0][0], "alice", false, vec![], vec![root.id])
+            .unwrap_err();
+        assert!(err.to_string().contains("circular"), "{err}");
+    }
+
+    #[test]
+    fn submit_and_publish_enforce_active_checkout_lock_ownership() {
+        let store = PolicyStore::default();
+        let pol = store
+            .create_policy(
+                test_uuid(80),
+                "t1".to_owned(),
+                "LockedPolicy".to_owned(),
+                String::new(),
+                Platform::Windows,
+                PolicyScopeLevel::Group,
+                None,
+                OverridePermission::None,
+                false,
+                1,
+            )
+            .unwrap();
+        let doc = PolicyDocument {
+            mode: EnforcementMode::Enforce,
+            self_approval_enabled: false,
+            rules: vec![rule("r1", "allow", r"C:\App\tool.exe")],
+            rule_group_ids: vec![],
+            settings: BTreeMap::new(),
+        };
+        store
+            .upsert_draft(test_uuid(81), "t1", &pol.id, "alice", doc, false, 1000)
+            .unwrap();
+        // Bob checks out the policy lock.
+        store
+            .acquire_lock("t1", &pol.id, "bob", "Bob", 1005, DEFAULT_LOCK_TTL_SECS)
+            .unwrap();
+
+        // Alice cannot submit or publish while Bob holds an active lock.
+        assert!(matches!(
+            store.submit_draft_for_review("t1", &pol.id, 1010),
+            Err(PolicyError::Locked { ref holder_id, .. }) if holder_id == "bob"
+        ));
+        assert!(matches!(
+            store.submit_draft_for_review_by("t1", &pol.id, "alice", 1010),
+            Err(PolicyError::Locked { ref holder_id, .. }) if holder_id == "bob"
+        ));
+        assert!(matches!(
+            store.publish_draft(
+                test_uuid(82),
+                "t1",
+                &pol.id,
+                "alice",
+                "blocked".to_owned(),
+                None,
+                "api".to_owned(),
+                1010,
+            ),
+            Err(PolicyError::Locked { ref holder_id, .. }) if holder_id == "bob"
+        ));
+
+        // Lock holder Bob can submit and publish cleanly.
+        store
+            .submit_draft_for_review_by("t1", &pol.id, "bob", 1015)
+            .unwrap();
+        let rev = store
+            .publish_draft(
+                test_uuid(83),
+                "t1",
+                &pol.id,
+                "bob",
+                "owner publish".to_owned(),
+                None,
+                "api".to_owned(),
+                1020,
+            )
+            .unwrap();
+        assert_eq!(rev.revision_no, 1);
     }
 }
