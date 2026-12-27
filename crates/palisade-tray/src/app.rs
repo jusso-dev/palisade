@@ -340,7 +340,16 @@ mod tests {
 
     #[test]
     fn deferred_block_summary_is_shown_by_an_idle_poll_after_the_cooldown() {
-        let mut app = TrayApp::new(2, InMemoryTransport::default());
+        let mut transport = InMemoryTransport::default();
+        transport
+            .push_from_agent(&AgentToTray::HelloAck {
+                server_version: 1,
+                session_id: 2,
+                agent_version: "0.1.0".to_owned(),
+            })
+            .unwrap();
+        let mut app = TrayApp::new(2, transport);
+        app.start_session().unwrap();
         let burst = |app: &mut TrayApp<InMemoryTransport>, from: usize, count: usize, now| {
             for n in from..from + count {
                 let mut block = block_payload();

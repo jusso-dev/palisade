@@ -297,7 +297,7 @@ impl Ctx {
     }
 }
 
-/// A path segment from user input, percent-encoded.
-pub fn seg(id: &str) -> String {
-    client::encode(id)
+/// A path segment from user input, validated against empty/dot-segments and percent-encoded.
+pub fn seg(id: &str) -> Result<String, Failure> {
+    client::segment(id)
 }

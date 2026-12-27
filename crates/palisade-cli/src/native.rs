@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use clap::{Args, Subcommand, ValueEnum};
+use palisade_fileid::authenticode::{CertSummary, KeyAlgorithm, TrustConfig, build_chain};
 use palisade_policy::dsl::{self, Limits};
 use palisade_policy::model::Mode;
 use palisade_policy::native::ci::bin::{
@@ -38,7 +39,7 @@ use palisade_policy::native::ci::xml::{
     merge_policies, parse_xml, validate_xml_ir,
 };
 use palisade_policy::native::lint::{LintContext, LintSeverity, MDM_MAX_PAYLOAD_BYTES, lint_plan};
-use palisade_policy::native::os_ids::MDM_APPCONTROL_POLICIES_URI;
+use palisade_policy::native::os_ids::{MDM_APPCONTROL_POLICIES_URI, OS_CI_POLICY_CONTENT_OID_DER};
 use palisade_policy::native::rulecoll::{
     BaselineOptions, CollectionType, EnforcementMode, RuleCollSeverity, RuleCollTranslateOptions,
     emit_fragment, emit_xml as emit_rulecoll_xml, hardened_os_baseline, lint_rulecoll,
@@ -471,9 +472,14 @@ pub struct SimulateArgs {
 pub struct SignArgs {
     /// Input code integrity `.xml` file (to sign) or `.cip`/`.p7b` file (with `--verify`).
     pub file: PathBuf,
-    /// Verify the PKCS#7 SignedData structure of an existing signed `.cip`/`.p7b` file.
+    /// Verify the PKCS#7 SignedData signature and structure of an existing signed `.cip`/`.p7b` file.
     #[arg(long)]
     pub verify: bool,
+    /// Trusted X.509 certificate (PEM or DER) — either the pinned signer leaf
+    /// certificate or a trust-anchor CA certificate — required with `--verify`
+    /// to cryptographically verify the PKCS#7 signature. Repeatable.
+    #[arg(long = "trusted-cert", value_name = "PATH")]
+    pub trusted_certs: Vec<PathBuf>,
     /// Output path for the signed PKCS#7 `.cip` artifact (required when signing).
     #[arg(short = 'o', long = "out", value_name = "PATH")]
     pub out: Option<PathBuf>,
@@ -1500,6 +1506,22 @@ fn run_simulate(args: SimulateArgs) -> ExitCode {
 fn run_sign(args: SignArgs) -> ExitCode {
     let filename = escape(&args.file.to_string_lossy());
     if args.verify {
+        if args.trusted_certs.is_empty() {
+            eprintln!(
+                "{filename}: verification failed: --trusted-cert <PATH> is required for cryptographic signature verification"
+            );
+            return ExitCode::from(8);
+        }
+        let mut trusted = Vec::with_capacity(args.trusted_certs.len());
+        for cert_path in &args.trusted_certs {
+            match load_trusted_cert(cert_path) {
+                Ok(cert) => trusted.push(cert),
+                Err(e) => {
+                    eprintln!("{}: {}", escape(&cert_path.to_string_lossy()), escape(&e));
+                    return ExitCode::from(8);
+                }
+            }
+        }
         let bytes = match crate::local_file::read_bounded(&args.file, MAX_CIP_BYTES as u64) {
             Ok(b) => b,
             Err(e) => {
@@ -1507,24 +1529,22 @@ fn run_sign(args: SignArgs) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let verified = match verify_pkcs7_structure(&bytes) {
+        let verified = match verify_pkcs7_crypto(&bytes, &trusted) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!(
-                    "{filename}: verification failed: {}",
-                    escape(&e.to_string())
-                );
+                eprintln!("{filename}: verification failed: {}", escape(&e));
                 return ExitCode::from(8);
             }
         };
         if args.json {
             let summary = serde_json::json!({
-                "verified": verified.message_digest_verified,
-                "content_type_oid": verified.content_type_oid,
-                "digest_algorithm": verified.digest_algorithm,
-                "raw_payload_sha256": verified.raw_payload_sha256,
-                "certificate_count": verified.certificate_count,
-                "signer_info_count": verified.signer_info_count,
+                "verified": true,
+                "content_type_oid": verified.structural.content_type_oid,
+                "digest_algorithm": verified.structural.digest_algorithm,
+                "raw_payload_sha256": verified.structural.raw_payload_sha256,
+                "certificate_count": verified.structural.certificate_count,
+                "signer_info_count": verified.structural.signer_info_count,
+                "signer_thumbprints": verified.signer_thumbprints,
             });
             match render_json(&summary) {
                 Ok(s) => print!("{s}"),
@@ -1536,17 +1556,13 @@ fn run_sign(args: SignArgs) -> ExitCode {
         } else {
             println!(
                 "verified PKCS#7 SignedData (oid={}, certs={}, signers={}, raw_sha256={})",
-                verified.content_type_oid,
-                verified.certificate_count,
-                verified.signer_info_count,
-                verified.raw_payload_sha256
+                verified.structural.content_type_oid,
+                verified.structural.certificate_count,
+                verified.structural.signer_info_count,
+                verified.structural.raw_payload_sha256
             );
         }
-        return if verified.message_digest_verified {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(8)
-        };
+        return ExitCode::SUCCESS;
     }
 
     let Some(out_path) = &args.out else {
@@ -2090,5 +2106,756 @@ fn run_export(args: ExportArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cryptographic PKCS#7 SignedData verification (`pal native sign --verify`)
+// ---------------------------------------------------------------------------
+
+/// Maximum size of a `--trusted-cert` file (256 KiB).
+const MAX_TRUSTED_CERT_BYTES: u64 = 256 * 1024;
+/// Maximum embedded certificates inspected in one PKCS#7 envelope.
+const MAX_PKCS7_EMBEDDED_CERTS: usize = 64;
+/// DER OID `1.2.840.113549.1.1.1` (`rsaEncryption`).
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+/// DER OID `1.2.840.113549.1.1.11` (`sha256WithRSAEncryption`).
+const OID_SHA256_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+/// DER OID `1.2.840.113549.1.1.12` (`sha384WithRSAEncryption`).
+const OID_SHA384_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
+/// DER OID `1.2.840.113549.1.1.13` (`sha512WithRSAEncryption`).
+const OID_SHA512_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D];
+/// DER OID `1.2.840.113549.1.9.3` (`contentType`).
+const OID_ATTR_CONTENT_TYPE: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03];
+/// DER OID `1.2.840.113549.1.9.4` (`messageDigest`).
+const OID_ATTR_MESSAGE_DIGEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04];
+
+struct TrustedCert {
+    summary: CertSummary,
+    issuer_tlv: Vec<u8>,
+    serial_bytes: Vec<u8>,
+    rsa_pubkey_der: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct CryptoVerifiedPolicy {
+    structural: palisade_policy::native::ci::signing::VerifiedSignedEnvelope,
+    signer_thumbprints: Vec<String>,
+}
+
+fn load_trusted_cert(path: &Path) -> Result<TrustedCert, String> {
+    let raw = crate::local_file::read_bounded(path, MAX_TRUSTED_CERT_BYTES)?;
+    let der = decode_cert_pem_or_der(&raw)?;
+    parse_trusted_cert_der(&der)
+}
+
+fn decode_cert_pem_or_der(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && text.contains(BEGIN)
+    {
+        let body: String = text
+            .lines()
+            .skip_while(|l| !l.trim().starts_with(BEGIN))
+            .skip(1)
+            .take_while(|l| !l.trim().starts_with(END))
+            .map(str::trim)
+            .collect();
+        return BASE64_STANDARD
+            .decode(body.as_bytes())
+            .map_err(|_| "invalid PEM certificate encoding".to_owned());
+    }
+    Ok(bytes.to_vec())
+}
+
+fn parse_trusted_cert_der(der: &[u8]) -> Result<TrustedCert, String> {
+    let summary =
+        CertSummary::from_der(der).map_err(|e| format!("invalid X.509 certificate: {e}"))?;
+    let (issuer_tlv, serial_bytes, rsa_pubkey_der) = extract_cert_identity_and_rsa_key(der)?;
+    Ok(TrustedCert {
+        summary,
+        issuer_tlv,
+        serial_bytes,
+        rsa_pubkey_der,
+    })
+}
+
+type DerTlv<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+type CertIdentity = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
+fn read_der_tlv(input: &[u8], expected_tag: u8) -> Result<DerTlv<'_>, String> {
+    let Some(&tag) = input.first() else {
+        return Err("unexpected end of DER input".to_owned());
+    };
+    if tag != expected_tag {
+        return Err(format!(
+            "unexpected DER tag 0x{tag:02x} (expected 0x{expected_tag:02x})"
+        ));
+    }
+    let Some(&len_byte) = input.get(1) else {
+        return Err("truncated DER length".to_owned());
+    };
+    let (len, header_len) = if len_byte & 0x80 == 0 {
+        (usize::from(len_byte), 2_usize)
+    } else {
+        let count = usize::from(len_byte & 0x7F);
+        if count == 0 || count > 4 {
+            return Err("invalid DER length encoding".to_owned());
+        }
+        let len_slice = input
+            .get(2..2 + count)
+            .ok_or_else(|| "truncated DER multi-byte length".to_owned())?;
+        if len_slice.first() == Some(&0) {
+            return Err("non-canonical DER length".to_owned());
+        }
+        let mut value = 0_usize;
+        for &b in len_slice {
+            value = (value << 8) | usize::from(b);
+        }
+        if value < 128 {
+            return Err("non-canonical DER length".to_owned());
+        }
+        (value, 2 + count)
+    };
+    let end = header_len
+        .checked_add(len)
+        .ok_or_else(|| "DER length overflow".to_owned())?;
+    let full = input
+        .get(..end)
+        .ok_or_else(|| "DER element exceeds buffer".to_owned())?;
+    let body = input
+        .get(header_len..end)
+        .ok_or_else(|| "DER element exceeds buffer".to_owned())?;
+    let rest = input
+        .get(end..)
+        .ok_or_else(|| "DER element exceeds buffer".to_owned())?;
+    Ok((full, body, rest))
+}
+
+fn encode_der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let len = body.len();
+    let mut out = Vec::with_capacity(len + 6);
+    out.push(tag);
+    if len < 128 {
+        out.push(u8::try_from(len).unwrap_or(0));
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(u8::try_from(len).unwrap_or(0));
+    } else if len <= 0xFFFF {
+        out.push(0x82);
+        out.extend_from_slice(&u16::try_from(len).unwrap_or(0).to_be_bytes());
+    } else {
+        let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
+        if len_u32 <= 0xFF_FFFF {
+            let b = len_u32.to_be_bytes();
+            out.push(0x83);
+            out.extend_from_slice(&b[1..]);
+        } else {
+            out.push(0x84);
+            out.extend_from_slice(&len_u32.to_be_bytes());
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+/// Extracts `(issuer_tlv, serial_bytes, optional_rsa_pubkey_der)` from an X.509 DER certificate.
+fn extract_cert_identity_and_rsa_key(cert_der: &[u8]) -> Result<CertIdentity, String> {
+    let (_, cert_seq, trailing) = read_der_tlv(cert_der, 0x30)?;
+    if !trailing.is_empty() {
+        return Err("trailing bytes after X.509 certificate".to_owned());
+    }
+    let (_, mut tbs, _) = read_der_tlv(cert_seq, 0x30)?;
+    // Optional [0] EXPLICIT version
+    if tbs.first() == Some(&0xA0) {
+        let (_, _, after_ver) = read_der_tlv(tbs, 0xA0)?;
+        tbs = after_ver;
+    }
+    let (_, serial_bytes, rest) = read_der_tlv(tbs, 0x02)?;
+    let (_, _, rest) = read_der_tlv(rest, 0x30)?; // signature AlgorithmIdentifier
+    let (issuer_tlv, _, rest) = read_der_tlv(rest, 0x30)?; // issuer Name
+    let (_, _, rest) = read_der_tlv(rest, 0x30)?; // validity
+    let (_, _, rest) = read_der_tlv(rest, 0x30)?; // subject
+    let (_, spki_body, _) = read_der_tlv(rest, 0x30)?; // subjectPublicKeyInfo
+
+    let (_, alg_body, spki_rest) = read_der_tlv(spki_body, 0x30)?;
+    let (_, alg_oid, _) = read_der_tlv(alg_body, 0x06)?;
+    let (_, bit_string, _) = read_der_tlv(spki_rest, 0x03)?;
+
+    let rsa_pubkey = if alg_oid == OID_RSA_ENCRYPTION {
+        let Some((&unused_bits, key_der)) = bit_string.split_first() else {
+            return Err("empty SubjectPublicKeyInfo BIT STRING".to_owned());
+        };
+        if unused_bits != 0 {
+            return Err("non-zero unused bits in RSA SubjectPublicKeyInfo".to_owned());
+        }
+        Some(key_der.to_vec())
+    } else {
+        None
+    };
+
+    Ok((issuer_tlv.to_vec(), serial_bytes.to_vec(), rsa_pubkey))
+}
+
+fn verify_pkcs7_crypto(
+    input: &[u8],
+    trusted_certs: &[TrustedCert],
+) -> Result<CryptoVerifiedPolicy, String> {
+    if trusted_certs.is_empty() {
+        return Err("at least one --trusted-cert is required".to_owned());
+    }
+
+    // 1. Run structural check first (validates outer framing, eContentType, messageDigest).
+    let structural =
+        verify_pkcs7_structure(input).map_err(|e| format!("invalid PKCS#7 structure: {e}"))?;
+    if !structural.message_digest_verified {
+        return Err("PKCS#7 messageDigest attribute missing or mismatched".to_owned());
+    }
+
+    // 2. Parse SignedData strictly to extract certificates and SignerInfos.
+    let (_, content_info, trailing) = read_der_tlv(input, 0x30)?;
+    if !trailing.is_empty() {
+        return Err("trailing bytes after PKCS#7 ContentInfo".to_owned());
+    }
+    let (_, _, rest) = read_der_tlv(content_info, 0x06)?;
+    let (_, explicit_0, rest_after_content) = read_der_tlv(rest, 0xA0)?;
+    if !rest_after_content.is_empty() {
+        return Err("trailing bytes in PKCS#7 ContentInfo".to_owned());
+    }
+    let (_, signed_data, trailing_sd) = read_der_tlv(explicit_0, 0x30)?;
+    if !trailing_sd.is_empty() {
+        return Err("trailing bytes after PKCS#7 SignedData".to_owned());
+    }
+
+    let (_, _, rest) = read_der_tlv(signed_data, 0x02)?; // version
+    let (_, _, rest) = read_der_tlv(rest, 0x31)?; // digestAlgorithms
+    let (_, encap_body, mut tail) = read_der_tlv(rest, 0x30)?; // encapContentInfo
+    let (_, econtent_oid, after_eoid) = read_der_tlv(encap_body, 0x06)?;
+    if econtent_oid != OS_CI_POLICY_CONTENT_OID_DER {
+        return Err("unexpected PKCS#7 encapsulated content OID".to_owned());
+    }
+    let (_, econtent_wrap, econtent_trailing) = read_der_tlv(after_eoid, 0xA0)?;
+    if !econtent_trailing.is_empty() {
+        return Err("trailing bytes in PKCS#7 encapContentInfo".to_owned());
+    }
+    let (_, raw_payload, payload_trailing) = read_der_tlv(econtent_wrap, 0x04)?;
+    if !payload_trailing.is_empty() {
+        return Err("trailing bytes in PKCS#7 eContent OCTET STRING".to_owned());
+    }
+
+    // Optional certificates [0] IMPLICIT
+    let mut embedded_certs: Vec<Vec<u8>> = Vec::new();
+    if tail.first() == Some(&0xA0) {
+        let (_, certs_body, after_certs) = read_der_tlv(tail, 0xA0)?;
+        let mut cur = certs_body;
+        while !cur.is_empty() {
+            if embedded_certs.len() >= MAX_PKCS7_EMBEDDED_CERTS {
+                return Err("too many embedded certificates in PKCS#7 SignedData".to_owned());
+            }
+            let (cert_tlv, _, next) = read_der_tlv(cur, 0x30)?;
+            embedded_certs.push(cert_tlv.to_vec());
+            cur = next;
+        }
+        tail = after_certs;
+    }
+    // Optional crls [1] IMPLICIT
+    if tail.first() == Some(&0xA1) {
+        let (_, _, after_crls) = read_der_tlv(tail, 0xA1)?;
+        tail = after_crls;
+    }
+
+    // Build TrustConfig containing all supplied --trusted-cert anchors.
+    let mut trust_config = TrustConfig::new();
+    for (idx, tc) in trusted_certs.iter().enumerate() {
+        trust_config
+            .add_anchor(format!("trusted-cert-{idx}"), &tc.summary.der)
+            .map_err(|e| format!("cannot register trusted certificate: {e}"))?;
+    }
+
+    let (_, signer_infos_body, tail_after_si) = read_der_tlv(tail, 0x31)?;
+    if !tail_after_si.is_empty() {
+        return Err("trailing bytes after PKCS#7 SignerInfos".to_owned());
+    }
+
+    let mut cur = signer_infos_body;
+    let mut verified_thumbprints = Vec::new();
+    while !cur.is_empty() {
+        let (_, si_body, next) = read_der_tlv(cur, 0x30)?;
+        let thumbprint = verify_single_signer_info(
+            si_body,
+            raw_payload,
+            trusted_certs,
+            &embedded_certs,
+            &trust_config,
+        )?;
+        verified_thumbprints.push(thumbprint);
+        cur = next;
+    }
+
+    if verified_thumbprints.is_empty() {
+        return Err("PKCS#7 SignedData contains no verified SignerInfo".to_owned());
+    }
+
+    Ok(CryptoVerifiedPolicy {
+        structural,
+        signer_thumbprints: verified_thumbprints,
+    })
+}
+
+fn verify_single_signer_info(
+    si_body: &[u8],
+    raw_payload: &[u8],
+    trusted_certs: &[TrustedCert],
+    embedded_certs: &[Vec<u8>],
+    trust_config: &TrustConfig,
+) -> Result<String, String> {
+    let (_, ver_bytes, rest) = read_der_tlv(si_body, 0x02)?;
+    if ver_bytes != [1] {
+        return Err(
+            "unsupported SignerInfo version (expected v1 IssuerAndSerialNumber)".to_owned(),
+        );
+    }
+    // IssuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber INTEGER }
+    let (_, sid_body, rest) = read_der_tlv(rest, 0x30)?;
+    let (sid_issuer_tlv, _, sid_rest) = read_der_tlv(sid_body, 0x30)?;
+    let (_, sid_serial, sid_trailing) = read_der_tlv(sid_rest, 0x02)?;
+    if !sid_trailing.is_empty() {
+        return Err("trailing bytes in SignerInfo IssuerAndSerialNumber".to_owned());
+    }
+
+    // digestAlgorithm AlgorithmIdentifier
+    let (_, digest_alg_body, rest) = read_der_tlv(rest, 0x30)?;
+    let (_, digest_oid, _) = read_der_tlv(digest_alg_body, 0x06)?;
+    let digest_alg = SigningDigestAlgorithm::from_oid_der(digest_oid)
+        .ok_or_else(|| "unsupported SignerInfo digestAlgorithm OID".to_owned())?;
+
+    // signedAttrs [0] IMPLICIT Attributes (required for authenticated contentType & messageDigest)
+    if rest.first() != Some(&0xA0) {
+        return Err("SignerInfo is missing required signedAttrs".to_owned());
+    }
+    let (_, attrs_body, rest) = read_der_tlv(rest, 0xA0)?;
+    let expected_digest = digest_alg.digest(raw_payload);
+    let mut saw_content_type = false;
+    let mut saw_message_digest = false;
+    let mut attr_cur = attrs_body;
+    while !attr_cur.is_empty() {
+        let (_, attr_seq, next) = read_der_tlv(attr_cur, 0x30)?;
+        let (_, attr_oid, val_rest) = read_der_tlv(attr_seq, 0x06)?;
+        let (_, val_set, val_trailing) = read_der_tlv(val_rest, 0x31)?;
+        if !val_trailing.is_empty() {
+            return Err("trailing bytes in SignerInfo attribute".to_owned());
+        }
+        if attr_oid == OID_ATTR_CONTENT_TYPE {
+            if saw_content_type {
+                return Err("duplicate contentType attribute in signedAttrs".to_owned());
+            }
+            let (_, ct_oid, ct_trailing) = read_der_tlv(val_set, 0x06)?;
+            if !ct_trailing.is_empty() || ct_oid != OS_CI_POLICY_CONTENT_OID_DER {
+                return Err(
+                    "signedAttrs contentType does not match code integrity policy OID".to_owned(),
+                );
+            }
+            saw_content_type = true;
+        } else if attr_oid == OID_ATTR_MESSAGE_DIGEST {
+            if saw_message_digest {
+                return Err("duplicate messageDigest attribute in signedAttrs".to_owned());
+            }
+            let (_, md_bytes, md_trailing) = read_der_tlv(val_set, 0x04)?;
+            if !md_trailing.is_empty() || md_bytes != expected_digest.as_slice() {
+                return Err("signedAttrs messageDigest does not match policy digest".to_owned());
+            }
+            saw_message_digest = true;
+        }
+        attr_cur = next;
+    }
+    if !saw_content_type || !saw_message_digest {
+        return Err("signedAttrs must contain both contentType and messageDigest".to_owned());
+    }
+
+    // RFC 5652 §5.4: verify signature over DER SET OF (tag 0x31) encoding of signedAttrs.
+    let signed_attrs_set_der = encode_der_tlv(0x31, attrs_body);
+
+    // signatureAlgorithm AlgorithmIdentifier
+    let (_, sig_alg_body, rest) = read_der_tlv(rest, 0x30)?;
+    let (_, sig_alg_oid, _) = read_der_tlv(sig_alg_body, 0x06)?;
+    let verify_alg = resolve_rsa_verify_alg(sig_alg_oid, digest_alg)?;
+
+    // signature OCTET STRING (encryptedDigest)
+    let (_, encrypted_digest, _unsigned_attrs) = read_der_tlv(rest, 0x04)?;
+    if encrypted_digest.is_empty() {
+        return Err("SignerInfo contains empty encryptedDigest".to_owned());
+    }
+
+    // Resolve and trust-verify the signer certificate against --trusted-cert.
+    let (signer_thumbprint, rsa_pubkey_der) = resolve_verified_signer_key(
+        sid_issuer_tlv,
+        sid_serial,
+        trusted_certs,
+        embedded_certs,
+        trust_config,
+    )?;
+
+    ring::signature::UnparsedPublicKey::new(verify_alg, &rsa_pubkey_der)
+        .verify(&signed_attrs_set_der, encrypted_digest)
+        .map_err(|_| {
+            "cryptographic signature verification failed over PKCS#7 signedAttrs".to_owned()
+        })?;
+
+    Ok(signer_thumbprint)
+}
+
+fn resolve_rsa_verify_alg(
+    sig_alg_oid: &[u8],
+    digest_alg: SigningDigestAlgorithm,
+) -> Result<&'static dyn ring::signature::VerificationAlgorithm, String> {
+    let matched_digest = if sig_alg_oid == OID_RSA_ENCRYPTION {
+        digest_alg
+    } else if sig_alg_oid == OID_SHA256_WITH_RSA {
+        if digest_alg != SigningDigestAlgorithm::Sha256 {
+            return Err(
+                "signatureAlgorithm sha256WithRSAEncryption disagrees with digestAlgorithm"
+                    .to_owned(),
+            );
+        }
+        SigningDigestAlgorithm::Sha256
+    } else if sig_alg_oid == OID_SHA384_WITH_RSA {
+        if digest_alg != SigningDigestAlgorithm::Sha384 {
+            return Err(
+                "signatureAlgorithm sha384WithRSAEncryption disagrees with digestAlgorithm"
+                    .to_owned(),
+            );
+        }
+        SigningDigestAlgorithm::Sha384
+    } else if sig_alg_oid == OID_SHA512_WITH_RSA {
+        if digest_alg != SigningDigestAlgorithm::Sha512 {
+            return Err(
+                "signatureAlgorithm sha512WithRSAEncryption disagrees with digestAlgorithm"
+                    .to_owned(),
+            );
+        }
+        SigningDigestAlgorithm::Sha512
+    } else {
+        return Err(
+            "unsupported PKCS#7 signatureAlgorithm (only RSA PKCS#1 v1.5 with SHA-256/384/512 is supported)"
+                .to_owned(),
+        );
+    };
+    Ok(match matched_digest {
+        SigningDigestAlgorithm::Sha256 => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        SigningDigestAlgorithm::Sha384 => &ring::signature::RSA_PKCS1_2048_8192_SHA384,
+        SigningDigestAlgorithm::Sha512 => &ring::signature::RSA_PKCS1_2048_8192_SHA512,
+    })
+}
+
+fn resolve_verified_signer_key(
+    sid_issuer_tlv: &[u8],
+    sid_serial: &[u8],
+    trusted_certs: &[TrustedCert],
+    embedded_certs: &[Vec<u8>],
+    trust_config: &TrustConfig,
+) -> Result<(String, Vec<u8>), String> {
+    // 1. Direct match against a pinned --trusted-cert leaf certificate.
+    if let Some(pinned) = trusted_certs
+        .iter()
+        .find(|tc| tc.issuer_tlv == sid_issuer_tlv && tc.serial_bytes == sid_serial)
+    {
+        return require_rsa_key(
+            &pinned.summary,
+            pinned.rsa_pubkey_der.as_deref(),
+            "pinned --trusted-cert",
+        );
+    }
+
+    // 2. Match an embedded certificate by IssuerAndSerialNumber and verify its
+    //    X.509 chain up to one of the supplied --trusted-cert anchors.
+    let mut matched_idx = None;
+    let mut matched_rsa = None;
+    for (idx, cert_der) in embedded_certs.iter().enumerate() {
+        let Ok((issuer_tlv, serial_bytes, rsa_key)) = extract_cert_identity_and_rsa_key(cert_der)
+        else {
+            continue;
+        };
+        if issuer_tlv == sid_issuer_tlv && serial_bytes == sid_serial {
+            matched_idx = Some(idx);
+            matched_rsa = rsa_key;
+            break;
+        }
+    }
+    let Some(signer_idx) = matched_idx else {
+        return Err(
+            "signer certificate matching IssuerAndSerialNumber not found in --trusted-cert or embedded certificates"
+                .to_owned(),
+        );
+    };
+
+    let report = build_chain(embedded_certs, signer_idx, trust_config)
+        .map_err(|e| format!("failed to parse embedded signer certificate chain: {e}"))?;
+    if !report.chain_complete || report.anchored_to.is_none() {
+        return Err(
+            "embedded signer certificate does not chain to any --trusted-cert trust anchor"
+                .to_owned(),
+        );
+    }
+    if !report.issues.is_empty() {
+        return Err(format!(
+            "signer certificate chain validation failed: {:?}",
+            report.issues
+        ));
+    }
+    if !report.meets_min_key_bits(2048, 256) {
+        return Err("signer certificate chain uses a key smaller than 2048-bit RSA".to_owned());
+    }
+    let leaf = report
+        .leaf_cert()
+        .ok_or_else(|| "verified chain missing leaf certificate".to_owned())?;
+    if !leaf.unhandled_critical_extensions.is_empty() {
+        return Err("signer certificate contains unhandled critical extensions".to_owned());
+    }
+    require_rsa_key(leaf, matched_rsa.as_deref(), "embedded signer certificate")
+}
+
+fn require_rsa_key(
+    summary: &CertSummary,
+    rsa_pubkey_der: Option<&[u8]>,
+    label: &str,
+) -> Result<(String, Vec<u8>), String> {
+    if summary.public_key_alg != KeyAlgorithm::Rsa {
+        return Err(format!("{label} does not carry an RSA public key"));
+    }
+    if summary.key_bits.is_none_or(|bits| bits < 2048) {
+        return Err(format!("{label} RSA key must be at least 2048 bits"));
+    }
+    let Some(key_der) = rsa_pubkey_der else {
+        return Err(format!("{label} is missing RSA public key bytes"));
+    };
+    Ok((summary.sha256_thumbprint.clone(), key_der.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_policy::native::ci::signing::{
+        CallbackPolicySigner, SignerBackendKind, SigningKeyMetadata, build_pkcs7_signed_data,
+    };
+    use rand_core::{TryCryptoRng, TryRng};
+    use rsa::traits::PublicKeyParts as _;
+    use rsa::{Pkcs1v15Sign, PrivateKey};
+    use sha2::{Digest as _, Sha256};
+
+    struct TestRng {
+        seed: [u8; 32],
+        counter: u64,
+        buf: [u8; 32],
+        used: usize,
+    }
+
+    impl TestRng {
+        fn new(label: &str) -> Self {
+            Self {
+                seed: Sha256::digest(label.as_bytes()).into(),
+                counter: 0,
+                buf: [0; 32],
+                used: 32,
+            }
+        }
+
+        fn next_byte(&mut self) -> u8 {
+            if self.used == 32 {
+                let mut h = Sha256::new();
+                h.update(self.seed);
+                h.update(self.counter.to_le_bytes());
+                self.buf = h.finalize().into();
+                self.counter += 1;
+                self.used = 0;
+            }
+            let b = self.buf[self.used];
+            self.used += 1;
+            b
+        }
+    }
+
+    impl TryRng for TestRng {
+        type Error = core::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            let mut b = [0; 4];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            let mut b = [0; 8];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            for slot in dst {
+                *slot = self.next_byte();
+            }
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for TestRng {}
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        encode_der_tlv(0x30, &body)
+    }
+
+    fn der_set(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        encode_der_tlv(0x31, &body)
+    }
+
+    fn der_uint(bytes: &[u8]) -> Vec<u8> {
+        let trimmed = bytes
+            .iter()
+            .position(|&b| b != 0)
+            .map_or(&[0u8][..], |i| &bytes[i..]);
+        let mut body = Vec::with_capacity(trimmed.len() + 1);
+        if trimmed[0] & 0x80 != 0 {
+            body.push(0);
+        }
+        body.extend_from_slice(trimmed);
+        encode_der_tlv(0x02, &body)
+    }
+
+    fn der_bits(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(bytes.len() + 1);
+        body.push(0);
+        body.extend_from_slice(bytes);
+        encode_der_tlv(0x03, &body)
+    }
+
+    fn der_cn(cn: &str) -> Vec<u8> {
+        let oid_cn = encode_der_tlv(0x06, &[0x55, 0x04, 0x03]);
+        let val = encode_der_tlv(0x0C, cn.as_bytes());
+        der_seq(&[der_set(&[der_seq(&[oid_cn, val])])])
+    }
+
+    fn make_self_signed_rsa_cert(
+        label: &str,
+        cn: &str,
+        serial: &[u8],
+    ) -> (PrivateKey, Vec<u8>, Vec<u8>) {
+        let mut rng = TestRng::new(label);
+        let key = PrivateKey::new(&mut rng, 2048).unwrap();
+        let rsa_pub = der_seq(&[der_uint(&key.n_bytes()), der_uint(&key.e_bytes())]);
+        let rsa_alg = der_seq(&[
+            encode_der_tlv(0x06, OID_RSA_ENCRYPTION),
+            encode_der_tlv(0x05, &[]),
+        ]);
+        let sha256_rsa_alg = der_seq(&[
+            encode_der_tlv(0x06, OID_SHA256_WITH_RSA),
+            encode_der_tlv(0x05, &[]),
+        ]);
+        let spki = der_seq(&[rsa_alg, der_bits(&rsa_pub)]);
+        let name = der_cn(cn);
+        let validity = der_seq(&[
+            encode_der_tlv(0x17, b"250101000000Z"),
+            encode_der_tlv(0x17, b"350101000000Z"),
+        ]);
+        let version = encode_der_tlv(0xA0, &der_uint(&[2]));
+        let tbs = der_seq(&[
+            version,
+            der_uint(serial),
+            sha256_rsa_alg.clone(),
+            name.clone(),
+            validity,
+            name.clone(),
+            spki,
+        ]);
+        let sig = key
+            .sign(Pkcs1v15Sign::new::<Sha256>(), &Sha256::digest(&tbs))
+            .unwrap();
+        let cert = der_seq(&[tbs, sha256_rsa_alg, der_bits(&sig)]);
+        (key, name, cert)
+    }
+
+    #[test]
+    fn pkcs7_crypto_verify_accepts_real_rsa_and_rejects_forged_or_untrusted() {
+        let (key, issuer_der, cert_der) = make_self_signed_rsa_cert(
+            "native-verify-test-1",
+            "Palisade Test Signer",
+            &[0x07, 0x42],
+        );
+        let (_, _, other_cert_der) =
+            make_self_signed_rsa_cert("native-verify-test-other", "Other Signer", &[0x09, 0x99]);
+
+        let trusted = vec![parse_trusted_cert_der(&cert_der).unwrap()];
+        let wrong_trusted = vec![parse_trusted_cert_der(&other_cert_der).unwrap()];
+
+        let meta = SigningKeyMetadata {
+            key_id: "rsa-test".to_owned(),
+            backend: SignerBackendKind::LocalSoftware,
+            role: SignerRole::UpdatePolicySigner,
+            algorithm: SigningKeyAlgorithm::Rsa2048,
+            subject_cn: "Palisade Test Signer".to_owned(),
+            issuer_cn: "Palisade Test Signer".to_owned(),
+            cert_tbs_sha256_hex: "00".repeat(32),
+            cert_serial: vec![0x07, 0x42],
+            cert_issuer_der: issuer_der.clone(),
+            cert_chain_der: vec![cert_der.clone()],
+            requires_dual_approval: false,
+        };
+        let signer = CallbackPolicySigner::new(meta.clone(), move |digest, alg| {
+            assert_eq!(alg, SigningDigestAlgorithm::Sha256);
+            key.sign(Pkcs1v15Sign::new::<Sha256>(), digest)
+                .map_err(|e| {
+                    palisade_policy::native::ci::signing::SigningError::BackendFailure(
+                        e.to_string(),
+                    )
+                })
+        })
+        .unwrap();
+
+        let payload = b"synthetic-cip-binary-payload-v1";
+        let signed =
+            build_pkcs7_signed_data(payload, &signer, SigningDigestAlgorithm::Sha256).unwrap();
+
+        // 1. Valid real RSA signature + matching trusted cert verifies cryptographically.
+        let ok = verify_pkcs7_crypto(&signed, &trusted).unwrap();
+        assert_eq!(ok.signer_thumbprints.len(), 1);
+
+        // 2. Wrong trusted cert is rejected.
+        assert!(verify_pkcs7_crypto(&signed, &wrong_trusted).is_err());
+
+        // 3. Forged signature with valid structural messageDigest (e.g. LabSoftwareSigner
+        //    or attacker-updated messageDigest + arbitrary signature bytes) is REJECTED!
+        let forged_signer =
+            CallbackPolicySigner::new(meta, |_digest, _alg| Ok(vec![0xAA; 256])).unwrap();
+        let forged =
+            build_pkcs7_signed_data(payload, &forged_signer, SigningDigestAlgorithm::Sha256)
+                .unwrap();
+        assert!(
+            verify_pkcs7_structure(&forged)
+                .unwrap()
+                .message_digest_verified
+        );
+        let err = verify_pkcs7_crypto(&forged, &trusted).unwrap_err();
+        assert!(
+            err.contains("cryptographic signature verification failed"),
+            "{err}"
+        );
+
+        // 4. LabSoftwareSigner output fails cryptographic verification too.
+        let lab = LabSoftwareSigner::new(
+            "lab-key",
+            SignerRole::UpdatePolicySigner,
+            SigningKeyAlgorithm::Rsa3072,
+            "Lab",
+            "Lab CA",
+            b"lab-key",
+        )
+        .unwrap();
+        let lab_signed =
+            build_pkcs7_signed_data(payload, &lab, SigningDigestAlgorithm::Sha256).unwrap();
+        assert!(verify_pkcs7_crypto(&lab_signed, &trusted).is_err());
     }
 }

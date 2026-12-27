@@ -358,6 +358,8 @@ fn native_plan_lint_simulate_sign_blocklist_and_export() {
     let sign_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(sign_json["bytes"].as_u64().unwrap() > 100);
 
+    // `pal native sign --verify` MUST reject structural-only verification without
+    // a cryptographic trust anchor (`--trusted-cert`).
     let out = pal()
         .args([
             "native",
@@ -369,12 +371,15 @@ fn native_plan_lint_simulate_sign_blocklist_and_export() {
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
-        "sign --verify failed: {}",
+        !out.status.success(),
+        "sign --verify without --trusted-cert must fail: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--trusted-cert"),
+        "expected --trusted-cert error, got: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let verify_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(verify_json["verified"], Value::Bool(true));
 
     // 5. pal native blocklist inspect & merge
     let out = pal()

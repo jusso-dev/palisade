@@ -321,37 +321,39 @@ pub fn device(g: &Global, command: &DeviceCommand) -> Result<(), Failure> {
             )
         }
         DeviceCommand::Health { id } => {
+            let id_seg = seg(id)?;
             let ctx = g.connect()?;
-            let v = ctx.get(&format!("/api/v1/devices/{}/health", seg(id)), &[])?;
+            let v = ctx.get(&format!("/api/v1/devices/{id_seg}/health"), &[])?;
             ctx.print_object(&v);
             Ok(())
         }
         DeviceCommand::EffectivePolicy { id } => {
+            let id_seg = seg(id)?;
             let ctx = g.connect()?;
-            let v = ctx.get(
-                &format!("/api/v1/computers/{}/effective-policy", seg(id)),
-                &[],
-            )?;
+            let v = ctx.get(&format!("/api/v1/computers/{id_seg}/effective-policy"), &[])?;
             ctx.print_object(&v);
             Ok(())
         }
         DeviceCommand::Quarantine { id } => {
+            let id_seg = seg(id)?;
             g.confirm(&format!("quarantine device {}", crate::output::escape(id)))?;
             let ctx = g.connect()?;
-            let v = ctx.post(&format!("/api/v1/devices/{}/quarantine", seg(id)), None)?;
+            let v = ctx.post(&format!("/api/v1/devices/{id_seg}/quarantine"), None)?;
             ctx.print_change(&v);
             Ok(())
         }
         DeviceCommand::Unquarantine { id } => {
+            let id_seg = seg(id)?;
             let ctx = g.connect()?;
-            let v = ctx.post(&format!("/api/v1/devices/{}/unquarantine", seg(id)), None)?;
+            let v = ctx.post(&format!("/api/v1/devices/{id_seg}/unquarantine"), None)?;
             ctx.print_change(&v);
             Ok(())
         }
         DeviceCommand::Revoke { id } => {
+            let id_seg = seg(id)?;
             g.confirm(&format!("revoke device {}", crate::output::escape(id)))?;
             let ctx = g.connect()?;
-            let v = ctx.post(&format!("/api/v1/devices/{}/revoke", seg(id)), None)?;
+            let v = ctx.post(&format!("/api/v1/devices/{id_seg}/revoke"), None)?;
             ctx.print_change(&v);
             Ok(())
         }
@@ -377,13 +379,15 @@ pub fn policy(command: &PolicyRemoteCommand) -> Result<(), Failure> {
             )
         }
         PolicyRemoteCommand::Get { global, id } => {
+            let id_seg = seg(id)?;
             let ctx = global.connect()?;
-            ctx.print_object(&ctx.get(&format!("/api/v1/policies/{}", seg(id)), &[])?);
+            ctx.print_object(&ctx.get(&format!("/api/v1/policies/{id_seg}"), &[])?);
             Ok(())
         }
         PolicyRemoteCommand::Versions { global, id } => {
+            let id_seg = seg(id)?;
             let ctx = global.connect()?;
-            let v = ctx.get(&format!("/api/v1/policies/{}/revisions", seg(id)), &[])?;
+            let v = ctx.get(&format!("/api/v1/policies/{id_seg}/revisions"), &[])?;
             ctx.print_list(
                 &v,
                 "items",
@@ -396,9 +400,10 @@ pub fn policy(command: &PolicyRemoteCommand) -> Result<(), Failure> {
             if id != other {
                 return Err(Failure::usage("both references must name the same policy"));
             }
+            let id_seg = seg(id)?;
             let ctx = global.connect()?;
             let v = ctx.get(
-                &format!("/api/v1/policies/{}/diff", seg(id)),
+                &format!("/api/v1/policies/{id_seg}/diff"),
                 &[("from", from.to_string()), ("to", to.to_string())],
             )?;
             ctx.print_object(&v);
@@ -411,6 +416,7 @@ pub fn policy(command: &PolicyRemoteCommand) -> Result<(), Failure> {
             reason,
             ticket,
         } => {
+            let id_seg = seg(id)?;
             global.confirm(&format!(
                 "roll policy {} back to revision {to_revision}",
                 crate::output::escape(id)
@@ -418,17 +424,15 @@ pub fn policy(command: &PolicyRemoteCommand) -> Result<(), Failure> {
             let ctx = global.connect()?;
             let body =
                 json!({ "target_revision": to_revision, "reason": reason, "ticket_ref": ticket });
-            let v = ctx.post(
-                &format!("/api/v1/policies/{}/rollback", seg(id)),
-                Some(&body),
-            )?;
+            let v = ctx.post(&format!("/api/v1/policies/{id_seg}/rollback"), Some(&body))?;
             ctx.print_change(&v);
             Ok(())
         }
         PolicyRemoteCommand::Delete { global, id } => {
+            let id_seg = seg(id)?;
             global.confirm(&format!("delete policy {}", crate::output::escape(id)))?;
             let ctx = global.connect()?;
-            let v = ctx.delete(&format!("/api/v1/policies/{}", seg(id)))?;
+            let v = ctx.delete(&format!("/api/v1/policies/{id_seg}"))?;
             ctx.print_change(&v);
             Ok(())
         }
@@ -475,19 +479,20 @@ pub fn approval(g: &Global, command: &ApprovalCommand) -> Result<(), Failure> {
             );
         }
         ApprovalCommand::Get { id } => {
+            let id_seg = seg(id)?;
             let ctx = g.connect()?;
-            ctx.print_object(&ctx.get(&format!("/api/v1/approvals/{}", seg(id)), &[])?);
+            ctx.print_object(&ctx.get(&format!("/api/v1/approvals/{id_seg}"), &[])?);
             return Ok(());
         }
         ApprovalCommand::Approve {
             decision,
             temporary,
         } => (
-            format!("/api/v1/approvals/{}/approve", seg(&decision.id)),
+            format!("/api/v1/approvals/{}/approve", seg(&decision.id)?),
             decision_body(decision, *temporary),
         ),
         ApprovalCommand::Deny { decision } => (
-            format!("/api/v1/approvals/{}/deny", seg(&decision.id)),
+            format!("/api/v1/approvals/{}/deny", seg(&decision.id)?),
             decision_body(decision, false),
         ),
         ApprovalCommand::Escalate { decision } => {
@@ -499,13 +504,14 @@ pub fn approval(g: &Global, command: &ApprovalCommand) -> Result<(), Failure> {
                 return Err(Failure::usage("escalate needs --comment with the reason"));
             }
             (
-                format!("/api/v1/approvals/{}/escalate", seg(&decision.id)),
+                format!("/api/v1/approvals/{}/escalate", seg(&decision.id)?),
                 decision_body(decision, false),
             )
         }
         ApprovalCommand::Expire { id } => {
+            let id_seg = seg(id)?;
             g.confirm(&format!("expire request {}", crate::output::escape(id)))?;
-            (format!("/api/v1/approvals/{}/expire", seg(id)), json!({}))
+            (format!("/api/v1/approvals/{id_seg}/expire"), json!({}))
         }
     };
     let ctx = g.connect()?;
@@ -526,20 +532,23 @@ pub fn deployment(g: &Global, command: &DeploymentCommand) -> Result<(), Failure
             );
         }
         DeploymentCommand::Get { id } => {
+            let id_seg = seg(id)?;
             let ctx = g.connect()?;
-            ctx.print_object(&ctx.get(&format!("/api/v1/deployments/{}", seg(id)), &[])?);
+            ctx.print_object(&ctx.get(&format!("/api/v1/deployments/{id_seg}"), &[])?);
             return Ok(());
         }
         DeploymentCommand::Pause { id } => (id, "pause"),
         DeploymentCommand::Resume { id } => (id, "resume"),
         DeploymentCommand::Advance { id } => (id, "advance"),
         DeploymentCommand::Abort { id } => {
+            let _ = seg(id)?;
             g.confirm(&format!("abort deployment {}", crate::output::escape(id)))?;
             (id, "abort")
         }
     };
+    let id_seg = seg(id)?;
     let ctx = g.connect()?;
-    let v = ctx.post(&format!("/api/v1/deployments/{}/{verb}", seg(id)), None)?;
+    let v = ctx.post(&format!("/api/v1/deployments/{id_seg}/{verb}"), None)?;
     ctx.print_change(&v);
     Ok(())
 }
@@ -556,14 +565,16 @@ pub fn job(g: &Global, command: &JobCommand) -> Result<(), Failure> {
             )
         }
         JobCommand::Get { id } => {
+            let id_seg = seg(id)?;
             let ctx = g.connect()?;
-            ctx.print_object(&ctx.get(&format!("/api/v1/jobs/{}", seg(id)), &[])?);
+            ctx.print_object(&ctx.get(&format!("/api/v1/jobs/{id_seg}"), &[])?);
             Ok(())
         }
         JobCommand::Cancel { id } => {
+            let id_seg = seg(id)?;
             g.confirm(&format!("cancel job {}", crate::output::escape(id)))?;
             let ctx = g.connect()?;
-            let v = ctx.delete(&format!("/api/v1/jobs/{}", seg(id)))?;
+            let v = ctx.delete(&format!("/api/v1/jobs/{id_seg}"))?;
             ctx.print_change(&v);
             Ok(())
         }
@@ -572,8 +583,9 @@ pub fn job(g: &Global, command: &JobCommand) -> Result<(), Failure> {
             interval,
             max_wait,
         } => {
+            let id_seg = seg(id)?;
             let ctx = g.connect()?;
-            let path = format!("/api/v1/jobs/{}", seg(id));
+            let path = format!("/api/v1/jobs/{id_seg}");
             let mut waited = 0;
             loop {
                 let v = ctx.get(&path, &[])?;
@@ -611,7 +623,8 @@ pub fn tenant(g: &Global, command: &TenantCommand) -> Result<(), Failure> {
             ctx.print_list(&v, "items", &["id", "slug", "name", "kind", "status"])
         }
         TenantCommand::Get { id } => {
-            ctx.print_object(&ctx.get(&format!("/api/v1/tenants/{}", seg(id)), &[])?);
+            let id_seg = seg(id)?;
+            ctx.print_object(&ctx.get(&format!("/api/v1/tenants/{id_seg}"), &[])?);
             Ok(())
         }
     }
@@ -784,7 +797,7 @@ pub fn audit(g: &Global, command: &AuditCommand) -> Result<(), Failure> {
 fn verify_chain(ctx: &Ctx) -> Result<(), Failure> {
     let v = ctx.get("/api/v1/audit/verify", &[])?;
     ctx.print_object(&v);
-    if v.is_null() || v["valid"].as_bool() == Some(true) {
+    if ctx.client.dry_run || v["valid"].as_bool() == Some(true) {
         Ok(())
     } else {
         Err(Failure::generic("the audit hash chain is broken"))
@@ -796,8 +809,9 @@ pub fn compliance(g: &Global, command: &ComplianceCommand) -> Result<(), Failure
     match command {
         ComplianceCommand::AuditChain => verify_chain(&ctx),
         ComplianceCommand::Readiness { group } => {
+            let group_seg = seg(group)?;
             let v = ctx.get(
-                &format!("/api/v1/groups/{}/readiness/reports", seg(group)),
+                &format!("/api/v1/groups/{group_seg}/readiness/reports"),
                 &[],
             )?;
             ctx.print_list(
@@ -813,7 +827,8 @@ pub fn compliance(g: &Global, command: &ComplianceCommand) -> Result<(), Failure
             )
         }
         ComplianceCommand::Report { id } => {
-            ctx.print_object(&ctx.get(&format!("/api/v1/readiness/{}", seg(id)), &[])?);
+            let id_seg = seg(id)?;
+            ctx.print_object(&ctx.get(&format!("/api/v1/readiness/{id_seg}"), &[])?);
             Ok(())
         }
     }
@@ -873,5 +888,61 @@ mod tests {
         for bad in ["p1@3", "server:@3", "server:p1", "git:main", "server:p1@x"] {
             assert_eq!(server_ref(bad).unwrap_err().code, exit::USAGE, "{bad}");
         }
+    }
+
+    #[test]
+    fn verify_chain_fails_closed_on_empty_204_and_succeeds_on_dry_run() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        });
+
+        let make_ctx = |dry_run: bool| Ctx {
+            client: super::super::client::Client::new(super::super::client::Settings {
+                server: &format!("http://{addr}"),
+                token: None,
+                tenant: None,
+                ca_cert: None,
+                proxy: None,
+                timeout: Duration::from_secs(5),
+                verbose: 0,
+                dry_run,
+            })
+            .unwrap(),
+            output: super::super::render::OutputFormat::Json,
+            profile: "default".to_owned(),
+            token_source: None,
+            global: Global {
+                profile: None,
+                server: None,
+                tenant: None,
+                output: None,
+                fields: Vec::new(),
+                filter: Vec::new(),
+                sort: None,
+                limit: None,
+                quiet: true,
+                verbose: 0,
+                yes: false,
+                dry_run,
+                timeout: 5,
+                ca_cert: None,
+                proxy: None,
+                no_input: true,
+            },
+        };
+
+        // Dry run succeeds without hitting the server.
+        assert!(verify_chain(&make_ctx(true)).is_ok());
+        // Live 204 (Value::Null) must fail closed, never report valid.
+        assert!(verify_chain(&make_ctx(false)).is_err());
+        handle.join().unwrap();
     }
 }

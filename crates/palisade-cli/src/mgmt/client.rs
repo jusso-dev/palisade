@@ -110,6 +110,18 @@ pub fn encode(s: &str) -> String {
     out
 }
 
+/// Validates and percent-encodes a single URL path segment from user input,
+/// rejecting empty strings and dot-segments (`.` and `..`) that would
+/// traverse API paths.
+pub fn segment(id: &str) -> Result<String, Failure> {
+    if id.is_empty() || id == "." || id == ".." {
+        return Err(Failure::usage(
+            "invalid resource identifier: must not be empty, `.` or `..`",
+        ));
+    }
+    Ok(encode(id))
+}
+
 /// A random hex string of `bytes` random bytes.
 pub fn random_hex(bytes: usize) -> Result<String, Failure> {
     let mut buf = vec![0_u8; bytes];
@@ -656,6 +668,11 @@ mod tests {
     fn encoding_and_random_ids() {
         assert_eq!(encode("a b/c?d"), "a%20b%2Fc%3Fd");
         assert_eq!(encode("pql: x=1"), "pql%3A%20x%3D1");
+        assert_eq!(segment("abc-1.2_3").unwrap(), "abc-1.2_3");
+        assert_eq!(segment("a/b").unwrap(), "a%2Fb");
+        for bad in ["", ".", ".."] {
+            assert_eq!(segment(bad).unwrap_err().code, exit::USAGE, "{bad:?}");
+        }
         let a = random_hex(16).unwrap();
         assert_eq!(a.len(), 32);
         assert_ne!(a, random_hex(16).unwrap());

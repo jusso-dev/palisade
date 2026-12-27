@@ -8,8 +8,13 @@ use std::collections::VecDeque;
 use palisade_proto::approvals::model::{SubmitRequest, WithdrawRequest};
 use palisade_proto::tray::{
     AgentToTray, PromptChoice, RememberScope, TRAY_PROTOCOL_VERSION, TrayFrameError, TrayToAgent,
-    decode_frame, encode_frame, tray_pipe_name,
+    decode_frame, encode_frame, encode_frame_with_version, tray_pipe_name,
 };
+
+/// Maximum number of consecutive `AgentToTray::Unknown` frames silently skipped
+/// in a single [`TrayIpcClient::poll_message`] call before returning a protocol
+/// error (bounds CPU/spin loops on malformed or hostile streams).
+pub const MAX_CONSECUTIVE_UNKNOWN_FRAMES: usize = 16;
 
 /// Errors raised by [`TrayIpcClient`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +25,11 @@ pub enum IpcClientError {
     Frame(TrayFrameError),
     /// Handshake did not receive `AgentToTray::HelloAck` or session ID mismatched.
     HandshakeFailed(&'static str),
+    /// Attempted to send or receive post-handshake messages before completing
+    /// [`TrayIpcClient::complete_handshake`].
+    NotHandshaken,
+    /// Peer violated the negotiated IPC protocol (version mismatch or unknown-frame flood).
+    ProtocolViolation(&'static str),
 }
 
 impl std::fmt::Display for IpcClientError {
@@ -28,6 +38,10 @@ impl std::fmt::Display for IpcClientError {
             Self::Transport(msg) => write!(f, "tray IPC transport error: {msg}"),
             Self::Frame(err) => write!(f, "tray IPC framing error: {err}"),
             Self::HandshakeFailed(msg) => write!(f, "tray IPC handshake failed: {msg}"),
+            Self::NotHandshaken => {
+                f.write_str("tray IPC handshake must complete before sending or receiving messages")
+            }
+            Self::ProtocolViolation(msg) => write!(f, "tray IPC protocol violation: {msg}"),
         }
     }
 }
@@ -146,17 +160,22 @@ impl<T: TrayTransport> TrayIpcClient<T> {
 
     /// Sends the initial version-negotiation `Hello` message.
     pub fn send_hello(&mut self) -> Result<(), IpcClientError> {
-        self.send(&TrayToAgent::Hello {
+        let hello = TrayToAgent::Hello {
             client_version: TRAY_PROTOCOL_VERSION,
             session_id: self.session_id,
-        })
+        };
+        let frame = encode_frame_with_version(&hello, TRAY_PROTOCOL_VERSION)
+            .map_err(IpcClientError::Frame)?;
+        self.transport.send_frame(&frame)
     }
 
     /// Reads the `HelloAck` reply and validates session ID & protocol version.
     pub fn complete_handshake(&mut self) -> Result<u32, IpcClientError> {
-        let Some(msg) = self.poll_message()? else {
+        let Some(frame) = self.transport.recv_frame()? else {
             return Err(IpcClientError::HandshakeFailed("no HelloAck available"));
         };
+        let (frame_ver, msg): (u32, AgentToTray) =
+            decode_frame(&frame).map_err(IpcClientError::Frame)?;
         match msg {
             AgentToTray::HelloAck {
                 server_version,
@@ -171,6 +190,11 @@ impl<T: TrayTransport> TrayIpcClient<T> {
                         "unsupported server version",
                     ));
                 }
+                if frame_ver != server_version {
+                    return Err(IpcClientError::HandshakeFailed(
+                        "HelloAck frame version mismatch",
+                    ));
+                }
                 self.negotiated_version = Some(server_version);
                 self.agent_version = Some(agent_version);
                 Ok(server_version)
@@ -179,22 +203,42 @@ impl<T: TrayTransport> TrayIpcClient<T> {
         }
     }
 
-    /// Encodes and sends one [`TrayToAgent`] message.
+    /// Encodes and sends one [`TrayToAgent`] message using the negotiated
+    /// protocol version. Requires a completed handshake.
     pub fn send(&mut self, msg: &TrayToAgent) -> Result<(), IpcClientError> {
-        let frame = encode_frame(msg).map_err(IpcClientError::Frame)?;
+        let Some(version) = self.negotiated_version else {
+            return Err(IpcClientError::NotHandshaken);
+        };
+        let frame = encode_frame_with_version(msg, version).map_err(IpcClientError::Frame)?;
         self.transport.send_frame(&frame)
     }
 
-    /// Polls and decodes the next [`AgentToTray`] message, silently skipping
-    /// unknown future message types per #146.
+    /// Polls and decodes the next [`AgentToTray`] message, enforcing a
+    /// completed handshake, the negotiated protocol version, and a cap of
+    /// [`MAX_CONSECUTIVE_UNKNOWN_FRAMES`] consecutive unknown frames.
     pub fn poll_message(&mut self) -> Result<Option<AgentToTray>, IpcClientError> {
+        let Some(expected_ver) = self.negotiated_version else {
+            return Err(IpcClientError::NotHandshaken);
+        };
+        let mut skipped_unknown = 0_usize;
         loop {
             let Some(frame) = self.transport.recv_frame()? else {
                 return Ok(None);
             };
-            let (_ver, msg): (u32, AgentToTray) =
+            let (ver, msg): (u32, AgentToTray) =
                 decode_frame(&frame).map_err(IpcClientError::Frame)?;
+            if ver != expected_ver {
+                return Err(IpcClientError::ProtocolViolation(
+                    "inbound frame version does not match negotiated version",
+                ));
+            }
             if msg == AgentToTray::Unknown {
+                skipped_unknown += 1;
+                if skipped_unknown > MAX_CONSECUTIVE_UNKNOWN_FRAMES {
+                    return Err(IpcClientError::ProtocolViolation(
+                        "too many consecutive unknown IPC frames",
+                    ));
+                }
                 continue;
             }
             return Ok(Some(msg));
@@ -329,5 +373,56 @@ mod tests {
         // Unknown message was skipped cleanly and BrandingUpdate returned.
         let next = client.poll_message().unwrap().unwrap();
         assert!(matches!(next, AgentToTray::BrandingUpdate(_)));
+    }
+
+    #[test]
+    fn send_and_poll_before_handshake_and_unknown_frame_flood_are_rejected() {
+        let mut client = TrayIpcClient::new(5, InMemoryTransport::default());
+        assert_eq!(
+            client.request_status_snapshot(),
+            Err(IpcClientError::NotHandshaken)
+        );
+        // Empty transport before handshake must also return NotHandshaken.
+        assert_eq!(client.poll_message(), Err(IpcClientError::NotHandshaken));
+
+        // Queued HelloAck must NOT be consumed or dropped by a premature poll_message().
+        client
+            .transport_mut()
+            .push_from_agent(&AgentToTray::HelloAck {
+                server_version: 1,
+                session_id: 5,
+                agent_version: "0.1.0".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(client.poll_message(), Err(IpcClientError::NotHandshaken));
+        client.send_hello().unwrap();
+        assert_eq!(client.complete_handshake().unwrap(), 1);
+
+        // Complete handshake, then flood > MAX_CONSECUTIVE_UNKNOWN_FRAMES.
+        let mut transport = InMemoryTransport::default();
+        transport
+            .push_from_agent(&AgentToTray::HelloAck {
+                server_version: 1,
+                session_id: 5,
+                agent_version: "0.1.0".to_owned(),
+            })
+            .unwrap();
+        let unknown_json = br#"{"type":"future_flood"}"#;
+        let mut unknown_frame = Vec::new();
+        unknown_frame
+            .extend_from_slice(&u32::try_from(4 + unknown_json.len()).unwrap().to_be_bytes());
+        unknown_frame.extend_from_slice(&1u32.to_be_bytes());
+        unknown_frame.extend_from_slice(unknown_json);
+        for _ in 0..=MAX_CONSECUTIVE_UNKNOWN_FRAMES {
+            transport.inbound.push_back(unknown_frame.clone());
+        }
+
+        let mut client = TrayIpcClient::new(5, transport);
+        client.send_hello().unwrap();
+        assert_eq!(client.complete_handshake().unwrap(), 1);
+        assert!(matches!(
+            client.poll_message(),
+            Err(IpcClientError::ProtocolViolation(_))
+        ));
     }
 }

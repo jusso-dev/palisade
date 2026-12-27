@@ -176,27 +176,41 @@ impl Config {
     }
 }
 
-/// Writes `bytes` to `path` through a temporary file in the same directory.
-/// With `private`, the file is created readable by its owner only (Unix).
+/// Writes `bytes` to `path` through a unique temporary file in the same
+/// directory. With `private`, the file is created readable by its owner only
+/// (`0600` on Unix, owner-only protected DACL on Windows).
 fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(), Failure> {
     let fail =
         |e: std::io::Error| Failure::generic(format!("cannot write {}: {e}", path.display()));
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(fail)?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    let result = options
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+    let suffix = super::client::random_hex(8)?;
+    let tmp = path.with_extension(format!("tmp.{suffix}"));
+    let open_tmp = || -> std::io::Result<File> {
+        #[cfg(windows)]
+        if private {
+            use palisade_fileid::file_security::{create_file_with_sddl, process_user_sid};
+            let sid = process_user_sid()?;
+            let sddl = format!("O:{sid}D:P(A;;FA;;;{sid})");
+            return create_file_with_sddl(&tmp, &sddl);
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = private;
+        options.open(&tmp)
+    };
+    let result = open_tmp()
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
         .and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -206,8 +220,29 @@ fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(), Failure>
 
 fn load_credentials(config: &Path) -> Result<Credentials, Failure> {
     let path = credentials_path(config);
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Credentials::default()),
+        Err(e) => {
+            return Err(Failure::generic(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    // Inspect metadata on the open file descriptor to avoid a path-based
+    // metadata->open TOCTOU / symlink race.
+    let meta = file
+        .metadata()
+        .map_err(|e| Failure::generic(format!("cannot inspect {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(Failure::auth(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     #[cfg(unix)]
-    if let Ok(meta) = fs::metadata(&path) {
+    {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
@@ -217,7 +252,13 @@ fn load_credentials(config: &Path) -> Result<Credentials, Failure> {
             )));
         }
     }
-    let text = Zeroizing::new(read_limited(&path)?.unwrap_or_default());
+    let mut text = Zeroizing::new(String::new());
+    file.take(MAX_FILE + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| Failure::generic(format!("cannot read {}: {e}", path.display())))?;
+    if text.len() as u64 > MAX_FILE {
+        return Err(Failure::generic(format!("{} is too large", path.display())));
+    }
     toml::from_str(&text)
         .map_err(|_| Failure::auth(format!("invalid credential file {}", path.display())))
 }
