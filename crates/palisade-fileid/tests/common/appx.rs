@@ -62,6 +62,38 @@ pub fn deflate_blocks(data: &[u8]) -> (Vec<u8>, Vec<usize>) {
     (out, sizes)
 }
 
+/// Compresses `blocks` consecutive 64 KiB all-zero blocks with fixed-Huffman LZ77
+/// back-references (`~155:1` ratio), returning `(raw_deflate_stream, per_block_sizes)`.
+pub fn deflate_zero_blocks(blocks: usize) -> (Vec<u8>, Vec<u64>) {
+    let mut single = Vec::new();
+    let mut bits = Bits::default();
+    bits.put(0, 1); // not final
+    bits.put(1, 2); // fixed Huffman
+    bits.literal(0); // 1 byte
+    // 254 * 258 = 65,532 bytes via length 258 (symbol 285 -> 0xc5, 8 bits) + distance 1 (0, 5 bits).
+    for _ in 0..254 {
+        bits.code(0xc5, 8);
+        bits.code(0, 5);
+    }
+    // 1 + 65,532 + 3 = 65,536 bytes.
+    for _ in 0..3 {
+        bits.literal(0);
+    }
+    bits.code(0, 7); // end of block (256)
+    bits.put(0, 1); // non-final stored block for sync flush
+    bits.put(0, 2);
+    single.extend_from_slice(&bits.finish());
+    single.extend_from_slice(&[0x00, 0x00, 0xff, 0xff]);
+
+    let block_size = single.len() as u64;
+    let mut out = Vec::with_capacity(single.len() * blocks + 2);
+    for _ in 0..blocks {
+        out.extend_from_slice(&single);
+    }
+    out.extend_from_slice(&[0x03, 0x00]);
+    (out, vec![block_size; blocks])
+}
+
 #[derive(Default)]
 struct Bits {
     out: Vec<u8>,

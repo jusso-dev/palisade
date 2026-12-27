@@ -207,6 +207,33 @@ fn catalog_validity_expiry_and_revocation() {
             && no_val.records()[0].validity.is_none()
             && !no_val.records()[0].usable()
     );
+
+    // Zero-padded catalog cannot bypass RevokedByHash regardless of whether the
+    // canonical DER digest or the padded whole-file digest was revoked.
+    let mut padded = ts_bytes.clone();
+    padded.extend([0, 0, 0]);
+    for revoked_digest in [sha256(&ts_bytes), sha256(&padded)] {
+        let mut rev = RevocationSet::new();
+        rev.add_file_hash(revoked_digest);
+        let mut b = CatalogStoreBuilder::new(StoreLimits::default())
+            .trust(CatalogSource::System, anchors("validity-root.der"))
+            .validity(ValidityOptions {
+                policy: ValidityPolicy::default(),
+                revocation: rev,
+                tsa_trust: anchors("validity-tsa-root.der"),
+                now: Y2026,
+                clock_floor: None,
+            });
+        assert_eq!(b.add_bytes(CatalogSource::System, None, &padded).valid, 1);
+        let store = b.build();
+        assert_eq!(
+            (
+                store.records()[0].validity.as_ref().unwrap().error,
+                store.records()[0].usable()
+            ),
+            (VerificationError::RevokedByHash, false)
+        );
+    }
 }
 
 #[test]

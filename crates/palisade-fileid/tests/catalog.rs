@@ -383,6 +383,21 @@ fn nested_catalog(nested: Option<&[u8]>) -> Vec<u8> {
     )
 }
 
+fn with_unsigned_tag(outer: &[u8], tag_value: u32) -> Vec<u8> {
+    let unsigned = tlv(
+        0xa1,
+        &seq(&[&oid("1.3.6.1.4.1.311.99.1"), &set(&[&integer(tag_value)])]),
+    );
+    let si_path = [1, 0, 4, 0];
+    let si = element(outer, &si_path);
+    let (h, l) = header(si, 0);
+    with_content(
+        outer,
+        &si_path,
+        &[&si[h..h + l], unsigned.as_slice()].concat(),
+    )
+}
+
 fn simple_member(alg: &str, d: &[u8]) -> Member {
     Member::new(true, alg, d, "a.exe").v2(d)
 }
@@ -729,12 +744,29 @@ fn catalog_envelope_tamper_mixing_and_limits() {
         parse_catalog(&unsigned_catalog(&fixture_ctl("v2-sha256"))),
         Err(CatalogError::Envelope(SignatureError::SignerCount(0)))
     ));
-    let mut with_trail = fixture("v1-sha1.cat");
+    let orig = fixture("v1-sha1.cat");
+    let orig_parsed = parse_catalog(&orig).unwrap();
+    let mut with_trail = orig.clone();
     with_trail.extend([0, 0, 0]);
     let parsed = parse_catalog(&with_trail).unwrap();
     assert!(
-        parsed.signature_valid() && parsed.warnings == [CatalogWarning::TrailingData { len: 3 }]
+        parsed.signature_valid()
+            && parsed.warnings == [CatalogWarning::TrailingData { len: 3 }]
+            && parsed.id == orig_parsed.id
     );
+    // Non-zero trailing bytes and excessive zero padding are rejected fail-closed.
+    let mut non_zero_tail = orig.clone();
+    non_zero_tail.push(1);
+    assert!(matches!(
+        parse_catalog(&non_zero_tail),
+        Err(CatalogError::Envelope(SignatureError::Asn1(_)))
+    ));
+    let mut over_padded = orig;
+    over_padded.extend([0_u8; palisade_fileid::catalog::MAX_TRAILING_ZERO_PADDING + 1]);
+    assert!(matches!(
+        parse_catalog(&over_padded),
+        Err(CatalogError::Envelope(SignatureError::Asn1(_)))
+    ));
     let big = vec![0_u8; usize::try_from(MAX_CATALOG_SIZE).unwrap() + 1];
     assert_eq!(
         parse_catalog(&big),
@@ -1170,8 +1202,7 @@ fn signers_follow_the_trust_configuration_in_force() {
     );
 
     let cat = fixture("v2-sha256.cat");
-    let mut other = cat.clone();
-    other.push(0);
+    let other = with_unsigned_tag(&cat, 1);
     let mut b = builder(StoreLimits::default());
     b.add_bytes(CatalogSource::System, None, &cat);
     let mut b = b.trust(CatalogSource::System, anchors("ca.der"));
@@ -1478,9 +1509,15 @@ fn store_invalid_duplicates_limits_and_max_matches() {
     assert_eq!(b.build().records().len(), 3);
 
     let mut b = builder(StoreLimits::default());
+    assert_eq!(b.add_bytes(CatalogSource::System, None, &v2).valid, 1);
+    let mut padded = v2.clone();
+    padded.extend([0, 0, 0]);
+    let dup = b.add_bytes(CatalogSource::System, None, &padded);
+    assert_eq!((dup.recorded, dup.duplicates), (0, 1));
+
+    let mut b = builder(StoreLimits::default());
     for i in 0..=MAX_MATCHES {
-        let mut c = v2.clone();
-        c.extend(std::iter::repeat_n(0, i + 1));
+        let c = with_unsigned_tag(&v2, u32::try_from(i + 1).unwrap());
         assert_eq!(b.add_bytes(CatalogSource::System, None, &c).valid, 1);
     }
     let max_store = b.build();

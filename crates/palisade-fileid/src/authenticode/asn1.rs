@@ -291,13 +291,27 @@ pub(crate) fn integer_bytes<'a>(tlv: &Tlv<'a>) -> Result<&'a [u8]> {
     Ok(content)
 }
 
+pub(crate) fn minimal_integer<'a>(tlv: &Tlv<'a>) -> Result<&'a [u8]> {
+    let content = integer_bytes(tlv)?;
+    if let [first, second, ..] = content
+        && ((*first == 0x00 && second & 0x80 == 0) || (*first == 0xff && second & 0x80 != 0))
+    {
+        return Err(tlv.error(Asn1ErrorKind::InvalidValue));
+    }
+    Ok(content)
+}
+
 pub(crate) fn read_small_uint(reader: &mut Reader<'_>) -> Result<u32> {
     small_uint(&reader.read(tag::INTEGER)?)
 }
 
 pub(crate) fn small_uint(tlv: &Tlv<'_>) -> Result<u32> {
     let content = tlv.content;
-    if content.is_empty() || content.len() > 4 || content.first().is_some_and(|b| b & 0x80 != 0) {
+    if content.is_empty()
+        || content.len() > 4
+        || content.first().is_some_and(|b| b & 0x80 != 0)
+        || matches!(content, [0x00, second, ..] if second & 0x80 == 0)
+    {
         return Err(tlv.error(Asn1ErrorKind::InvalidValue));
     }
     Ok(content
@@ -497,7 +511,7 @@ fn validate_impl(tlv: &Tlv<'_>, strict: bool) -> Result<()> {
 fn check_element<'a>(element: &Tlv<'a>, stack: &mut Vec<Reader<'a>>, strict: bool) -> Result<()> {
     if strict {
         match element.tag {
-            tag::INTEGER => return integer_bytes(element).map(|_| ()),
+            tag::INTEGER => return minimal_integer(element).map(|_| ()),
             tag::BOOLEAN => return boolean(element).map(|_| ()),
             tag::OID => return oid_bytes(element).map(|_| ()),
             tag::NULL if !element.content.is_empty() => {
@@ -1124,6 +1138,30 @@ mod tests {
             3
         );
         assert!(read_small_uint(&mut Reader::new(&[0x02, 0x05, 1, 0, 0, 0, 0], 0)).is_err());
+        assert!(read_small_uint(&mut Reader::new(&[0x02, 0x02, 0x00, 0x01], 0)).is_err());
+        for valid_int in [
+            &[0x02, 0x01, 0x00][..],
+            &[0x02, 0x01, 0x7f],
+            &[0x02, 0x02, 0x00, 0x80],
+            &[0x02, 0x01, 0x80],
+            &[0x02, 0x02, 0xff, 0x7f],
+        ] {
+            validate_strict(&read_one(valid_int).unwrap()).unwrap();
+        }
+        for non_minimal_int in [
+            &[0x02, 0x02, 0x00, 0x00][..],
+            &[0x02, 0x02, 0x00, 0x01],
+            &[0x02, 0x02, 0x00, 0x7f],
+            &[0x02, 0x02, 0xff, 0x80],
+            &[0x02, 0x02, 0xff, 0xff],
+        ] {
+            assert_eq!(
+                validate_strict(&read_one(non_minimal_int).unwrap())
+                    .unwrap_err()
+                    .kind,
+                Asn1ErrorKind::InvalidValue
+            );
+        }
 
         validate(&read_one(&[0x30, 0x06, 0x31, 0x02, 0x05, 0x00, 0x04, 0x00]).unwrap()).unwrap();
         assert_eq!(

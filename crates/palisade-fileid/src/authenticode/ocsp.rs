@@ -126,7 +126,9 @@ impl SingleResponse {
     /// Whether this `CertID` matches `cert` issued by `issuer`.
     #[must_use]
     pub fn names(&self, cert: &CertSummary, issuer: &CertSummary) -> bool {
-        if cert.issuer.der != issuer.subject.der || !self.serial.eq_ignore_ascii_case(&cert.serial)
+        if cert.issuer.der != issuer.subject.der
+            || x509::canonicalize_serial_str(&self.serial)
+                != x509::canonicalize_serial_str(&cert.serial)
         {
             return false;
         }
@@ -523,7 +525,7 @@ fn parse_single(single: &Tlv<'_>) -> Result<SingleResponse, OcspError> {
         hash_alg,
         issuer_name_hash: x509::hex(name_hash),
         issuer_key_hash: x509::hex(key_hash),
-        serial: x509::hex(serial),
+        serial: x509::canonical_serial_hex(serial),
         status,
         this_update,
         next_update,
@@ -552,4 +554,27 @@ fn check_extensions(list: &Tlv<'_>) -> Result<(), OcspError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_response_serial_comparison_canonicalizes_leading_zeros() {
+        let root =
+            CertSummary::from_der(include_bytes!("../../tests/fixtures/ocsp/root.der")).unwrap();
+        let mut leaf =
+            CertSummary::from_der(include_bytes!("../../tests/fixtures/ocsp/leaf.der")).unwrap();
+        let mut resp =
+            OcspResponse::from_der(include_bytes!("../../tests/fixtures/ocsp/good-by-root.der"))
+                .unwrap();
+        assert_eq!(resp.responses[0].serial, "1001");
+        leaf.serial = "0080ab".to_owned();
+        resp.responses[0].serial = "80AB".to_owned();
+        assert!(resp.responses[0].names(&leaf, &root));
+        leaf.serial = "80ab".to_owned();
+        resp.responses[0].serial = "000080ab".to_owned();
+        assert!(resp.responses[0].names(&leaf, &root));
+    }
 }

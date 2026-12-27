@@ -808,7 +808,12 @@ impl CatalogStoreBuilder {
                 }
             }
         }
-        let validity = signer.and_then(|i| self.judge(&catalog, i));
+        let whole_file_digest = bytes.and_then(|b| {
+            hash_bytes(b, AlgorithmSet::SHA256)
+                .get(HashAlgorithm::Sha256)
+                .cloned()
+        });
+        let validity = signer.and_then(|i| self.judge(&catalog, whole_file_digest.as_ref(), i));
         let signature = catalog.signature();
         let status = match signature.map(|s| &s.status) {
             Some(SignatureStatus::Valid) => CatalogStatus::Valid,
@@ -844,7 +849,12 @@ impl CatalogStoreBuilder {
         }
     }
 
-    fn judge(&self, catalog: &Catalog, signer: usize) -> Option<CatalogValidity> {
+    fn judge(
+        &self,
+        catalog: &Catalog,
+        whole_file_digest: Option<&Digest>,
+        signer: usize,
+    ) -> Option<CatalogValidity> {
         let options = self.validity.as_deref()?;
         let signer = self.signers.get(signer)?;
         let trust = TrustReport {
@@ -853,7 +863,12 @@ impl CatalogStoreBuilder {
             identity: signer.identity.clone(),
             vendor_hint: None,
         };
-        let digests = [catalog.id.clone()];
+        let mut digests = vec![catalog.id.clone()];
+        if let Some(whole) = whole_file_digest
+            && whole != &catalog.id
+        {
+            digests.push(whole.clone());
+        }
         let ctx = ValidityContext {
             now: options.now,
             clock_floor: options.clock_floor,

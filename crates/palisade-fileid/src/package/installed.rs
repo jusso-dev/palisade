@@ -117,7 +117,7 @@ impl InstalledPackage {
     pub fn contains(&self, path: &NormalizedPath) -> bool {
         self.install_location
             .as_ref()
-            .is_some_and(|root| path.starts_with(root))
+            .is_some_and(|root| path.is_within_dir(root))
     }
 
     /// Looks up an application by `Id` (ASCII case-insensitive).
@@ -269,7 +269,7 @@ pub fn resolve_alias<'a>(
         else {
             continue;
         };
-        if same_path(&target, &executable) && target.starts_with(root) {
+        if same_path(&target, &executable) && target.is_within_dir(root) {
             found.push(ResolvedAlias {
                 package,
                 application,
@@ -386,9 +386,14 @@ mod tests {
 
         let all = installed();
         let exe = norm(&format!(r"{TOOL_DIR}\bin\tool.exe"));
+        let exe_ads = norm(&format!(r"{TOOL_DIR}\bin\tool.exe:ads"));
+        let dir_ads = norm(&format!(r"{TOOL_DIR}:payload.exe"));
         let lower = norm(&format!(r"{TOOL_DIR}\BIN\TOOL.EXE").to_lowercase());
         let sib = norm(&format!(r"{TOOL_DIR}d\tool.exe"));
         assert!(matches!(all.owner_of(&exe), Owned(p) if p.name == "Palisade.Tool"));
+        assert!(matches!(all.owner_of(&exe_ads), Owned(p) if p.name == "Palisade.Tool"));
+        assert_eq!(all.owner_of(&dir_ads), NotOwned { incomplete: false });
+        assert!(!all.packages[0].contains(&dir_ads));
         assert!(matches!(all.owner_of(&lower), Owned(_)));
         assert_eq!(all.owner_of(&sib), NotOwned { incomplete: false });
         let partial = InstalledPackages {

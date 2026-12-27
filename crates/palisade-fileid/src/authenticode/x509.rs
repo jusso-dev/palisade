@@ -448,7 +448,7 @@ impl Serialize for ObjectId {
 pub struct CertSummary {
     /// Certificate version (1, 2, or 3).
     pub version: u8,
-    /// Serial number INTEGER content octets in lowercase hex.
+    /// Canonical serial number in lowercase hex (leading zero bytes stripped; `"00"` for zero).
     pub serial: String,
     /// Subject distinguished name.
     pub subject: DistinguishedName,
@@ -562,6 +562,37 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Formats an ASN.1 `INTEGER` serial's content octets as canonical lowercase hex:
+/// leading `0x00` bytes (including DER positive-sign padding and non-minimal zeros)
+/// are stripped while retaining `"00"` for zero.
+pub(crate) fn canonical_serial_hex(bytes: &[u8]) -> String {
+    let mut slice = bytes;
+    while slice.len() > 1 && slice.first() == Some(&0) {
+        slice = slice.get(1..).unwrap_or_default();
+    }
+    hex(slice)
+}
+
+/// Canonicalizes a hex serial string to lowercase with leading zero bytes stripped,
+/// retaining `"00"` for zero (so `"0080ab"`, `"80AB"`, and `"80ab"` all normalize to `"80ab"`).
+pub(crate) fn canonicalize_serial_str(serial: &str) -> String {
+    let lower = serial.to_ascii_lowercase();
+    if lower.is_empty() || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return lower;
+    }
+    let trimmed = lower.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "00".to_owned()
+    } else if trimmed.len().is_multiple_of(2) {
+        trimmed.to_owned()
+    } else {
+        let mut out = String::with_capacity(trimmed.len() + 1);
+        out.push('0');
+        out.push_str(trimmed);
+        out
+    }
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -809,7 +840,7 @@ pub(crate) fn parse_within(der: &[u8], budget: &mut Budget) -> Result<CertSummar
 
     Ok(CertSummary {
         version: u8::try_from(w.version.saturating_add(1)).unwrap_or(u8::MAX),
-        serial: hex(w.serial),
+        serial: canonical_serial_hex(w.serial),
         subject,
         issuer,
         not_before: w.not_before,
@@ -1165,6 +1196,29 @@ mod tests {
     #[test]
     fn hex_and_base64() {
         assert_eq!(hex(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
+        for (raw, want) in [
+            (&[0x00][..], "00"),
+            (&[0x00, 0x00], "00"),
+            (&[0x00, 0x01], "01"),
+            (&[0x00, 0x80, 0xab], "80ab"),
+            (&[0x00, 0x00, 0x10, 0x01], "1001"),
+            (&[0x10, 0x01], "1001"),
+        ] {
+            assert_eq!(canonical_serial_hex(raw), want, "{raw:?}");
+        }
+        for (text, want) in [
+            ("0", "00"),
+            ("00", "00"),
+            ("0000", "00"),
+            ("1", "01"),
+            ("01", "01"),
+            ("0001", "01"),
+            ("0080AB", "80ab"),
+            ("80ab", "80ab"),
+            ("00001001", "1001"),
+        ] {
+            assert_eq!(canonicalize_serial_str(text), want, "{text}");
+        }
         for (input, want) in [
             (&b""[..], ""),
             (b"f", "Zg=="),

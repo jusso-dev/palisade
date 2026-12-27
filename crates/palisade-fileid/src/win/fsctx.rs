@@ -106,12 +106,18 @@ pub fn read_motw(path: &Path) -> io::Result<Option<Motw>> {
         Err(e) if e.raw_os_error() == Some(ERROR_INVALID_NAME) => return Ok(None),
         Err(e) => return Err(e),
     };
+    read_motw_handle(file).map(Some)
+}
+
+/// Reads and parses up to [`MAX_ZONE_IDENTIFIER_BYTES`] + 1 bytes from an open
+/// `Zone.Identifier` stream handle.
+pub(crate) fn read_motw_handle(file: File) -> io::Result<Motw> {
     let limit = u64::try_from(MAX_ZONE_IDENTIFIER_BYTES)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes)?;
-    Ok(Some(parse_zone_identifier(&bytes)))
+    Ok(parse_zone_identifier(&bytes))
 }
 
 #[cfg(test)]

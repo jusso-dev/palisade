@@ -341,7 +341,12 @@ pub fn enumerate_user_writable_dirs<S: DirectorySource>(
             break;
         }
         out.visited += 1;
-        let sd = source.descriptor(&path)?;
+        let reparse = source.is_reparse_point(&path)?;
+        let sd = if reparse == Some(false) {
+            source.descriptor(&path)?
+        } else {
+            None
+        };
         let w = cache.result(sd.as_ref(), ObjectKind::Directory, options);
         if !w.standard_user.is_empty() {
             out.dirs.push(WritableDir {
@@ -353,6 +358,11 @@ pub fn enumerate_user_writable_dirs<S: DirectorySource>(
             if bounds.prune_writable {
                 continue;
             }
+        }
+        if reparse != Some(false) {
+            out.truncated = true;
+            out.incomplete.push(path);
+            continue;
         }
         let listing = source.subdirectories(&path)?;
         if !listing.complete {
@@ -538,6 +548,9 @@ mod tests {
     );
     impl DirectorySource for Tree {
         type Error = ();
+        fn is_reparse_point(&mut self, _path: &str) -> Result<Option<bool>, ()> {
+            Ok(Some(false))
+        }
         fn descriptor(&mut self, path: &str) -> Result<Option<ReadDescriptor>, ()> {
             Ok(self
                 .0
@@ -707,5 +720,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!((r.visited, r.truncated), (1, true));
+    }
+
+    #[test]
+    fn reparse_point_and_unknown_reparse_sources_fail_closed() {
+        let opts = EvaluationOptions::default();
+
+        // A root reported as a reparse point with an admin-only link descriptor
+        // must fail closed as unreadable and never be descended into.
+        struct ReparseRoot(Tree);
+        impl DirectorySource for ReparseRoot {
+            type Error = ();
+            fn is_reparse_point(&mut self, path: &str) -> Result<Option<bool>, ()> {
+                Ok(Some(path == "C:\\PF"))
+            }
+            fn descriptor(&mut self, path: &str) -> Result<Option<ReadDescriptor>, ()> {
+                self.0.descriptor(path)
+            }
+            fn subdirectories(&mut self, path: &str) -> Result<Listing, ()> {
+                self.0.subdirectories(path)
+            }
+        }
+        let mut cache = WritabilityCache::default();
+        let r = enumerate_user_writable_dirs(
+            &["C:\\PF".to_owned()],
+            &mut ReparseRoot(tree()),
+            &opts,
+            &EnumerateOptions::default(),
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(r.dirs.len(), 1);
+        assert_eq!(r.dirs[0].path, "C:\\PF");
+        assert!(r.dirs[0].unreadable);
+        assert_eq!(r.visited, 1);
+
+        // Even with prune_writable = false, reparse roots are not descended into.
+        let r_noprune = enumerate_user_writable_dirs(
+            &["C:\\PF".to_owned()],
+            &mut ReparseRoot(tree()),
+            &opts,
+            &EnumerateOptions {
+                prune_writable: false,
+                ..EnumerateOptions::default()
+            },
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(r_noprune.dirs.len(), 1);
+        assert!(r_noprune.dirs[0].unreadable && r_noprune.truncated);
+        assert_eq!(r_noprune.incomplete, ["C:\\PF"]);
+        assert_eq!(r_noprune.visited, 1);
+
+        // A source relying on the default `is_reparse_point` (`Ok(None)`) fails closed.
+        struct DefaultReparse(Tree);
+        impl DirectorySource for DefaultReparse {
+            type Error = ();
+            fn descriptor(&mut self, path: &str) -> Result<Option<ReadDescriptor>, ()> {
+                self.0.descriptor(path)
+            }
+            fn subdirectories(&mut self, path: &str) -> Result<Listing, ()> {
+                self.0.subdirectories(path)
+            }
+        }
+        let r_unknown = enumerate_user_writable_dirs(
+            &["C:\\PF".to_owned()],
+            &mut DefaultReparse(tree()),
+            &opts,
+            &EnumerateOptions::default(),
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(r_unknown.dirs.len(), 1);
+        assert!(r_unknown.dirs[0].unreadable);
     }
 }

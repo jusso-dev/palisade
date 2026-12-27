@@ -13,6 +13,17 @@ use crate::hash::{AlgorithmSet, MultiHasher};
 pub const NS: &str = super::os_ids::BLOCK_MAP;
 /// Uncompressed block size in bytes (64 KiB).
 pub const BLOCK: u64 = 64 * 1024;
+/// Maximum overall DEFLATE expansion ratio (`uncompressed / compressed`) beyond
+/// [`MAX_EXPANSION_SLACK`].
+pub const MAX_EXPANSION_RATIO: u64 = 32;
+/// Fixed uncompressed DEFLATE slack (16 MiB) permitted regardless of compressed size.
+pub const MAX_EXPANSION_SLACK: u64 = 16 * 1024 * 1024;
+/// Tighter DEFLATE expansion ratio applied when verifying self-signed packages.
+pub(crate) const MAX_SELF_SIGNED_EXPANSION_RATIO: u64 = 16;
+/// Tighter uncompressed DEFLATE slack (4 MiB) applied when verifying self-signed packages.
+pub(crate) const MAX_SELF_SIGNED_EXPANSION_SLACK: u64 = 4 * 1024 * 1024;
+/// Maximum total deflated uncompressed bytes (64 MiB) verified for self-signed packages.
+pub(crate) const MAX_SELF_SIGNED_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) const UNMAPPED: [&str; 4] = [
     "AppxSignature.p7x",
@@ -61,6 +72,8 @@ pub enum BlockMapError {
     Size(String),
     /// Member content fails block hash verification or decompression.
     Hash(String),
+    /// Package-wide DEFLATE expansion exceeds the allowed decompression budget.
+    ExpansionLimit,
 }
 
 crate::impl_display_error!(BlockMapError => {
@@ -70,6 +83,7 @@ crate::impl_display_error!(BlockMapError => {
     Self::Unlisted(n) => "{n:?} is in the package or the block map, not both";
     Self::Size(n) => "{n:?} does not have the size the block map gives";
     Self::Hash(n) => "{n:?} does not match its block hashes";
+    Self::ExpansionLimit => "block map decompressed size exceeds the expansion budget";
 });
 
 fn bad(why: &str) -> BlockMapError {
@@ -180,9 +194,40 @@ pub struct Payload<'n> {
     pub size: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VerifyBudget {
+    pub max_ratio: u64,
+    pub slack: u64,
+    pub max_inflated_bytes: u64,
+}
+
+impl VerifyBudget {
+    pub const DEFAULT: Self = Self {
+        max_ratio: MAX_EXPANSION_RATIO,
+        slack: MAX_EXPANSION_SLACK,
+        max_inflated_bytes: super::MAX_PACKAGE_SIZE,
+    };
+
+    pub const SELF_SIGNED: Self = Self {
+        max_ratio: MAX_SELF_SIGNED_EXPANSION_RATIO,
+        slack: MAX_SELF_SIGNED_EXPANSION_SLACK,
+        max_inflated_bytes: MAX_SELF_SIGNED_INFLATED_BYTES,
+    };
+
+    fn allows(self, compressed: u64, uncompressed: u64) -> bool {
+        if uncompressed > self.max_inflated_bytes {
+            return false;
+        }
+        let ratio_cap = compressed
+            .saturating_mul(self.max_ratio)
+            .saturating_add(self.slack);
+        uncompressed <= ratio_cap
+    }
+}
+
 /// Verifies a package block map against all members of `archive`.
 pub fn verify(map: &BlockMap, archive: &Archive<'_>) -> Result<(), BlockMapError> {
-    verify_with(map, archive, None)
+    verify_with(map, archive, None, VerifyBudget::DEFAULT)
 }
 
 /// Verifies a bundle block map and declared `payloads` against `archive`.
@@ -191,13 +236,23 @@ pub fn verify_bundle(
     archive: &Archive<'_>,
     payloads: &[Payload<'_>],
 ) -> Result<(), BlockMapError> {
-    verify_with(map, archive, Some(payloads))
+    verify_with(map, archive, Some(payloads), VerifyBudget::DEFAULT)
+}
+
+pub(crate) fn verify_with_budget(
+    map: &BlockMap,
+    archive: &Archive<'_>,
+    payloads: Option<&[Payload<'_>]>,
+    budget: VerifyBudget,
+) -> Result<(), BlockMapError> {
+    verify_with(map, archive, payloads, budget)
 }
 
 fn verify_with(
     map: &BlockMap,
     archive: &Archive<'_>,
     payloads: Option<&[Payload<'_>]>,
+    budget: VerifyBudget,
 ) -> Result<(), BlockMapError> {
     if !matches!(
         map.hash,
@@ -240,6 +295,7 @@ fn verify_with(
         return Err(BlockMapError::Size("(total)".into()));
     }
     let mut seen = BTreeSet::new();
+    let (mut deflated_in, mut deflated_out) = (0_u64, 0_u64);
     for m in &archive.members {
         let key = fold(&m.part);
         if UNMAPPED.iter().any(|u| fold(u) == key) {
@@ -274,6 +330,8 @@ fn verify_with(
             if !f.blocks.is_empty() && (given.len() != f.blocks.len() || !fits) {
                 return Err(BlockMapError::Size(f.name.clone()));
             }
+            deflated_in = deflated_in.saturating_add(m.compressed_size);
+            deflated_out = deflated_out.saturating_add(m.size);
         } else if !given.is_empty() {
             return Err(BlockMapError::Size(f.name.clone()));
         }
@@ -291,6 +349,9 @@ fn verify_with(
                 .get(missing)
                 .map_or_else(String::new, |f| f.name.clone()),
         ));
+    }
+    if deflated_out > 0 && !budget.allows(deflated_in, deflated_out) {
+        return Err(BlockMapError::ExpansionLimit);
     }
     for m in &archive.members {
         let key = fold(&m.part);
@@ -312,10 +373,10 @@ fn check_blocks(
     let Some(h) = alg.hash_algorithm() else {
         return Err(BlockMapError::HashMethod);
     };
-    let block = usize::try_from(BLOCK).unwrap_or(usize::MAX);
     if m.method == 8 && !f.block_sizes.is_empty() {
-        check_block_sizes(f, archive, m)?;
+        return check_deflated_blocks(h, f, archive, m);
     }
+    let block = usize::try_from(BLOCK).unwrap_or(usize::MAX);
     let mut pending = Vec::with_capacity(block);
     let (mut index, mut ok) = (0_usize, true);
     let mut finish_block = |data: &[u8], index: &mut usize| {
@@ -351,48 +412,74 @@ fn check_blocks(
     }
 }
 
-fn check_block_sizes(
+/// Verifies per-block DEFLATE framing, decompressed block sizes, IEEE CRC-32, and per-block
+/// digests in a single inflate pass.
+fn check_deflated_blocks(
+    h: crate::hash::HashAlgorithm,
     f: &MappedFile,
     archive: &Archive<'_>,
     m: &Member,
 ) -> Result<(), BlockMapError> {
     const FINAL: [u8; 2] = [0x03, 0x00];
     const FLUSH: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
-    let bad = || BlockMapError::Size(f.name.clone());
+    let bad_size = || BlockMapError::Size(f.name.clone());
     let raw = archive.raw_data(m);
     let (mut at, mut left, count) = (0_usize, m.size, f.block_sizes.len());
     let mut segment_buf = Vec::new();
+    let mut crc = 0_u32;
+    let mut hashes_ok = true;
+    let mut saw_final = false;
     for (i, size) in f.block_sizes.iter().enumerate() {
-        let size = size.and_then(|s| usize::try_from(s).ok()).ok_or_else(bad)?;
-        let end = at.checked_add(size).ok_or_else(bad)?;
-        let segment = raw.get(at..end).ok_or_else(bad)?;
+        let size = size
+            .and_then(|s| usize::try_from(s).ok())
+            .ok_or_else(bad_size)?;
+        let end = at.checked_add(size).ok_or_else(bad_size)?;
+        let segment = raw.get(at..end).ok_or_else(bad_size)?;
         let want = left.min(BLOCK);
         let closes = i + 1 == count && end == raw.len() && segment.ends_with(&FINAL);
+        if closes {
+            saw_final = true;
+        }
         let body = if closes {
-            segment.get(..segment.len() - FINAL.len()).ok_or_else(bad)?
+            segment
+                .get(..segment.len() - FINAL.len())
+                .ok_or_else(bad_size)?
         } else {
             segment
         };
         if !body.ends_with(&FLUSH) {
-            return Err(bad());
+            return Err(bad_size());
         }
         segment_buf.clear();
         segment_buf.extend_from_slice(body);
         segment_buf.extend_from_slice(&FINAL);
         let mut out = 0_u64;
+        let mut hasher = MultiHasher::new(AlgorithmSet::from(h));
         super::zip::inflate_raw(&segment_buf, want, |c| {
-            out = out.saturating_add(c.len() as u64)
+            out = out.saturating_add(c.len() as u64);
+            crc = palisade_core::crc32::update(crc, c);
+            hasher.update(c);
         })
-        .ok_or_else(bad)?;
+        .ok_or_else(bad_size)?;
         if out != want {
-            return Err(bad());
+            return Err(bad_size());
         }
+        hashes_ok &= hasher
+            .finalize()
+            .get(h)
+            .zip(f.blocks.get(i))
+            .is_some_and(|(d, want_hash)| d.as_bytes() == want_hash.as_slice());
         left -= want;
         at = end;
     }
-    match raw.get(at..) {
-        Some([]) | Some([0x03, 0x00]) if left == 0 => Ok(()),
-        _ => Err(bad()),
+    match (saw_final, raw.get(at..)) {
+        (true, Some([])) | (false, Some([0x03, 0x00])) if left == 0 => {}
+        _ => return Err(bad_size()),
+    }
+    if hashes_ok && count == f.blocks.len() && crc == m.crc32 {
+        Ok(())
+    } else {
+        Err(BlockMapError::Hash(f.name.clone()))
     }
 }
 
