@@ -142,3 +142,29 @@ fn ntfs_reports_an_owned_pe_creation_write_rename_and_deletion() {
         crate::inventory::entry::EntryState::Deleted
     );
 }
+
+#[test]
+fn local_verbatim_stream_base_rejects_unc_and_existing_streams() {
+    assert_eq!(
+        local_verbatim_stream_base(r"C:\Users\alice\notes.txt").as_deref(),
+        Some(r"\\?\C:\Users\alice\notes.txt")
+    );
+    assert_eq!(
+        local_verbatim_stream_base(r"\\?\C:\Users\alice\notes.txt").as_deref(),
+        Some(r"\\?\C:\Users\alice\notes.txt")
+    );
+    assert_eq!(
+        local_verbatim_stream_base(r"\\?\Volume{1234}\notes.txt").as_deref(),
+        Some(r"\\?\Volume{1234}\notes.txt")
+    );
+    for bad in [
+        "",
+        r"\\server\share\notes.txt",
+        r"\\?\UNC\server\share\notes.txt",
+        r"C:\Users\alice\",
+        r"C:\Users\alice\notes.txt:Zone.Identifier",
+        r"relative\notes.txt",
+    ] {
+        assert_eq!(local_verbatim_stream_base(bad), None, "{bad}");
+    }
+}

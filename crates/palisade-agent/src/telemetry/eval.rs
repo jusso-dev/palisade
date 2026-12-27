@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use palisade_core::path::VolumeMap;
+use palisade_core::path::{NormalizedPath, PathKind, VolumeMap, normalize as normalize_path};
 use palisade_core::platform::{
     Clock, IntegrityLevel as CoreIntegrityLevel, ProcessKey, UserFolderResolver, UtcTime,
 };
@@ -45,7 +45,7 @@ use palisade_policy::context::{
 use palisade_policy::decision::{Decision, Outcome as PolicyOutcome, TraceId};
 use palisade_policy::demand::FactSet;
 use palisade_policy::engine::{self, Outcome as EngineOutcome};
-use palisade_policy::facts::PathVariables;
+use palisade_policy::facts::{PathVariable, PathVariables};
 use palisade_policy::mode::DeviceState;
 use palisade_policy::model::{Field as PolicyField, ObjectType};
 use palisade_proto::events::{
@@ -1448,7 +1448,11 @@ impl ExecutionEvaluator {
         // is a second file by design.
         if load.kind == ImageKind::Executable
             && let Some(ref proc_rec) = tracked
-            && !is_os_hotpatch(&proc_rec.image_path, path)
+            && !is_os_hotpatch_in(
+                &proc_rec.image_path,
+                path,
+                self.variables.get(PathVariable::Windir),
+            )
         {
             let path_mismatch = !proc_rec.image_path.eq_ignore_ascii_case(path);
             let checksum_mismatch = proc_rec
@@ -2294,34 +2298,88 @@ fn is_shell_image(path: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
 }
 
+fn has_parent_traversal(path: &str) -> bool {
+    path.split(['\\', '/']).any(|seg| seg == "..")
+}
+
 /// Whether `loaded` is the operating system's hotpatch for the executable
 /// `main`: `<name>_hotpatch.exe` in the component store's own hotpatch
-/// component. Only the OS servicing account can write there.
+/// component under the real OS `%SystemRoot%` volume root. Only the OS
+/// servicing account can write there.
+#[cfg(test)]
 fn is_os_hotpatch(main: &str, loaded: &str) -> bool {
-    let (main, loaded) = (main.to_ascii_lowercase(), loaded.to_ascii_lowercase());
-    let (Some((root, _)), Some((_, main_name))) =
-        (main.split_once(r"\windows\"), main.rsplit_once('\\'))
+    is_os_hotpatch_in(main, loaded, &[])
+}
+
+fn is_os_hotpatch_in(main: &str, loaded: &str, configured_windirs: &[NormalizedPath]) -> bool {
+    if has_parent_traversal(main) || has_parent_traversal(loaded) {
+        return false;
+    }
+    let main_norm = normalize_path(main);
+    let loaded_norm = normalize_path(loaded);
+    if main_norm.kind() != PathKind::Drive
+        || loaded_norm.kind() != PathKind::Drive
+        || main_norm.stream().is_some()
+        || loaded_norm.stream().is_some()
+    {
+        return false;
+    }
+    let root = main_norm.root();
+    // `PathKind::Drive` guarantees `root` is strictly `X:\` (a real volume
+    // root, never a user-controlled subdirectory such as `C:\Users\eve`).
+    if !loaded_norm.root().eq_ignore_ascii_case(root) {
+        return false;
+    }
+    let main_lower = main_norm.as_str().to_ascii_lowercase();
+    let loaded_lower = loaded_norm.as_str().to_ascii_lowercase();
+    let windir_lower = if configured_windirs.is_empty() {
+        format!("{}windows", root.to_ascii_lowercase())
+    } else {
+        let Some(matched) = configured_windirs.iter().find(|w| {
+            w.kind() == PathKind::Drive
+                && w.stream().is_none()
+                && w.root().eq_ignore_ascii_case(root)
+                && w.directory().is_some_and(|d| d.eq_ignore_ascii_case(root))
+        }) else {
+            return false;
+        };
+        matched.as_str().to_ascii_lowercase()
+    };
+
+    let win_prefix = format!(r"{windir_lower}\");
+    let winsxs_prefix = format!(r"{windir_lower}\winsxs\");
+    let Some(main_under_win) = main_lower.strip_prefix(&win_prefix) else {
+        return false;
+    };
+    if main_under_win.is_empty() {
+        return false;
+    }
+    let Some(main_stem) = main_norm
+        .file_name()
+        .map(str::to_ascii_lowercase)
+        .and_then(|name| name.strip_suffix(".exe").map(str::to_owned))
+        .filter(|stem| !stem.is_empty())
     else {
         return false;
     };
-    let Some(store) = loaded
-        .strip_prefix(root)
-        .and_then(|rest| rest.strip_prefix(r"\windows\winsxs\"))
-    else {
+    let Some(store) = loaded_lower.strip_prefix(&winsxs_prefix) else {
         return false;
     };
     let mut parts = store.split('\\');
     let component = parts.next().unwrap_or_default();
     let inside: Vec<_> = parts.collect();
-    let Some(patched) = inside
-        .last()
-        .and_then(|name| name.strip_suffix("_hotpatch.exe"))
-    else {
+    if inside.len() != 2 {
+        return false;
+    }
+    let slot = inside[0];
+    let file = inside[1];
+    let slot_valid = !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit());
+    let Some(patched) = file.strip_suffix("_hotpatch.exe") else {
         return false;
     };
     component.contains(crate::profile::os_ids::HOTPATCH_COMPONENT)
-        && !inside.contains(&"..")
-        && main_name.strip_suffix(".exe") == Some(patched)
+        && slot_valid
+        && patched == main_stem
 }
 
 fn extract_decision(outcome: EngineOutcome) -> Option<Decision> {
@@ -2831,10 +2889,15 @@ mod tests {
             MAIN,
             &format!(r"{store}\conhost_hotpatch.exe")
         ));
+        assert!(is_os_hotpatch(
+            &format!(r"\\?\{MAIN}"),
+            &format!(r"\\?\{store}\conhost_hotpatch.exe")
+        ));
         for (main, loaded) in [
             (MAIN, format!(r"{store}\sshd_hotpatch.exe")),
             (MAIN, format!(r"{store}\conhost.exe")),
             (MAIN, format!(r"{store}\..\..\Temp\conhost_hotpatch.exe")),
+            (MAIN, format!(r"{store}\..\1\conhost_hotpatch.exe")),
             (MAIN, r"C:\Windows\Temp\conhost_hotpatch.exe".into()),
             (
                 MAIN,
@@ -2848,9 +2911,62 @@ mod tests {
                 r"C:\Apps\conhost.exe",
                 format!(r"{store}\conhost_hotpatch.exe"),
             ),
+            // User-writable subdirectory spoofing `\Windows\` must never suppress tamper alerts.
+            (
+                r"C:\Users\eve\Windows\app.exe",
+                format!(
+                    r"C:\Users\eve\Windows\WinSxS\amd64{}1\1\app_hotpatch.exe",
+                    crate::profile::os_ids::HOTPATCH_COMPONENT
+                ),
+            ),
+            (
+                r"C:/Users/eve/Windows/app.exe",
+                format!(
+                    r"C:/Users/eve/Windows/WinSxS/amd64{}1/1/app_hotpatch.exe",
+                    crate::profile::os_ids::HOTPATCH_COMPONENT
+                ),
+            ),
+            // UNC path must never match as an OS volume root.
+            (
+                r"\\attacker\share\Windows\app.exe",
+                format!(
+                    r"\\attacker\share\Windows\WinSxS\amd64{}1\1\app_hotpatch.exe",
+                    crate::profile::os_ids::HOTPATCH_COMPONENT
+                ),
+            ),
+            // Strict WinSxS hotpatch slot structure: missing slot, nested dir, non-numeric slot, or ADS.
+            (
+                MAIN,
+                format!(
+                    r"C:\Windows\WinSxS\amd64{}1\conhost_hotpatch.exe",
+                    crate::profile::os_ids::HOTPATCH_COMPONENT
+                ),
+            ),
+            (MAIN, format!(r"{store}\nested\conhost_hotpatch.exe")),
+            (
+                MAIN,
+                format!(
+                    r"C:\Windows\WinSxS\amd64{}1\slotA\conhost_hotpatch.exe",
+                    crate::profile::os_ids::HOTPATCH_COMPONENT
+                ),
+            ),
+            (MAIN, format!(r"{store}\conhost_hotpatch.exe:alt")),
         ] {
             assert!(!is_os_hotpatch(main, &loaded), "{main} {loaded}");
         }
+
+        // Configured %WINDIR% anchors hotpatches to the real OS volume.
+        let c_win = [normalize_path(r"C:\Windows")];
+        assert!(is_os_hotpatch_in(
+            MAIN,
+            &format!(r"{store}\conhost_hotpatch.exe"),
+            &c_win
+        ));
+        assert!(!is_os_hotpatch_in(
+            r"D:\Windows\System32\conhost.exe",
+            &(store.replace(r"C:\", r"D:\") + r"\conhost_hotpatch.exe"),
+            &c_win
+        ));
     }
 
     #[test]

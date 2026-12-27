@@ -2153,3 +2153,81 @@ fn a_tree_that_exits_is_forgotten() {
     e.tree_exited(key(100));
     assert!(!e.is_detected(key(100)));
 }
+
+#[test]
+fn extension_strips_ntfs_streams_and_non_verbatim_trailing_dots_and_spaces() {
+    for path in [
+        r"C:\Users\alice\Documents\budget.docx::$DATA",
+        r"C:\Users\alice\Documents\budget.DOCX::$data",
+        r"C:\Users\alice\Documents\budget.docx:alt:$DATA",
+        r"C:\Users\alice\Documents\budget.docx:alt",
+        r"\\?\C:\Users\alice\Documents\budget.docx::$DATA",
+        r"C:\Users\alice\Documents\budget.docx.",
+        r"C:\Users\alice\Documents\budget.docx . ",
+        r"C:\Users\alice\Documents\budget.docx . ::$DATA",
+    ] {
+        assert_eq!(extension(path).as_deref(), Some("docx"), "{path}");
+    }
+    assert_eq!(
+        extension(r"\\?\C:\Users\alice\Documents\budget.docx."),
+        None
+    );
+    assert_eq!(extension(r"C:\Users\alice\Documents\.gitignore"), None);
+    assert_eq!(extension(r"C:\"), None);
+
+    // In Mode::Restrict, NTFS ::$DATA and trailing-dot spellings of protected
+    // documents must still be blocked by controlled folder access.
+    let mut e = engine(Mode::Restrict);
+    let mut store = MemoryStore::default();
+    let bad = actor(51, r"C:\Temp\tool.exe");
+    for target in [
+        format!(r"{DOCS}\budget.docx::$DATA"),
+        format!(r"{DOCS}\budget.docx:stream"),
+        format!(r"{DOCS}\budget.docx."),
+        format!(r"{DOCS}\budget.docx   "),
+    ] {
+        let out = e.observe(&mut store, &clock(), &bad, &overwrite(&target, 7));
+        assert_eq!(out.verdict, Verdict::Block, "{target}");
+    }
+}
+
+#[test]
+fn canary_trip_marks_process_tree_detected_and_blocks_subsequent_writes_in_restrict() {
+    let mut e = engine(Mode::Restrict);
+    let mut store = MemoryStore::default();
+    let clk = clock();
+    let canary = e.canaries().plans().next().unwrap().path.clone();
+    let first = child(61, 60, r"C:\Temp\dropper.exe");
+
+    let trip = e.observe(&mut store, &clk, &first, &overwrite(&canary, 1));
+    assert_eq!(trip.verdict, Verdict::Block);
+    assert!(matches!(
+        trip.detection.map(|d| d.kind),
+        Some(DetectionKind::Canary { .. })
+    ));
+    assert!(e.is_detected(key(60)));
+
+    // Any subsequent write by a sibling in the same tree (even outside
+    // protected folders) must be blocked immediately.
+    let sibling = child(62, 60, r"C:\Temp\worker.exe");
+    let later_write = e.observe(
+        &mut store,
+        &clk,
+        &sibling,
+        &write_new(r"C:\Temp\unprotected.bin", vec![1, 2, 3]),
+    );
+    assert_eq!(later_write.verdict, Verdict::Block);
+    let later_read = e.observe(
+        &mut store,
+        &clk,
+        &sibling,
+        &read(r"C:\Temp\unprotected.bin"),
+    );
+    assert_eq!(later_read.verdict, Verdict::Allow);
+
+    // Detect mode reports the canary without blocking subsequent writes.
+    let mut det = engine(Mode::Detect);
+    let det_trip = det.observe(&mut store, &clk, &first, &delete(&canary));
+    assert_eq!(det_trip.verdict, Verdict::Log);
+    assert!(!det.is_detected(key(60)));
+}

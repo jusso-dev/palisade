@@ -271,8 +271,18 @@ pub(crate) fn parent_dir(path: &str) -> &str {
 
 /// The extension of a file name, lowercase, without the dot. `None` when the
 /// name has no dot, or only a leading one.
+///
+/// Normalises the path first so NTFS stream specifiers (such as `::$DATA` or
+/// `:alt`) and non-verbatim trailing dots/spaces cannot hide a protected
+/// extension.
 pub(crate) fn extension(path: &str) -> Option<String> {
-    let name = file_name(path);
+    let norm = palisade_core::path::normalize(path);
+    let name = norm.file_name()?;
+    let name = if path.starts_with(r"\\?\") {
+        name
+    } else {
+        name.trim_end_matches(['.', ' '])
+    };
     let dot = name.rfind('.')?;
     (dot > 0 && dot + 1 < name.len()).then(|| name[dot + 1..].to_lowercase())
 }

@@ -479,23 +479,28 @@ impl crate::comms::inventory::InventorySource for InventoryFiles {
                         listing.suppressed_os_vendor_count.saturating_add(1);
                     continue;
                 }
-                if let Some(id) = e.current_identity()
-                    && let Some(sha256) = id.sha256.as_deref().and_then(|s| s.parse().ok())
-                {
-                    let authenticode_sha256 = id
-                        .authenticode_sha256
-                        .as_deref()
-                        .and_then(|s| s.parse().ok());
-                    listing
-                        .identified
-                        .push(crate::comms::inventory::SnapshotItem {
-                            path: e.path.clone(),
-                            sha256,
-                            authenticode_sha256,
-                            size: id.size,
-                            fixed_volume: e.fixed_volume,
-                            user_writable: e.user_writable_location,
-                        });
+                if let Some(id) = e.current_identity() {
+                    if !id.has_executable_content() && id.executable_content == Some(false) {
+                        continue;
+                    }
+                    if let Some(sha256) = id.sha256.as_deref().and_then(|s| s.parse().ok()) {
+                        let authenticode_sha256 = id
+                            .authenticode_sha256
+                            .as_deref()
+                            .and_then(|s| s.parse().ok());
+                        listing
+                            .identified
+                            .push(crate::comms::inventory::SnapshotItem {
+                                path: e.path.clone(),
+                                sha256,
+                                authenticode_sha256,
+                                size: id.size,
+                                fixed_volume: e.fixed_volume,
+                                user_writable: e.user_writable_location,
+                            });
+                    } else {
+                        listing.present_unidentified.push(e.path.clone());
+                    }
                 } else {
                     // Present on disk (or unreadable/stale), not confirmed deleted:
                     // keep it out of removal tombstones until absence is confirmed.
@@ -771,5 +776,39 @@ mod tests {
                 .is_err()
         );
         assert_eq!(normalize_for_test(plain), normalize_for_test(verbatim));
+    }
+
+    #[test]
+    fn snapshot_excludes_confirmed_non_executable_entries() {
+        use crate::comms::inventory::InventorySource as _;
+        use crate::inventory::entry::StreamSummary;
+
+        let store = Arc::new(Mutex::new(MemoryStore::default()));
+        {
+            let mut s = store.lock().unwrap();
+            s.put(entry(1, r"C:\Apps\tool.exe", &sha(1), true)).unwrap();
+            s.put(entry(2, r"C:\Users\alice\secret.docx", &sha(2), false))
+                .unwrap();
+            let mut ads_exec = entry(3, r"C:\Users\alice\notes.txt", &sha(3), false);
+            ads_exec
+                .identity
+                .as_mut()
+                .unwrap()
+                .alternate_streams
+                .push(StreamSummary {
+                    name: "hidden.exe".into(),
+                    size: 512,
+                    executable_content: Some(true),
+                });
+            s.put(ads_exec).unwrap();
+        }
+        let files = InventoryFiles::new(store);
+        let listing = files.snapshot().unwrap();
+        let paths: Vec<&str> = listing.identified.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![r"C:\Apps\tool.exe", r"C:\Users\alice\notes.txt"]
+        );
+        assert!(listing.present_unidentified.is_empty());
     }
 }
