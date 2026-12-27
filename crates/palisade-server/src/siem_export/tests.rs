@@ -1961,24 +1961,52 @@ async fn destinations_route_lists_metrics() {
         super::destination::DestinationKind::HttpEventCollector,
         m,
     );
-    let token = bearer(&state, state.root_tenant_id, &["integration.view"]);
     let app = app(&state);
+
+    // Root-tenant principal with only `integration.view` (no `instance.settings_view`)
+    // must NOT see instance-wide (`tenant_id == None`) destinations.
+    let view_only_token = bearer(&state, state.root_tenant_id, &["integration.view"]);
     let (st, _, body) = call(
         &app,
         "GET",
         "/api/v1/siem/destinations",
-        &token,
+        &view_only_token,
         None,
         false,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let b = js(&body);
+    assert_eq!(
+        b["total"], 0,
+        "instance-wide destination must require instance.settings_view: {b}"
+    );
+
+    // Root-tenant principal with both `integration.view` and `instance.settings_view`
+    // sees instance-wide destinations.
+    let root_instance_token = bearer(
+        &state,
+        state.root_tenant_id,
+        &["integration.view", "instance.settings_view"],
+    );
+    let (st, _, body) = call(
+        &app,
+        "GET",
+        "/api/v1/siem/destinations",
+        &root_instance_token,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let b = js(&body);
+    assert_eq!(b["total"], 1);
     assert_eq!(b["items"][0]["kind"], "http_event_collector");
     assert_eq!(b["items"][0]["sent"], 3);
     assert!(b["items"][0].get("backlog").is_some());
 
-    // Child tenants must not see instance-wide (root) or sibling destinations.
+    // Child tenants must not see instance-wide (root) or sibling destinations,
+    // even if their token carries `instance.settings_view`.
     let child_id = state.next_id();
     let child = state
         .tenants
@@ -2000,7 +2028,11 @@ async fn destinations_route_lists_metrics() {
         super::destination::DestinationKind::HttpEventCollector,
         m_child,
     );
-    let child_tok = bearer(&state, child_id, &["integration.view"]);
+    let child_tok = bearer(
+        &state,
+        child_id,
+        &["integration.view", "instance.settings_view"],
+    );
     let (st, _, body) = call(
         &app,
         "GET",

@@ -1091,7 +1091,7 @@ async fn http_publish_browse_install_and_logs() {
         &app,
         "POST",
         "/api/v1/self-service/alternatives",
-        &user,
+        &bob_auth,
         Some(json!({ "viewer": bob, "category": "Productivity" })),
     )
     .await;
@@ -1105,8 +1105,8 @@ async fn http_publish_browse_install_and_logs() {
         &app,
         "POST",
         "/api/v1/self-service/requests",
-        &user,
-        Some(json!({ "user_id": "bob", "app_name": "Diagram tool", "reason": "work" })),
+        &bob_auth,
+        Some(json!({ "user_id": bob_id, "app_name": "Diagram tool", "reason": "work" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
@@ -1906,4 +1906,159 @@ async fn http_install_result_and_uninstall_enforce_grants_and_user_binding() {
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["used"], 0);
+}
+
+#[tokio::test]
+async fn viewer_user_id_is_enforced_across_browse_alternatives_entitlements_and_requests() {
+    let state = MgmtState::for_tests();
+    let app = app(&state);
+    let admin = token(
+        &state,
+        &["catalogue.view", "catalogue.manage", "catalogue.install"],
+    );
+    let (alice_id, alice_auth) = token_with_id(&state, &["catalogue.install"]);
+    let (bob_id, bob_auth) = token_with_id(&state, &["catalogue.install"]);
+
+    let mut restricted = item("alice-only", "Productivity");
+    restricted.offline_allowed = true;
+    restricted.visibility = Visibility {
+        everyone: false,
+        user_groups: vec!["finance".to_owned()],
+        ..Visibility::default()
+    };
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/items",
+        &admin,
+        Some(serde_json::to_value(restricted).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    let mut alice_v = viewer("dev-a", &alice_id);
+    alice_v.user_groups = vec!["finance".to_owned()];
+    let alice_viewer = serde_json::to_value(alice_v).unwrap();
+    let bob_viewer = serde_json::to_value(viewer("dev-b", &bob_id)).unwrap();
+
+    // 1. Bob cannot spoof Alice's viewer.user_id on browse, alternatives, entitlements, or requests.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/browse",
+        &bob_auth,
+        Some(alice_viewer.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "browse spoof: {v}");
+
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/alternatives",
+        &bob_auth,
+        Some(json!({ "viewer": alice_viewer, "category": "Productivity" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "alternatives spoof: {v}");
+
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/entitlements",
+        &bob_auth,
+        Some(json!({ "viewer": alice_viewer, "valid_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "entitlements spoof: {v}");
+
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/requests",
+        &bob_auth,
+        Some(json!({ "user_id": alice_id, "app_name": "Spoofed App", "reason": "test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "requests spoof: {v}");
+
+    // 2. Alice acting for herself succeeds on all four endpoints.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/browse",
+        &alice_auth,
+        Some(alice_viewer.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 1);
+
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/alternatives",
+        &alice_auth,
+        Some(json!({ "viewer": alice_viewer, "category": "Productivity" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["alternatives"].as_array().unwrap().len(), 1);
+
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/entitlements",
+        &alice_auth,
+        Some(json!({ "viewer": alice_viewer, "valid_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["entitlements"].as_array().unwrap().len(), 1);
+
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/requests",
+        &alice_auth,
+        Some(json!({ "user_id": alice_id, "app_name": "Own App", "reason": "work" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(v["requested_by"], alice_id);
+
+    // 3. Bob acting for himself sees empty restricted items/entitlements.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/entitlements",
+        &bob_auth,
+        Some(json!({ "viewer": bob_viewer, "valid_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["entitlements"].as_array().unwrap().is_empty());
+
+    // 4. Admin with `catalogue.manage` may override viewer/user_id on Alice's behalf.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/entitlements",
+        &admin,
+        Some(json!({ "viewer": alice_viewer, "valid_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["entitlements"].as_array().unwrap().len(), 1);
+
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/requests",
+        &admin,
+        Some(json!({ "user_id": alice_id, "app_name": "Admin Behalf App", "reason": "ticket" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(v["requested_by"], alice_id);
 }

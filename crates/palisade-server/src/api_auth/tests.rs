@@ -2135,6 +2135,190 @@ async fn rotate_enforces_grant_ceiling_across_child_and_descendant_bindings_and_
 }
 
 #[tokio::test]
+async fn enable_enforces_step_up_grant_ceiling_and_binding_reach() {
+    let h = Harness::new();
+    let child = h.child("acme");
+    let root_admin = h.user("root-admin", "Super Admin");
+    let root_sess = h.login("root-admin").await;
+
+    // Create a root-scoped policy:full client and a child-scoped policy.view client.
+    let (st1, own_client) = h
+        .call(
+            "POST",
+            "/api/v1/api-clients",
+            &root_sess,
+            None,
+            json!({
+                "name": "enable-own-policy-full",
+                "aup_accepted": true,
+                "expires_in_days": 30,
+                "bindings": [{
+                    "tenant_id": h.root,
+                    "scope_kind": "tenant_only",
+                    "scopes": ["policy:full"],
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(st1, StatusCode::CREATED, "{own_client}");
+    let own_client_id = own_client["id"].as_str().unwrap().to_owned();
+
+    let (st2, child_client) = h
+        .call(
+            "POST",
+            "/api/v1/api-clients",
+            &root_sess,
+            None,
+            json!({
+                "name": "enable-child-reader",
+                "aup_accepted": true,
+                "expires_in_days": 30,
+                "bindings": [{
+                    "tenant_id": child,
+                    "scope_kind": "tenant_only",
+                    "scopes": ["policy.view"],
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(st2, StatusCode::CREATED, "{child_client}");
+    let child_client_id = child_client["id"].as_str().unwrap().to_owned();
+
+    // Disable both clients.
+    for id in [&own_client_id, &child_client_id] {
+        let (st, body) = h
+            .call(
+                "POST",
+                &format!("/api/v1/api-clients/{id}/actions/disable"),
+                &root_sess,
+                None,
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "disable {id}: {body}");
+        assert_eq!(body["disabled"], true);
+    }
+
+    // 1. Step-up freshness is enforced on `actions/enable`: advancing past the
+    //    step-up window causes `enable` to fail with 403 step-up required.
+    h.advance(crate::mgmt::auth::DEFAULT_STEP_UP_WINDOW_SECS + 10);
+    let (st_stale, body_stale) = h
+        .call(
+            "POST",
+            &format!("/api/v1/api-clients/{own_client_id}/actions/enable"),
+            &root_sess,
+            None,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st_stale, StatusCode::FORBIDDEN, "{body_stale}");
+    assert!(
+        h.state
+            .api_auth
+            .get_client(&own_client_id)
+            .unwrap()
+            .disabled,
+        "client must remain disabled when step-up fails"
+    );
+
+    // Re-authenticate step-up for root_admin, then verify enabling succeeds when
+    // root_admin still holds the client's permissions.
+    let (st_su, body_su) = h
+        .call(
+            "POST",
+            "/api/v1/auth/step-up",
+            &root_sess,
+            None,
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(st_su, StatusCode::OK, "{body_su}");
+    let (st_ok, body_ok) = h
+        .call(
+            "POST",
+            &format!("/api/v1/api-clients/{own_client_id}/actions/enable"),
+            &root_sess,
+            None,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st_ok, StatusCode::OK, "{body_ok}");
+    assert_eq!(body_ok["disabled"], false);
+
+    // Disable own_client again for downgraded-owner check.
+    let (st_dis, _) = h
+        .call(
+            "POST",
+            &format!("/api/v1/api-clients/{own_client_id}/actions/disable"),
+            &root_sess,
+            None,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st_dis, StatusCode::OK);
+
+    // 2. Lower-privileged operator with `api_client.manage_any` + `tenant.impersonate` +
+    //    `policy.view` on `root` (TenantOnly) cannot enable a child-bound client
+    //    or a stronger client.
+    let op = h.bare_user("enable-op");
+    let op_role = h.role(
+        "Enable Operator",
+        &[
+            "api_client.manage_own",
+            "api_client.manage_any",
+            "tenant.impersonate",
+            "policy.view",
+        ],
+    );
+    h.bind(&op, &op_role, &[]);
+    let op_sess = h.login("enable-op").await;
+    for target_id in [&own_client_id, &child_client_id] {
+        let (st, body) = h
+            .call(
+                "POST",
+                &format!("/api/v1/api-clients/{target_id}/actions/enable"),
+                &op_sess,
+                None,
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "enable {target_id}: {body}");
+        assert!(
+            h.state.api_auth.get_client(target_id).unwrap().disabled,
+            "{target_id} must remain disabled"
+        );
+    }
+
+    // 3. Downgraded owner cannot re-enable their own stronger disabled client.
+    for b in h.state.rbac.bindings_for_principal(&root_admin) {
+        h.state.rbac.revoke_binding(&b.id);
+    }
+    let downgraded_role = h.role(
+        "Downgraded Enable Owner",
+        &["api_client.manage_own", "policy.view"],
+    );
+    h.bind(&root_admin, &downgraded_role, &[]);
+    let (st_down, body_down) = h
+        .call(
+            "POST",
+            &format!("/api/v1/api-clients/{own_client_id}/actions/enable"),
+            &root_sess,
+            None,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st_down, StatusCode::FORBIDDEN, "{body_down}");
+    assert!(
+        h.state
+            .api_auth
+            .get_client(&own_client_id)
+            .unwrap()
+            .disabled,
+        "downgraded owner must not revive stronger disabled client"
+    );
+}
+
+#[tokio::test]
 async fn client_create_canonicalizes_tenant_slug_to_uuid() {
     let h = Harness::new();
     let child_id = h.child("acme");

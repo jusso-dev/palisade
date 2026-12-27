@@ -494,6 +494,63 @@ async fn the_admin_allowlist_opens_specific_cidrs_and_hosts() {
     assert!(p.validate_url("https://10.0.0.1/", false).is_err());
 }
 
+#[tokio::test]
+async fn allowlists_never_permit_link_local_or_cloud_metadata() {
+    let always_blocked = [
+        "169.254.169.254",
+        "169.254.170.2",
+        "169.254.0.42",
+        "100.100.100.200",
+        "fe80::1",
+        "fd00:ec2::254",
+        "::ffff:169.254.169.254",
+        "::ffff:100.100.100.200",
+        "::169.254.169.254",
+        "::ffff:0:169.254.169.254",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::a9fe:a9fe",
+        "64:ff9b::6464:64c8",
+        "2002:a9fe:a9fe::1",
+        "2002:6464:64c8::1",
+    ];
+    let policy = SsrfPolicy {
+        allow_cidrs: vec![
+            "0.0.0.0/0".into(),
+            "::/0".into(),
+            "169.254.0.0/16".into(),
+            "100.64.0.0/10".into(),
+            "fe80::/10".into(),
+            "fd00::/8".into(),
+        ],
+        allow_hosts: std::iter::once("meta.corp.internal".to_owned())
+            .chain(always_blocked.iter().map(|ip| (*ip).to_owned()))
+            .collect(),
+    };
+    for ip in always_blocked {
+        let parsed: IpAddr = ip.parse().unwrap();
+        assert!(is_always_blocked_ip(parsed), "{ip}");
+        assert!(
+            !policy.ip_allowed("meta.corp.internal", parsed),
+            "allow_hosts/allow_cidrs must not allow {ip}"
+        );
+        let r = MapResolver::with(&[("meta.corp.internal", ip)]);
+        let err = policy
+            .check("https://meta.corp.internal/hook", false, &r)
+            .await
+            .unwrap_err();
+        assert!(!err.retryable, "{ip}: {err:?}");
+        let literal_url = if ip.contains(':') {
+            format!("https://[{ip}]/hook")
+        } else {
+            format!("https://{ip}/hook")
+        };
+        assert!(
+            policy.validate_url(&literal_url, false).is_err(),
+            "literal {literal_url} must be refused even when allowlisted"
+        );
+    }
+}
+
 #[test]
 fn redirects_are_revalidated() {
     let p = SsrfPolicy::default();
@@ -1774,4 +1831,50 @@ fn memory_delivery_store_enforces_hard_cap_even_when_all_pending() {
     assert!(store.get("tenant-b", "b-6").is_none());
     assert!(store.get("tenant-b", "b-7").is_some());
     assert!(store.get("tenant-a", "a-0").is_some());
+}
+
+#[test]
+fn oauth_token_cache_prunes_expired_entries_and_enforces_hard_cap() {
+    let f = fixture(200);
+    let tok = crate::secret::Secret::new("tok-value".to_owned());
+
+    // Seed expired entries, then insert a fresh entry: expired ones are pruned.
+    for i in 0..10 {
+        f.svc.cache_oauth_token(
+            &format!("exp-{i}"),
+            format!("exp-{i}#1"),
+            &tok,
+            NOW,
+            NOW + 30,
+        );
+    }
+    assert_eq!(f.svc.cached_token_count(), 10);
+    f.svc
+        .cache_oauth_token("fresh", "fresh#1".to_owned(), &tok, NOW + 60, NOW + 300);
+    assert_eq!(f.svc.cached_token_count(), 1);
+    assert!(f.svc.has_cached_token("fresh#1"));
+
+    // Explicit purge drops entries once they pass expiry.
+    f.svc.purge(NOW + 300);
+    assert_eq!(f.svc.cached_token_count(), 0);
+
+    // Inserting past MAX_CACHED_TOKENS enforces the hard cap by evicting the
+    // soonest-to-expire entries.
+    for i in 0..(MAX_CACHED_TOKENS + 16) {
+        let id = format!("hook-{i}");
+        let exp = NOW + 1_000 + i64::try_from(i).unwrap();
+        f.svc
+            .cache_oauth_token(&id, format!("{id}#1"), &tok, NOW, exp);
+    }
+    assert_eq!(f.svc.cached_token_count(), MAX_CACHED_TOKENS);
+    for i in 0..16 {
+        assert!(
+            !f.svc.has_cached_token(&format!("hook-{i}#1")),
+            "soonest-to-expire hook-{i} should have been evicted"
+        );
+    }
+    assert!(
+        f.svc
+            .has_cached_token(&format!("hook-{}#1", MAX_CACHED_TOKENS + 15))
+    );
 }

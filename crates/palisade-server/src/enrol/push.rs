@@ -1,5 +1,6 @@
 //! Certificate-scoped nudge stream. Payloads are fetched on authenticated routes.
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     body::Bytes,
@@ -20,6 +21,10 @@ use tonic::{Request, Response, Status, metadata::MetadataValue};
 
 use super::EnrolService;
 use crate::http::{ClientCert, Peer};
+
+/// How often an idle push stream re-checks enrolment/revocation state so
+/// streams belonging to revoked devices close promptly even without broadcasts.
+const REVOCATION_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub(super) struct Service(pub Arc<EnrolService>);
@@ -144,12 +149,34 @@ impl AgentService for Service {
         &self,
         request: Request<Subscribe>,
     ) -> Result<Response<Self::StreamPushStream>, Status> {
+        self.stream_push_with_recheck(request, REVOCATION_RECHECK_INTERVAL)
+            .await
+    }
+}
+
+impl Service {
+    async fn stream_push_with_recheck(
+        &self,
+        request: Request<Subscribe>,
+        recheck_interval: Duration,
+    ) -> Result<Response<<Self as AgentService>::StreamPushStream>, Status> {
         let svc = Arc::clone(&self.0);
         let cert = request.extensions().get::<ClientCert>().cloned();
         let mut device = svc
             .device(cert.as_ref())
             .await
             .map_err(|e| grpc_refusal(e, Status::unauthenticated("device certificate required")))?;
+        let requested = request.into_inner();
+        if !matches!(requested.bundle_sha256.len(), 0 | 32) {
+            return Err(Status::invalid_argument("bundle hash must be SHA-256"));
+        }
+        // The device counts as `online` while this task holds the stream (#239).
+        // Claim the per-device slot before subscribing so excess streams cannot
+        // allocate broadcast receivers or tasks.
+        let connected = svc
+            .push_streams
+            .open(device.device)
+            .ok_or_else(|| Status::resource_exhausted("too many active push streams for device"))?;
         let mut publications = match svc.policy_store() {
             super::DeviceStore::Postgres(_) => svc.policy_nudges.subscribe(),
             super::DeviceStore::Local(store) => store
@@ -157,10 +184,6 @@ impl AgentService for Service {
                 .ok_or_else(|| Status::unavailable("store does not support subscriptions"))?,
         };
         let mut commands = svc.command_nudges.subscribe();
-        let requested = request.into_inner();
-        if !matches!(requested.bundle_sha256.len(), 0 | 32) {
-            return Err(Status::invalid_argument("bundle hash must be SHA-256"));
-        }
         let (tx, rx) = mpsc::channel(1);
         // Subscribe before reading the current publication so a concurrent publish
         // is either visible here or already queued in the broadcast receiver.
@@ -175,13 +198,25 @@ impl AgentService for Service {
                 kind: Kind::PolicyAvailable as i32,
             }));
         }
-        // The device counts as `online` while this task holds the stream (#239).
-        let connected = svc.push_streams.open(device.device);
         tokio::spawn(async move {
             let _connected = connected;
+            let mut recheck = tokio::time::interval_at(
+                tokio::time::Instant::now() + recheck_interval,
+                recheck_interval,
+            );
+            recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let kind = tokio::select! {
                     () = tx.closed() => return,
+                    _ = recheck.tick() => {
+                        match svc.device(cert.as_ref()).await {
+                            Ok(d) if d.tenant == device.tenant => {
+                                device.group = d.group;
+                                continue;
+                            }
+                            _ => return,
+                        }
+                    }
                     change = publications.recv() => match change {
                         Ok((tenant, id)) if tenant == device.tenant && (id == device.group || id == device.device.0) => Kind::PolicyAvailable,
                         Err(broadcast::error::RecvError::Lagged(_)) => Kind::PolicyAvailable,
@@ -206,9 +241,6 @@ impl AgentService for Service {
         });
         Ok(Response::new(ReceiverStream::new(rx)))
     }
-}
-
-impl Service {
     async fn receipt<T: serde::de::DeserializeOwned>(
         reply: axum::response::Response,
         limit: usize,
@@ -255,8 +287,12 @@ impl Service {
             .map_err(|e| grpc_refusal(e, Status::unauthenticated("device certificate required")))?;
         let clear = match request.into_inner().body {
             Some(upload_batch::Body::CanonicalJson(bytes)) if bytes.len() <= limit => bytes,
-            Some(upload_batch::Body::ZstdJson(bytes)) => comms::compression::decode(&bytes, limit)
-                .map_err(|_| Status::invalid_argument("invalid bounded zstd upload"))?,
+            Some(upload_batch::Body::ZstdJson(bytes)) => {
+                tokio::task::spawn_blocking(move || comms::compression::decode(&bytes, limit))
+                    .await
+                    .map_err(|_| Status::internal("upload decompression task failed"))?
+                    .map_err(|_| Status::invalid_argument("invalid bounded zstd upload"))?
+            }
             Some(_) => return Err(Status::resource_exhausted("upload too large")),
             None => return Err(Status::invalid_argument("upload body required")),
         };
@@ -306,5 +342,217 @@ fn grpc_refusal(refusal: super::Refusal, denied: Status) -> Status {
     match refusal {
         super::Refusal::Unavailable => Status::unavailable("enrolment store unavailable"),
         _ => denied,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use palisade_proto::events::{DnsName, HostId, TenantId, Timestamp, Uuid7};
+    use palisade_proto::pki::FixedClock;
+    use palisade_proto::pki::leaf_key::LeafKey;
+    use tokio_stream::StreamExt;
+
+    use super::*;
+    use crate::enrol::authority::Authority;
+    use crate::enrol::connectivity::MAX_STREAMS_PER_DEVICE;
+    use crate::enrol::repo::MemoryRepository;
+    use crate::enrol::store::{DeviceRecord, EnrolStore as _, MemoryStore};
+    use crate::enrol::{EnrolSettings, code};
+
+    struct PushFixture {
+        svc: Service,
+        enrol: Arc<EnrolService>,
+        tenant: TenantId,
+        device: HostId,
+        cert: ClientCert,
+    }
+
+    fn push_fixture() -> PushFixture {
+        let now = Timestamp::from_str("2026-11-29T00:00:00.000000Z").unwrap();
+        let tenant = TenantId(Uuid7::from_str("019a0000-0000-7000-8000-0000000000aa").unwrap());
+        let group = Uuid7::from_str("019a0000-0000-7000-8000-0000000000bb").unwrap();
+        let device = HostId(Uuid7::from_str("019a0000-0000-7000-8000-0000000000cc").unwrap());
+        let dev =
+            Authority::generate(now, &[DnsName::from_str("server.example.test").unwrap()]).unwrap();
+        let (leaf_key, _) = LeafKey::generate().unwrap();
+        let issued = dev
+            .authority
+            .issue_device(leaf_key.public_key(), device, tenant, now, 30)
+            .unwrap();
+        let store = Arc::new(MemoryStore::default());
+        store.add_device(DeviceRecord {
+            device,
+            tenant,
+            group,
+            key_sha256: leaf_key.public_key().spki_sha256(),
+            serial: issued.serial().to_vec(),
+            key_protection: comms::KeyProtection::Software,
+            hostname: "ws-push-test".to_owned(),
+            vdi_clone: false,
+            template_id: None,
+            enrolled_at: now,
+            last_seen: None,
+            revoked: false,
+            quarantined: false,
+            duplicate_suspected: false,
+            smbios_uuid: None,
+            macs: Vec::new(),
+            last_ip: None,
+            cert_expires_at: None,
+            stale_at: None,
+            replaced_by: None,
+        });
+        let enrol = EnrolService::new(
+            store,
+            Arc::new(MemoryRepository::default()),
+            Arc::new(dev.authority),
+            code::Pepper::new(&[7u8; 32]),
+            Arc::new(FixedClock(now)),
+            EnrolSettings::default(),
+        );
+        let cert = ClientCert(Arc::from(issued.der().to_vec()));
+        PushFixture {
+            svc: Service(Arc::clone(&enrol)),
+            enrol,
+            tenant,
+            device,
+            cert,
+        }
+    }
+
+    fn authed_request<T>(msg: T, cert: &ClientCert) -> Request<T> {
+        let mut req = Request::new(msg);
+        req.extensions_mut().insert(cert.clone());
+        req
+    }
+
+    #[tokio::test]
+    async fn batch_offloads_zstd_decompression_and_enforces_bounds() {
+        let f = push_fixture();
+        let payload = format!("{{\"events\":[{}]}}", "\"ok\",".repeat(300));
+        let encoded =
+            comms::compression::encode(payload.as_bytes(), comms::ingest::MAX_EVENTS_BODY).unwrap();
+
+        let req = authed_request(
+            UploadBatch {
+                body: Some(upload_batch::Body::ZstdJson(encoded)),
+            },
+            &f.cert,
+        );
+        let (_, clear) = f
+            .svc
+            .batch(req, comms::ingest::MAX_EVENTS_BODY)
+            .await
+            .unwrap();
+        assert_eq!(clear.as_ref(), payload.as_bytes());
+
+        // Invalid zstd bytes fail cleanly as InvalidArgument.
+        let bad_req = authed_request(
+            UploadBatch {
+                body: Some(upload_batch::Body::ZstdJson(b"not-valid-zstd".to_vec())),
+            },
+            &f.cert,
+        );
+        let err = f
+            .svc
+            .batch(bad_req, comms::ingest::MAX_EVENTS_BODY)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // Decoded payload exceeding `limit` is refused.
+        let big = vec![b'a'; 1024];
+        let big_zstd = comms::compression::encode(&big, 2048).unwrap();
+        let over_req = authed_request(
+            UploadBatch {
+                body: Some(upload_batch::Body::ZstdJson(big_zstd)),
+            },
+            &f.cert,
+        );
+        let err = f.svc.batch(over_req, 128).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn stream_push_caps_concurrent_streams_per_device() {
+        let f = push_fixture();
+        let mut streams = Vec::new();
+        for _ in 0..MAX_STREAMS_PER_DEVICE {
+            let req = authed_request(
+                Subscribe {
+                    policy_version: None,
+                    bundle_sha256: Vec::new(),
+                },
+                &f.cert,
+            );
+            streams.push(f.svc.stream_push(req).await.unwrap().into_inner());
+        }
+        assert!(f.enrol.push_streams.connected(f.device));
+
+        // Opening one more stream beyond MAX_STREAMS_PER_DEVICE fails with ResourceExhausted.
+        let extra = authed_request(
+            Subscribe {
+                policy_version: None,
+                bundle_sha256: Vec::new(),
+            },
+            &f.cert,
+        );
+        let err = f.svc.stream_push(extra).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+        // Dropping one stream frees the slot for a new connection.
+        streams.pop();
+        tokio::task::yield_now().await;
+        // Wait briefly for the spawned stream task to observe `tx.closed()` and drop its guard.
+        for _ in 0..20 {
+            let req = authed_request(
+                Subscribe {
+                    policy_version: None,
+                    bundle_sha256: Vec::new(),
+                },
+                &f.cert,
+            );
+            if let Ok(resp) = f.svc.stream_push(req).await {
+                streams.push(resp.into_inner());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(streams.len(), MAX_STREAMS_PER_DEVICE as usize);
+        drop(streams);
+    }
+
+    #[tokio::test]
+    async fn idle_stream_push_terminates_promptly_after_device_revocation() {
+        let f = push_fixture();
+        let req = authed_request(
+            Subscribe {
+                policy_version: None,
+                bundle_sha256: Vec::new(),
+            },
+            &f.cert,
+        );
+        let mut stream = f
+            .svc
+            .stream_push_with_recheck(req, Duration::from_millis(15))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(f.enrol.push_streams.connected(f.device));
+
+        // Revoke the device with NO policy or command broadcasts fired.
+        assert!(f.enrol.revoke_device(f.tenant, f.device).await.unwrap());
+
+        // The idle stream must close on the next periodic re-check tick.
+        let next = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("revoked idle stream must terminate promptly");
+        assert!(next.is_none(), "expected stream EOF after revocation");
+        assert!(
+            !f.enrol.push_streams.connected(f.device),
+            "device must no longer count as connected once stream closes"
+        );
     }
 }

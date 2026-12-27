@@ -1262,21 +1262,35 @@ async fn set_disabled(
     id: String,
     disabled: bool,
 ) -> Response {
-    let p = match authorize_request(
-        &state,
-        &headers,
-        &Method::POST,
-        perm("api_client.manage_own"),
-        None,
-    )
-    .await
-    {
+    let access = if disabled {
+        perm("api_client.manage_own")
+    } else {
+        perm_step_up("api_client.manage_own")
+    };
+    let p = match authorize_request(&state, &headers, &Method::POST, access, None).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
-    if let Err(r) = client_in_scope(&state, &p, &id, true) {
-        return *r;
+    let client = match client_in_scope(&state, &p, &id, true) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !disabled {
+        // Re-enabling revives existing client secrets, so every caller
+        // (including a downgraded owner) is held to the full grant ceiling and
+        // per-target binding reach across ALL of the client's bindings.
+        let held = client_all_binding_permissions(&state, &client);
+        let over = grant_ceiling_violations(held, p.permissions);
+        if !over.is_empty() {
+            return store_error(&ApiAuthError::Forbidden(
+                over.into_iter().map(str::to_owned).collect(),
+            ));
+        }
+        if let Err(r) = check_binding_reach(&state, &p, &client.bindings) {
+            return *r;
+        }
     }
+    let was_disabled = client.disabled;
     let c = match state
         .api_auth
         .set_client_disabled(&id, disabled, state.now_secs())
@@ -1300,6 +1314,11 @@ async fn set_disabled(
     )
     .await
     {
+        if !disabled && was_disabled {
+            let _ = state
+                .api_auth
+                .set_client_disabled(&id, true, state.now_secs());
+        }
         return *r;
     }
     axum::Json(client_view(&c, state.now_secs())).into_response()

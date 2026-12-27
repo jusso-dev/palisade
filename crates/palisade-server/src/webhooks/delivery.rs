@@ -87,6 +87,27 @@ pub const MAX_STORED_DELIVERIES: usize = 50_000;
 pub const USER_AGENT: &str = concat!("palisade-webhooks/", env!("CARGO_PKG_VERSION"));
 /// Refresh OAuth2 tokens this long before they expire.
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
+/// Maximum number of cached OAuth2 access tokens retained in memory.
+pub const MAX_CACHED_TOKENS: usize = 4_096;
+
+/// HTTP/1.1 transport and framing headers owned by [`HyperWebhookTransport`].
+const RESERVED_WEBHOOK_TRANSPORT_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "proxy-authorization",
+    "keep-alive",
+];
+
+fn is_reserved_webhook_transport_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    RESERVED_WEBHOOK_TRANSPORT_HEADERS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(trimmed))
+}
 
 /// An event offered to the subscriptions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,6 +641,17 @@ impl HyperWebhookTransport {
     }
 
     async fn exchange(&self, req: OutboundRequest) -> Result<OutboundResponse, TransportError> {
+        for (k, _) in &req.headers {
+            if is_reserved_webhook_transport_header(k) {
+                return Err(TransportError {
+                    message: format!(
+                        "reserved HTTP transport header `{}` is not allowed",
+                        k.trim()
+                    ),
+                    retryable: false,
+                });
+            }
+        }
         let retry = |m: String| TransportError {
             message: m,
             retryable: true,
@@ -1244,11 +1276,17 @@ impl WebhookService {
             });
         };
         let key = format!("{}#{}", hook.id, hook.revision);
-        if let Ok(g) = self.tokens.lock()
-            && let Some((tok, exp)) = g.get(&key)
-            && *exp > now
         {
-            return Ok(Secret::new(tok.expose().clone()));
+            let mut g = self
+                .tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((tok, exp)) = g.get(&key) {
+                if *exp > now {
+                    return Ok(Secret::new(tok.expose().clone()));
+                }
+                g.remove(&key);
+            }
         }
         let ssrf = |e: SsrfError| TransportError {
             message: format!("OAuth2 token endpoint: {}", e.message),
@@ -1314,17 +1352,65 @@ impl WebhookService {
         }
         let lifetime = parsed.expires_in.unwrap_or(300).clamp(0, 86_400);
         let token = Secret::new(parsed.access_token);
-        if let Ok(mut g) = self.tokens.lock() {
-            g.retain(|k, _| !k.starts_with(&format!("{}#", hook.id)));
-            g.insert(
-                key,
-                (
-                    Secret::new(token.expose().clone()),
-                    now + lifetime - TOKEN_REFRESH_MARGIN_SECS,
-                ),
-            );
-        }
+        let expires_at = now.saturating_add(lifetime - TOKEN_REFRESH_MARGIN_SECS);
+        self.cache_oauth_token(&hook.id, key, &token, now, expires_at);
         Ok(token)
+    }
+
+    /// Removes expired entries from the in-memory OAuth2 token cache.
+    pub(crate) fn prune_expired_tokens(&self, now: i64) {
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, (_, exp)| *exp > now);
+    }
+
+    pub(super) fn cache_oauth_token(
+        &self,
+        hook_id: &str,
+        key: String,
+        token: &Secret<String>,
+        now: i64,
+        expires_at: i64,
+    ) {
+        let mut g = self
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prefix = format!("{hook_id}#");
+        // Drop stale revisions for this webhook and any expired entries across all webhooks.
+        g.retain(|k, (_, exp)| *exp > now && !k.starts_with(&prefix));
+        if expires_at <= now {
+            return;
+        }
+        // Enforce a hard capacity cap by evicting the soonest-to-expire entries.
+        while g.len() >= MAX_CACHED_TOKENS {
+            let Some(victim) = g
+                .iter()
+                .min_by_key(|(_, (_, exp))| *exp)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            g.remove(&victim);
+        }
+        g.insert(key, (Secret::new(token.expose().clone()), expires_at));
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_token_count(&self) -> usize {
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_token(&self, key: &str) -> bool {
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(key)
     }
 
     async fn auth_header(
@@ -1612,8 +1698,9 @@ impl WebhookService {
         Ok(d)
     }
 
-    /// Drops deliveries past [`RETENTION_SECS`].
+    /// Drops deliveries past [`RETENTION_SECS`] and expired OAuth2 tokens.
     pub fn purge(&self, now: i64) -> usize {
+        self.prune_expired_tokens(now);
         self.deliveries.purge_before(now - RETENTION_SECS)
     }
 }
@@ -1642,16 +1729,18 @@ pub async fn run_worker(state: MgmtState, interval: Duration) {
                 }
             }
             if now_ms / 1000 - last_purge >= 3600 {
+                let now_secs = now_ms / 1000;
                 match stored {
                     Some(vault) => {
-                        let cutoff = now_ms / 1000 - RETENTION_SECS;
+                        service.prune_expired_tokens(now_secs);
+                        let cutoff = now_secs - RETENTION_SECS;
                         stored::purge_before(vault, &state.every_tenant()?, cutoff).await?;
                     }
                     None => {
-                        service.purge(now_ms / 1000);
+                        service.purge(now_secs);
                     }
                 }
-                last_purge = now_ms / 1000;
+                last_purge = now_secs;
             }
             Ok::<_, DbError>(())
         }

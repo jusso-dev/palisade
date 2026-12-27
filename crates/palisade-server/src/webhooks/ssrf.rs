@@ -33,6 +33,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+pub use crate::notify::egress::is_always_blocked_ip;
 use crate::notify::egress::{CheckedTarget, ParsedUrl, Resolver, parse_url, validate_host_name};
 
 /// The most redirects followed for one attempt.
@@ -77,6 +78,10 @@ pub fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     // IPv4-compatible `::a.b.c.d` (deprecated, but some stacks honour it).
     // `::` and `::1` are left to the IPv6 checks.
     if s[..6].iter().all(|x| *x == 0) && (s[6] != 0 || s[7] > 1) {
+        return Some(tail);
+    }
+    // IPv4-translated `::ffff:0:a.b.c.d/96` (RFC 2765 SIIT).
+    if s[..4].iter().all(|x| *x == 0) && s[4] == 0xffff && s[5] == 0 {
         return Some(tail);
     }
     // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
@@ -130,9 +135,13 @@ impl SsrfPolicy {
             .any(|c| crate::mgmt::tenants::ip_in_cidr(ip, c))
     }
 
-    /// Whether `ip` may be reached for `host`.
+    /// Whether `ip` may be reached for `host`. Link-local and cloud metadata
+    /// addresses are refused unconditionally, regardless of allowlists.
     #[must_use]
     pub fn ip_allowed(&self, host: &str, ip: IpAddr) -> bool {
+        if is_always_blocked_ip(ip) {
+            return false;
+        }
         !is_blocked_ip(ip) || self.host_allowlisted(host) || self.ip_allowlisted(ip)
     }
 

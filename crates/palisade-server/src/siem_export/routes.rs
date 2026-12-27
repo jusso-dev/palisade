@@ -237,6 +237,12 @@ fn json_maybe_gzip(headers: &HeaderMap, body: Vec<u8>) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn can_view_instance_destinations(state: &MgmtState, principal: &Principal) -> bool {
+    principal.permissions.contains("instance.settings_view")
+        && (principal.is_instance_operator
+            || principal.home_tenant == state.root_tenant_id.to_string())
+}
+
 async fn destinations(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
     let principal = match authorize_request(
         &state,
@@ -250,10 +256,10 @@ async fn destinations(State(state): State<MgmtState>, headers: HeaderMap) -> Res
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let is_root = principal.acting_tenant == state.root_tenant_id.to_string();
+    let include_instance = can_view_instance_destinations(&state, &principal);
     let items = state
         .siem_export
-        .destination_status_for_tenant(&principal.acting_tenant, is_root);
+        .destination_status_for_tenant(&principal.acting_tenant, include_instance);
     (
         StatusCode::OK,
         axum::Json(json!({ "total": items.len(), "items": items })),
