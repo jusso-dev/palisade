@@ -957,12 +957,29 @@ fn approval_scheduled_always_and_logoff_behaviors() {
     assert_eq!(approved.kind, DevModeEventKind::Activated);
     assert_eq!(s.state, DevModeState::Expiring);
 
-    // Renewal on Approval profile requiring ticket with cleared ticket_ref fails; with ticket succeeds.
-    s.ticket_ref = None;
+    // Renewal on Approval profile without approver fails closed with ReapprovalRequired.
     assert_eq!(
         s.renew(
             &approval_profile,
             DeviceRiskLevel::Low,
+            RenewalRequest {
+                justification: "Self-renew attempt".into(),
+                mfa_verified: false,
+                ticket_ref: Some("CHG-3".into()),
+                requested_duration_secs: Some(3600),
+            },
+            t0,
+        )
+        .unwrap_err(),
+        DevModeError::ReapprovalRequired
+    );
+    // Renewal with approver requiring ticket with cleared ticket_ref fails; with ticket succeeds.
+    s.ticket_ref = None;
+    assert_eq!(
+        s.renew_with_approver(
+            &approval_profile,
+            DeviceRiskLevel::Low,
+            "approver-2".into(),
             RenewalRequest {
                 justification: "More debugging".into(),
                 mfa_verified: false,
@@ -975,9 +992,10 @@ fn approval_scheduled_always_and_logoff_behaviors() {
         DevModeError::TicketRequired
     );
     let _ = s
-        .renew(
+        .renew_with_approver(
             &approval_profile,
             DeviceRiskLevel::Low,
+            "approver-2".into(),
             RenewalRequest {
                 justification: "More debugging".into(),
                 mfa_verified: false,
@@ -987,6 +1005,7 @@ fn approval_scheduled_always_and_logoff_behaviors() {
             t0,
         )
         .unwrap();
+    assert_eq!(s.approver.as_deref(), Some("approver-2"));
 
     // Suspend, then let expiry pass before resuming -> resume returns Expired.
     assert!(s.suspend_for_risk(DeviceRiskLevel::High, t0).is_some());
@@ -1052,6 +1071,10 @@ fn approval_scheduled_always_and_logoff_behaviors() {
         }
         .contains(fri_10_00.utc_secs)
     );
+    // Activate late in the Thursday window (16:30 for 1h -> expires 17:30).
+    let thu_16_30 = clk(16 * 3600 + 30 * 60, 100);
+    let thu_16_45 = clk(16 * 3600 + 45 * 60, 1000);
+    let thu_17_05 = clk(17 * 3600 + 5 * 60, 2200);
     ss.request(
         &sched_profile,
         &device,
@@ -1064,25 +1087,11 @@ fn approval_scheduled_always_and_logoff_behaviors() {
             ticket_ref: None,
             requested_duration_secs: Some(3600),
         },
-        thu_10_00,
+        thu_16_30,
     )
     .unwrap();
-    // Renewal outside scheduled window fails; inside scheduled window succeeds.
-    assert_eq!(
-        ss.renew(
-            &sched_profile,
-            DeviceRiskLevel::Low,
-            RenewalRequest {
-                justification: "After-hours work".into(),
-                mfa_verified: false,
-                ticket_ref: None,
-                requested_duration_secs: Some(3600),
-            },
-            fri_10_00,
-        )
-        .unwrap_err(),
-        DevModeError::OutsideScheduledWindow
-    );
+    // Renewal inside scheduled window succeeds; renewal while still active but
+    // outside scheduled window fails with OutsideScheduledWindow.
     let _ = ss
         .renew(
             &sched_profile,
@@ -1093,12 +1102,27 @@ fn approval_scheduled_always_and_logoff_behaviors() {
                 ticket_ref: None,
                 requested_duration_secs: Some(3600),
             },
-            thu_10_00,
+            thu_16_45,
         )
         .unwrap();
+    assert_eq!(
+        ss.renew(
+            &sched_profile,
+            DeviceRiskLevel::Low,
+            RenewalRequest {
+                justification: "After-hours work".into(),
+                mfa_verified: false,
+                ticket_ref: None,
+                requested_duration_secs: Some(3600),
+            },
+            thu_17_05,
+        )
+        .unwrap_err(),
+        DevModeError::OutsideScheduledWindow
+    );
     // Explicit user end with actor = None.
     let user_ended = ss
-        .end(DevModeEndReason::UserEnded, None, thu_10_00)
+        .end(DevModeEndReason::UserEnded, None, thu_17_05)
         .unwrap();
     assert_eq!(user_ended.end_reason, Some(DevModeEndReason::UserEnded));
     // Re-activate to test logoff termination.
@@ -1289,6 +1313,16 @@ fn error_display_and_serde_roundtrip() {
         },
         DevModeError::OutsideScheduledWindow,
         DevModeError::DeviceRiskTooHigh(DeviceRiskLevel::Critical),
+        DevModeError::SessionExpired,
+        DevModeError::RenewalLimitExceeded {
+            renewal_count: 3,
+            max_renewals: 3,
+        },
+        DevModeError::CumulativeDurationExceeded {
+            total_secs: 90_000,
+            max_secs: MAX_TENANT_DURATION_SECS,
+        },
+        DevModeError::ReapprovalRequired,
     ];
     for e in &errors {
         assert!(!e.to_string().is_empty());
@@ -1318,4 +1352,251 @@ fn error_display_and_serde_roundtrip() {
     assert!(parsed.dev_mode.allow_offline_self_service);
     assert_eq!(parsed.audit_window.duration_days, DEFAULT_AUDIT_WINDOW_DAYS);
     assert!(parsed.audit_window.propose_toolchain_rules);
+}
+
+#[test]
+fn renew_enforces_expiry_renewal_count_cumulative_cap_and_approval_gate() {
+    use super::state::{MAX_CUMULATIVE_SESSION_DURATION_SECS, MAX_SESSION_RENEWALS};
+
+    let mut profile = sample_profile();
+    profile.dev_mode.entry = EntryMethod::SelfService {
+        require_mfa: false,
+        require_ticket: false,
+    };
+    let device = dev_device();
+    let user = dev_user();
+    let t0 = clk(1_800_000_000, 10_000);
+
+    // 1. Expired session cannot be renewed even if tick() has not run yet.
+    let mut expired = DevModeSession::new_off(&profile, user.user_sid.clone(), "0x1".into(), t0);
+    expired
+        .request(
+            &profile,
+            &device,
+            &user,
+            DeviceRiskLevel::Low,
+            ActivationRequest {
+                session_id: "s-exp".into(),
+                justification: "Initial work".into(),
+                mfa_verified: false,
+                ticket_ref: None,
+                requested_duration_secs: Some(3600),
+            },
+            t0,
+        )
+        .unwrap();
+    let t_after = clk(t0.utc_secs + 3600, t0.mono_secs + 3600);
+    assert_eq!(
+        expired
+            .renew(
+                &profile,
+                DeviceRiskLevel::Low,
+                RenewalRequest {
+                    justification: "Late renew".into(),
+                    mfa_verified: false,
+                    ticket_ref: None,
+                    requested_duration_secs: Some(3600),
+                },
+                t_after,
+            )
+            .unwrap_err(),
+        DevModeError::SessionExpired
+    );
+    assert_eq!(expired.state, DevModeState::Off);
+
+    // 2. Clock regression on renew fails closed with SessionExpired.
+    let mut regressed = DevModeSession::new_off(&profile, user.user_sid.clone(), "0x2".into(), t0);
+    regressed
+        .request(
+            &profile,
+            &device,
+            &user,
+            DeviceRiskLevel::Low,
+            ActivationRequest {
+                session_id: "s-reg".into(),
+                justification: "Initial work".into(),
+                mfa_verified: false,
+                ticket_ref: None,
+                requested_duration_secs: Some(3600),
+            },
+            t0,
+        )
+        .unwrap();
+    let t_back = clk(t0.utc_secs, t0.mono_secs - 1);
+    assert_eq!(
+        regressed
+            .renew(
+                &profile,
+                DeviceRiskLevel::Low,
+                RenewalRequest {
+                    justification: "Clock rollback renew".into(),
+                    mfa_verified: false,
+                    ticket_ref: None,
+                    requested_duration_secs: Some(3600),
+                },
+                t_back,
+            )
+            .unwrap_err(),
+        DevModeError::SessionExpired
+    );
+    assert_eq!(regressed.state, DevModeState::Off);
+
+    // 3. Renewal count is capped at MAX_SESSION_RENEWALS.
+    let mut capped = DevModeSession::new_off(&profile, user.user_sid.clone(), "0x3".into(), t0);
+    capped
+        .request(
+            &profile,
+            &device,
+            &user,
+            DeviceRiskLevel::Low,
+            ActivationRequest {
+                session_id: "s-cnt".into(),
+                justification: "Start".into(),
+                mfa_verified: false,
+                ticket_ref: None,
+                requested_duration_secs: Some(3600),
+            },
+            t0,
+        )
+        .unwrap();
+    for i in 0..MAX_SESSION_RENEWALS {
+        let ts = clk(
+            t0.utc_secs + i64::from(i + 1) * 600,
+            t0.mono_secs + u64::from(i + 1) * 600,
+        );
+        capped
+            .renew(
+                &profile,
+                DeviceRiskLevel::Low,
+                RenewalRequest {
+                    justification: format!("Renewal #{i}"),
+                    mfa_verified: false,
+                    ticket_ref: None,
+                    requested_duration_secs: Some(3600),
+                },
+                ts,
+            )
+            .unwrap();
+    }
+    assert_eq!(capped.renewal_count, MAX_SESSION_RENEWALS);
+    let ts_over = clk(t0.utc_secs + 3000, t0.mono_secs + 3000);
+    assert_eq!(
+        capped
+            .renew(
+                &profile,
+                DeviceRiskLevel::Low,
+                RenewalRequest {
+                    justification: "One too many".into(),
+                    mfa_verified: false,
+                    ticket_ref: None,
+                    requested_duration_secs: Some(3600),
+                },
+                ts_over,
+            )
+            .unwrap_err(),
+        DevModeError::RenewalLimitExceeded {
+            renewal_count: MAX_SESSION_RENEWALS,
+            max_renewals: MAX_SESSION_RENEWALS,
+        }
+    );
+
+    // 4. Cumulative duration cannot exceed MAX_CUMULATIVE_SESSION_DURATION_SECS.
+    let mut cum = DevModeSession::new_off(&profile, user.user_sid.clone(), "0x4".into(), t0);
+    cum.request(
+        &profile,
+        &device,
+        &user,
+        DeviceRiskLevel::Low,
+        ActivationRequest {
+            session_id: "s-cum".into(),
+            justification: "Initial 12h".into(),
+            mfa_verified: false,
+            ticket_ref: None,
+            requested_duration_secs: Some(12 * 3600),
+        },
+        t0,
+    )
+    .unwrap();
+    let t_11h = clk(t0.utc_secs + 11 * 3600, t0.mono_secs + 11 * 3600);
+    assert_eq!(
+        cum.renew(
+            &profile,
+            DeviceRiskLevel::Low,
+            RenewalRequest {
+                justification: "Exceed 24h cumulative".into(),
+                mfa_verified: false,
+                ticket_ref: None,
+                requested_duration_secs: Some(14 * 3600),
+            },
+            t_11h,
+        )
+        .unwrap_err(),
+        DevModeError::CumulativeDurationExceeded {
+            total_secs: 25 * 3600,
+            max_secs: MAX_CUMULATIVE_SESSION_DURATION_SECS,
+        }
+    );
+    // Renewing for 12h at t+11h -> 23h total <= 24h succeeds.
+    cum.renew(
+        &profile,
+        DeviceRiskLevel::Low,
+        RenewalRequest {
+            justification: "Within 24h cumulative".into(),
+            mfa_verified: false,
+            ticket_ref: None,
+            requested_duration_secs: Some(12 * 3600),
+        },
+        t_11h,
+    )
+    .unwrap();
+
+    // 5. Approval profile rejects blank approver even via renew_with_approver.
+    let mut approval_profile = sample_profile();
+    approval_profile.dev_mode.entry = EntryMethod::Approval {
+        approver_group: Some("sec-ops".into()),
+        require_ticket: false,
+    };
+    let mut app_sess =
+        DevModeSession::new_off(&approval_profile, user.user_sid.clone(), "0x5".into(), t0);
+    app_sess
+        .request(
+            &approval_profile,
+            &device,
+            &user,
+            DeviceRiskLevel::Low,
+            ActivationRequest {
+                session_id: "s-app".into(),
+                justification: "Needs approval".into(),
+                mfa_verified: false,
+                ticket_ref: None,
+                requested_duration_secs: Some(3600),
+            },
+            t0,
+        )
+        .unwrap();
+    app_sess
+        .approve(
+            "approver-1".into(),
+            Some(3600),
+            MAX_TENANT_DURATION_SECS,
+            t0,
+        )
+        .unwrap();
+    assert_eq!(
+        app_sess
+            .renew_with_approver(
+                &approval_profile,
+                DeviceRiskLevel::Low,
+                "   ".into(),
+                RenewalRequest {
+                    justification: "Blank approver".into(),
+                    mfa_verified: false,
+                    ticket_ref: None,
+                    requested_duration_secs: Some(3600),
+                },
+                t0,
+            )
+            .unwrap_err(),
+        DevModeError::ReapprovalRequired
+    );
 }

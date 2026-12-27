@@ -1052,7 +1052,6 @@ async fn unsigned_webhooks_cannot_flood_the_audit_log() {
         Some(&bearer),
         &[],
         Some(json!({
-            "id": "main-repo",
             "name": "Main",
             "repo_url": "https://forge.example.internal/org/policy.git",
             "ref": "main",
@@ -1061,10 +1060,11 @@ async fn unsigned_webhooks_cannot_flood_the_audit_log() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{body}");
+    let source_id = body["id"].as_str().unwrap().to_owned();
     let mut last = StatusCode::OK;
     for _ in 0..200 {
-        let uri = "/api/v1/gitops-sources/main-repo/hooks";
-        last = send_req(&app, Method::POST, uri, None, &[], Some(json!({})))
+        let uri = format!("/api/v1/gitops-sources/{source_id}/hooks");
+        last = send_req(&app, Method::POST, &uri, None, &[], Some(json!({})))
             .await
             .0;
     }
@@ -1093,7 +1093,6 @@ async fn webhook_signature_hardening_rejects_extreme_timestamps_duplicates_and_o
         Some(&bearer),
         &[],
         Some(json!({
-            "id": "sig-hardening-repo",
             "name": "Sig Hardening",
             "repo_url": "https://git.example.com/org/policy.git",
             "ref": "main",
@@ -1103,11 +1102,12 @@ async fn webhook_signature_hardening_rejects_extreme_timestamps_duplicates_and_o
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{body}");
+    let source_id = body["id"].as_str().unwrap().to_owned();
 
     let payload = json!({ "ref": "refs/heads/other", "after": "abc123" });
     let payload_bytes = serde_json::to_vec(&payload).unwrap();
     let good_tag = compute_palisade_hmac_hex(secret.as_bytes(), now, &payload_bytes);
-    let uri = "/api/v1/gitops-sources/sig-hardening-repo/hooks";
+    let uri = format!("/api/v1/gitops-sources/{source_id}/hooks");
 
     // Extreme timestamps (i64::MIN / i64::MAX), duplicate t=, malformed segments,
     // > MAX_SIGNATURE_CANDIDATES v1= tags, and oversized headers must all return 401 without panicking.
@@ -1129,7 +1129,7 @@ async fn webhook_signature_hardening_rejects_extreme_timestamps_duplicates_and_o
         let (st, resp) = send_req(
             &app,
             Method::POST,
-            uri,
+            &uri,
             None,
             &[("x-palisade-signature", &bad_hdr)],
             Some(payload.clone()),
@@ -1143,7 +1143,7 @@ async fn webhook_signature_hardening_rejects_extreme_timestamps_duplicates_and_o
     let (st, resp) = send_req(
         &app,
         Method::POST,
-        uri,
+        &uri,
         None,
         &[("x-palisade-signature", &valid_rotated)],
         Some(payload),
@@ -1167,7 +1167,6 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
         Some(&bearer),
         &[],
         Some(json!({
-            "id": "src-a",
             "name": "Source Alpha",
             "repo_url": "https://git.example.com/org/alpha.git",
             "ref": "main",
@@ -1178,6 +1177,7 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{body}");
+    let src_a = body["id"].as_str().unwrap().to_owned();
 
     let (st, body) = send_req(
         &app,
@@ -1186,7 +1186,6 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
         Some(&bearer),
         &[],
         Some(json!({
-            "id": "src-b",
             "name": "Source Beta",
             "repo_url": "https://git.example.com/org/beta.git",
             "ref": "main",
@@ -1195,12 +1194,13 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{body}");
+    let src_b = body["id"].as_str().unwrap().to_owned();
 
     // 1. Atomic PATCH failure: setting require_signed_commits without allowed_signers leaves src-a completely intact.
     let (st, _) = send_req(
         &app,
         Method::PATCH,
-        "/api/v1/gitops-sources/src-a",
+        &format!("/api/v1/gitops-sources/{src_a}"),
         Some(&bearer),
         &[],
         Some(json!({
@@ -1211,7 +1211,7 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    let unchanged = state.gitops.get_source(&tid, "src-a").unwrap();
+    let unchanged = state.gitops.get_source(&tid, &src_a).unwrap();
     assert_eq!(unchanged.name, "Source Alpha");
     assert_eq!(unchanged.interval_secs, DEFAULT_SYNC_INTERVAL_SECS);
     assert!(!unchanged.require_signed_commits);
@@ -1221,14 +1221,14 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
     let (st, _) = send_req(
         &app,
         Method::PATCH,
-        "/api/v1/gitops-sources/src-b",
+        &format!("/api/v1/gitops-sources/{src_b}"),
         Some(&bearer),
         &[],
         Some(json!({ "name": "source alpha", "interval_secs": 600 })),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    let unchanged_b = state.gitops.get_source(&tid, "src-b").unwrap();
+    let unchanged_b = state.gitops.get_source(&tid, &src_b).unwrap();
     assert_eq!(unchanged_b.name, "Source Beta");
     assert_eq!(unchanged_b.interval_secs, DEFAULT_SYNC_INTERVAL_SECS);
 
@@ -1236,7 +1236,7 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
     let (st, updated) = send_req(
         &app,
         Method::PATCH,
-        "/api/v1/gitops-sources/src-a",
+        &format!("/api/v1/gitops-sources/{src_a}"),
         Some(&bearer),
         &[],
         Some(json!({ "repo_url": "https://git.example.com/org/alpha-v2.git" })),
@@ -1266,7 +1266,7 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
         let (st, resp) = send_req(
             &app,
             Method::PATCH,
-            "/api/v1/gitops-sources/src-a",
+            &format!("/api/v1/gitops-sources/{src_a}"),
             Some(&bearer),
             &[],
             Some(body),
@@ -1275,7 +1275,7 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
         assert_eq!(st, StatusCode::BAD_REQUEST, "url={url}: {resp}");
     }
     assert_eq!(
-        state.gitops.get_source(&tid, "src-a").unwrap().repo_url,
+        state.gitops.get_source(&tid, &src_a).unwrap().repo_url,
         "https://git.example.com/org/alpha-v2.git"
     );
 
@@ -1283,7 +1283,7 @@ async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_
     let (st, cleared) = send_req(
         &app,
         Method::PATCH,
-        "/api/v1/gitops-sources/src-a",
+        &format!("/api/v1/gitops-sources/{src_a}"),
         Some(&bearer),
         &[],
         Some(json!({
@@ -1408,4 +1408,88 @@ fn validate_repo_url_blocks_ssrf_control_chars_and_whitespace_and_caps_queues() 
         patches.items.last().unwrap().id,
         format!("sug-{:04}", MAX_SUGGESTED_PATCHES_PER_SOURCE + 14)
     );
+}
+
+#[tokio::test]
+async fn gitops_hardening_rejects_caller_chosen_id_and_caps_sources_per_tenant() {
+    use super::store::MAX_SOURCES_PER_TENANT;
+
+    // 1. HTTP create_source rejects caller-supplied `id` unconditionally (no cross-tenant oracle or squatting).
+    let state = MgmtState::for_tests();
+    let app = router(state.clone());
+    let bearer = issue_admin_bearer(&state, vec![]);
+    let (st_bad, body_bad) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "id": "caller-squatted-id",
+            "name": "Squat Attempt",
+            "repo_url": "https://git.example.com/org/policy.git",
+            "ref": "main",
+            "env": "prod",
+        })),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{body_bad}");
+
+    // 2. Store validates source IDs and enforces MAX_SOURCES_PER_TENANT independently per tenant.
+    let svc = GitOpsService::default();
+    let make = |name: String| CreateSourceInput {
+        id: None,
+        name,
+        repo_url: "https://git.example.com/org/policy.git".to_owned(),
+        git_ref: "main".to_owned(),
+        path: String::new(),
+        env: "prod".to_owned(),
+        credential_ref: None,
+        credential_secret: None,
+        interval_secs: None,
+        webhook_secret: None,
+        prune: false,
+        auto_deploy: false,
+        require_signed_commits: false,
+        allowed_signers: Vec::new(),
+        console_approval_mode: ConsoleApprovalMode::SuggestedPatchQueue,
+        drift_resolution: DriftResolutionMode::RevertOnNextSync,
+    };
+    for bad_id in ["", "has space", "../escape", "a/b", &"x".repeat(129)] {
+        assert!(matches!(
+            svc.create_source(
+                "t1",
+                bad_id.to_owned(),
+                make("Bad".to_owned()),
+                1_700_000_000
+            ),
+            Err(GitOpsError::Validation(_))
+        ));
+    }
+    for i in 0..MAX_SOURCES_PER_TENANT {
+        svc.create_source(
+            "t1",
+            format!("src-{i:03}"),
+            make(format!("Source {i}")),
+            1_700_000_000,
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        svc.create_source(
+            "t1",
+            "src-overflow".to_owned(),
+            make("Overflow".to_owned()),
+            1_700_000_000,
+        ),
+        Err(GitOpsError::Conflict(_))
+    ));
+    // Another tenant is unaffected by t1's cap.
+    svc.create_source(
+        "t2",
+        "src-other-tenant".to_owned(),
+        make("Other".to_owned()),
+        1_700_000_000,
+    )
+    .unwrap();
 }

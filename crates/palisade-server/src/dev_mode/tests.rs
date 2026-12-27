@@ -404,12 +404,26 @@ async fn rest_endpoints_cover_full_dev_mode_lifecycle_and_guards() {
     assert_eq!(top_json["total"], 1);
     assert_eq!(top_json["items"][0]["allow_count"], 1);
 
-    // Renew with fresh justification.
-    let (st, renewed) = send_json(
+    // Self-renewal by requester on an Approval-gated session is rejected (403);
+    // distinct approver with fresh justification succeeds.
+    let (st_self_renew, _) = send_json(
         &app,
         "POST",
         &format!("/api/v1/dev-mode/sessions/{session_id}/renew"),
         &auth,
+        Some(json!({
+            "justification": "Self-renewal attempt",
+            "duration_secs": 3600
+        })),
+    )
+    .await;
+    assert_eq!(st_self_renew, StatusCode::FORBIDDEN);
+
+    let (st, renewed) = send_json(
+        &app,
+        "POST",
+        &format!("/api/v1/dev-mode/sessions/{session_id}/renew"),
+        &approver_auth,
         Some(json!({
             "justification": "Run full integration test suite",
             "duration_secs": 3600
@@ -983,4 +997,484 @@ fn store_caps_sessions_binaries_persists_binaries_and_supports_rollback() {
             .unwrap();
     }
     assert_eq!(store2.top_binaries("tenant-b", None, 10).len(), 1);
+}
+
+#[tokio::test]
+async fn approval_renewal_requires_step_up_sod_and_respects_caps() {
+    use palisade_policy::dev_mode::state::MAX_SESSION_RENEWALS;
+
+    let state = MgmtState::for_tests();
+    let app = router(state.clone());
+    let tenant = state.root_tenant_id.to_string();
+    let requester_auth = issue_auth_header_as(
+        &state,
+        "alice",
+        vec![
+            "policy.view",
+            "elevation.view",
+            "elevation.approve",
+            "elevation.manage_policy",
+        ],
+    );
+    let approver_auth = issue_auth_header_as(
+        &state,
+        "bob-approver",
+        vec!["elevation.approve", "elevation.view"],
+    );
+
+    let mut profile = sample_profile("dev-approval-caps");
+    profile.dev_mode.entry = EntryMethod::Approval {
+        approver_group: Some("sec-ops".into()),
+        require_ticket: false,
+    };
+    let (st, _) = send_json(
+        &app,
+        "PUT",
+        "/api/v1/dev-mode/profiles/dev-approval-caps",
+        &requester_auth,
+        Some(serde_json::to_value(&profile).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, created) = send_json(
+        &app,
+        "POST",
+        "/api/v1/dev-mode/request",
+        &requester_auth,
+        Some(json!({
+            "profile_id": "dev-approval-caps",
+            "device": dev_device(),
+            "user": dev_user(),
+            "logon_session_id": "0x901",
+            "justification": "Initial approved task",
+            "duration_secs": 3600
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/v1/dev-mode/sessions/{sid}/approve"),
+        &approver_auth,
+        Some(json!({ "duration_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Console session for a distinct approver WITHOUT recent step-up is rejected on renew (403).
+    let now = state.now_secs();
+    let bob_uid = state.next_id().to_string();
+    let bob_hash = crate::mgmt::auth::hash_password(
+        "correct-horse-battery-staple-99",
+        crate::mgmt::auth::Argon2Params::for_tests(),
+    )
+    .unwrap();
+    state
+        .auth
+        .upsert_hydrated_user(crate::mgmt::auth::UserAccount {
+            id: bob_uid.clone(),
+            tenant_id: tenant.clone(),
+            username: "carol-approver".to_owned(),
+            username_norm: "carol-approver".to_owned(),
+            email: "carol@example.com".to_owned(),
+            display_name: "Carol Approver".to_owned(),
+            password_hash: bob_hash,
+            status: crate::mgmt::auth::AccountStatus::Active,
+            is_break_glass: false,
+            is_instance_operator: false,
+            force_password_change: false,
+            password_history: vec![],
+            last_login_secs: Some(now),
+            expires_at_secs: None,
+            revision: 1,
+        });
+    let super_role = state
+        .rbac
+        .list_roles(&tenant)
+        .into_iter()
+        .find(|r| r.name == "Super Admin")
+        .unwrap();
+    state
+        .rbac
+        .upsert_hydrated_binding(crate::mgmt::rbac::RoleBinding {
+            id: state.next_id().to_string(),
+            principal_id: bob_uid.clone(),
+            role_id: super_role.id,
+            scope: crate::mgmt::rbac::RoleScope {
+                tenant_id: tenant.clone(),
+                scope_kind: crate::mgmt::rbac::ScopeKind::TenantOnly,
+                group_ids: vec![],
+                policy_ids: vec![],
+                rule_group_ids: vec![],
+            },
+            valid_from_secs: 0,
+            valid_until_secs: None,
+            source: crate::mgmt::rbac::BindingSource::Manual,
+            granted_by: None,
+        });
+    let sess_id = state.next_id();
+    let (_, issued_sess) = state
+        .auth
+        .login_with_policy(
+            &tenant,
+            "carol-approver",
+            "correct-horse-battery-staple-99",
+            None,
+            "127.0.0.1",
+            "test-agent",
+            false,
+            false,
+            1800,
+            3600,
+            sess_id,
+            now - 1000, // stale auth time so step-up window is expired
+        )
+        .unwrap();
+    let cookie = format!(
+        "{}={}; {}={}",
+        crate::mgmt::auth::SESSION_COOKIE_NAME,
+        issued_sess.raw_session_token,
+        crate::mgmt::auth::CSRF_COOKIE_NAME,
+        issued_sess.raw_csrf_token,
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/dev-mode/sessions/{sid}/renew"))
+                .header(header::COOKIE, &cookie)
+                .header(
+                    crate::mgmt::auth::CSRF_HEADER_NAME,
+                    &issued_sess.raw_csrf_token,
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "justification": "Renew without step-up",
+                        "duration_secs": 3600
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        resp.extensions()
+            .get::<crate::problem::Problem>()
+            .map(|p| p.slug),
+        Some("step-up-required")
+    );
+
+    // Approver can renew up to MAX_SESSION_RENEWALS times; the next renewal is rejected (409).
+    for i in 0..MAX_SESSION_RENEWALS {
+        let (st_r, body_r) = send_json(
+            &app,
+            "POST",
+            &format!("/api/v1/dev-mode/sessions/{sid}/renew"),
+            &approver_auth,
+            Some(json!({
+                "justification": format!("Approved extension #{i}"),
+                "duration_secs": 3600
+            })),
+        )
+        .await;
+        assert_eq!(st_r, StatusCode::OK, "{body_r}");
+    }
+    let (st_over, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/v1/dev-mode/sessions/{sid}/renew"),
+        &approver_auth,
+        Some(json!({
+            "justification": "Exceed max renewals",
+            "duration_secs": 3600
+        })),
+    )
+    .await;
+    assert_eq!(st_over, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn pat_sod_enforced_on_dev_mode_approve_and_renew_and_concurrent_flip_fails_closed() {
+    use crate::api_auth::NewPersonalToken;
+    use palisade_policy::dev_mode::{DevModeError, RenewalRequest};
+
+    let state = MgmtState::for_tests();
+    let app = router(state.clone());
+    let tenant = state.root_tenant_id.to_string();
+    let now = state.now_secs();
+
+    // Create two users: `owner-user` (owns a PAT) and `peer-approver`.
+    // Target dev_user() has username = "alice", distinct from both users.
+    let hash = crate::mgmt::auth::hash_password(
+        "correct-horse-battery-staple-99",
+        crate::mgmt::auth::Argon2Params::for_tests(),
+    )
+    .unwrap();
+    let super_role = state
+        .rbac
+        .list_roles(&tenant)
+        .into_iter()
+        .find(|r| r.name == "Super Admin")
+        .unwrap();
+
+    let mk_user = |username: &str| {
+        let uid = state.next_id().to_string();
+        state
+            .auth
+            .upsert_hydrated_user(crate::mgmt::auth::UserAccount {
+                id: uid.clone(),
+                tenant_id: tenant.clone(),
+                username: username.to_owned(),
+                username_norm: username.to_owned(),
+                email: format!("{username}@example.com"),
+                display_name: username.to_owned(),
+                password_hash: hash.clone(),
+                status: crate::mgmt::auth::AccountStatus::Active,
+                is_break_glass: false,
+                is_instance_operator: false,
+                force_password_change: false,
+                password_history: vec![],
+                last_login_secs: Some(now),
+                expires_at_secs: None,
+                revision: 1,
+            });
+        state
+            .rbac
+            .upsert_hydrated_binding(crate::mgmt::rbac::RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: uid.clone(),
+                role_id: super_role.id.clone(),
+                scope: crate::mgmt::rbac::RoleScope {
+                    tenant_id: tenant.clone(),
+                    scope_kind: crate::mgmt::rbac::ScopeKind::TenantOnly,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: crate::mgmt::rbac::BindingSource::Manual,
+                granted_by: None,
+            });
+        uid
+    };
+    let owner_uid = mk_user("owner-user");
+    let _peer_uid = mk_user("peer-approver");
+
+    // Mint a PAT for `owner-user` with a distinct PAT display name and PAT id.
+    let (_, raw_pat) = state
+        .api_auth
+        .create_pat(
+            &owner_uid,
+            &tenant,
+            NewPersonalToken {
+                name: "ci-automation-pat".to_owned(),
+                scopes: vec![
+                    "elevation.approve".to_owned(),
+                    "elevation.manage_policy".to_owned(),
+                    "elevation.view".to_owned(),
+                ],
+                ..NewPersonalToken::default()
+            },
+            now,
+        )
+        .unwrap();
+    let pat_auth = format!("Bearer {}", raw_pat.expose());
+
+    // Interactive step-up sessions for `owner-user` and `peer-approver`.
+    let login_cookie = |username: &str| {
+        let sess_id = state.next_id();
+        let (_, issued) = state
+            .auth
+            .login_with_policy(
+                &tenant,
+                username,
+                "correct-horse-battery-staple-99",
+                None,
+                "127.0.0.1",
+                "test-agent",
+                false,
+                false,
+                1800,
+                3600,
+                sess_id,
+                now,
+            )
+            .unwrap();
+        (
+            format!(
+                "{}={}; {}={}",
+                crate::mgmt::auth::SESSION_COOKIE_NAME,
+                issued.raw_session_token,
+                crate::mgmt::auth::CSRF_COOKIE_NAME,
+                issued.raw_csrf_token,
+            ),
+            issued.raw_csrf_token,
+        )
+    };
+    let (owner_cookie, owner_csrf) = login_cookie("owner-user");
+    let (peer_cookie, peer_csrf) = login_cookie("peer-approver");
+
+    // Upsert Approval-gated profile.
+    let mut profile = sample_profile("dev-pat-sod");
+    profile.dev_mode.entry = EntryMethod::Approval {
+        approver_group: Some("sec-ops".into()),
+        require_ticket: false,
+    };
+    let (st, _) = send_json(
+        &app,
+        "PUT",
+        "/api/v1/dev-mode/profiles/dev-pat-sod",
+        &pat_auth,
+        Some(serde_json::to_value(&profile).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. `owner-user` requests a session via their PAT (`dev_user().username == "alice"`).
+    let (st, created) = send_json(
+        &app,
+        "POST",
+        "/api/v1/dev-mode/request",
+        &pat_auth,
+        Some(json!({
+            "profile_id": "dev-pat-sod",
+            "device": dev_device(),
+            "user": dev_user(),
+            "logon_session_id": "0x950",
+            "justification": "PAT requested session",
+            "duration_secs": 3600
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        created["session"]["requested_by_id"].as_str(),
+        Some(owner_uid.as_str()),
+        "PAT request must record underlying owner user ID for SoD"
+    );
+
+    // 2. `owner-user` CANNOT approve their own PAT-requested session from their interactive step-up session.
+    let resp_self_app = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/dev-mode/sessions/{sid}/approve"))
+                .header(header::COOKIE, &owner_cookie)
+                .header(crate::mgmt::auth::CSRF_HEADER_NAME, &owner_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "duration_secs": 3600 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_self_app.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        resp_self_app
+            .extensions()
+            .get::<crate::problem::Problem>()
+            .map(|p| p.slug),
+        Some("self-approval-not-allowed")
+    );
+
+    // 3. Distinct `peer-approver` with fresh step-up succeeds on approve.
+    let resp_peer_app = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/dev-mode/sessions/{sid}/approve"))
+                .header(header::COOKIE, &peer_cookie)
+                .header(crate::mgmt::auth::CSRF_HEADER_NAME, &peer_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "duration_secs": 3600 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_peer_app.status(), StatusCode::OK);
+
+    // 4. `owner-user` CANNOT renew their own PAT-requested session from their interactive step-up session.
+    let resp_self_ren = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/dev-mode/sessions/{sid}/renew"))
+                .header(header::COOKIE, &owner_cookie)
+                .header(crate::mgmt::auth::CSRF_HEADER_NAME, &owner_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "justification": "Owner attempting self-renewal",
+                        "duration_secs": 3600
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_self_ren.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        resp_self_ren
+            .extensions()
+            .get::<crate::problem::Problem>()
+            .map(|p| p.slug),
+        Some("self-approval-not-allowed")
+    );
+
+    // 5. Distinct `peer-approver` with fresh step-up succeeds on renew.
+    let resp_peer_ren = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/dev-mode/sessions/{sid}/renew"))
+                .header(header::COOKIE, &peer_cookie)
+                .header(crate::mgmt::auth::CSRF_HEADER_NAME, &peer_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "justification": "Peer approved renewal",
+                        "duration_secs": 3600
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_peer_ren.status(), StatusCode::OK);
+
+    // 6. Concurrent profile flip SelfService -> Approval without step-up fails closed:
+    //    when route observed SelfService and did not run step-up, it passes (None, None),
+    //    which renew_session_with_actor rejects with ReapprovalRequired.
+    let err = state
+        .dev_mode
+        .renew_session_with_actor(
+            &tenant,
+            &sid,
+            None,
+            None,
+            DeviceRiskLevel::Low,
+            RenewalRequest {
+                justification: "Skipped step-up after flip".into(),
+                mfa_verified: false,
+                ticket_ref: None,
+                requested_duration_secs: Some(3600),
+            },
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DevModeStoreError::Policy(DevModeError::ReapprovalRequired)
+    );
 }

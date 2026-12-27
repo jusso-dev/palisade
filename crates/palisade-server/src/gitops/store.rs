@@ -33,6 +33,8 @@ pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_SIGNATURE_HEADER_LEN: usize = 1024;
 /// Maximum `v1=` signature candidates accepted in one `X-Palisade-Signature` header.
 pub const MAX_SIGNATURE_CANDIDATES: usize = 4;
+/// Maximum number of GitOps sources permitted per tenant.
+pub const MAX_SOURCES_PER_TENANT: usize = 64;
 /// Maximum policy version provenance records retained per tenant.
 pub const MAX_VERSION_HISTORY_PER_TENANT: usize = 5_000;
 /// Maximum suggested rule patches retained per GitOps source queue.
@@ -861,6 +863,18 @@ impl GitOpsService {
         input: CreateSourceInput,
         now_secs: i64,
     ) -> Result<GitOpsSourceView, GitOpsError> {
+        let id_trimmed = id.trim();
+        if id_trimmed.is_empty()
+            || id_trimmed.len() > 128
+            || id_trimmed != id
+            || !id_trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(GitOpsError::Validation(
+                "source id must be 1..=128 ASCII alphanumeric, '-' or '_' characters".to_owned(),
+            ));
+        }
         let name = input.name.trim();
         if name.is_empty() {
             return Err(GitOpsError::Validation("name must not be empty".to_owned()));
@@ -923,6 +937,12 @@ impl GitOpsService {
         };
 
         let mut guard = lock_tracked(&self.inner);
+        let tenant_count = guard.sources.get(tenant_id).map_or(0, BTreeMap::len);
+        if tenant_count >= MAX_SOURCES_PER_TENANT {
+            return Err(GitOpsError::Conflict(format!(
+                "tenant has reached the maximum of {MAX_SOURCES_PER_TENANT} gitops sources"
+            )));
+        }
         if guard.source_tenant_index.contains_key(&id) {
             return Err(GitOpsError::Conflict(format!(
                 "gitops source `{id}` already exists"

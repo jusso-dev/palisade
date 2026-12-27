@@ -558,3 +558,153 @@ async fn synchronous_policy_test_action_returns_decision_and_full_trace() {
     .await;
     assert_eq!(st_404, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn policy_sim_hardening_caps_cartesian_product_clamps_options_and_caps_store() {
+    let clock = Arc::new(AtomicClock::new(1_740_000_000));
+    let state = test_state_with_clock(clock);
+    let pid = seed_managed_policy_with_rev_and_draft(&state);
+    let tok_edit = issue_token(&state, vec!["policy.edit_draft", "policy.view"]);
+    let app = crate::mgmt::routes::router(state.clone());
+
+    // 1. SyntheticInventory Cartesian product > MAX_SIMULATION_EVENTS is rejected with 400.
+    let hosts: Vec<Value> = (0..1001)
+        .map(|i| json!({ "hostname": format!("host-{i}"), "group": "workstations" }))
+        .collect();
+    let files: Vec<Value> = (0..100)
+        .map(|i| json!({ "path": format!("C:\\Apps\\app-{i}.exe"), "sha256": sha256_of('a') }))
+        .collect();
+    let resp_cap = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/simulations")
+                .header(header::AUTHORIZATION, &tok_edit)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "candidate": { "policy_id": pid },
+                        "corpus": {
+                            "format": "synthetic_inventory",
+                            "hosts": hosts,
+                            "files": files
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_cap.status(), StatusCode::BAD_REQUEST);
+    let prob = resp_cap
+        .extensions()
+        .get::<crate::problem::Problem>()
+        .expect("problem extension");
+    assert!(prob.detail.contains("exceeds maximum"), "{}", prob.detail);
+
+    // 2. Extreme top_n / max_sample_paths are clamped and run off Tokio worker via spawn_blocking.
+    let (st_ok, body_ok) = send(
+        &app,
+        Request::post("/api/v1/simulations")
+            .header(header::AUTHORIZATION, &tok_edit)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "candidate": { "policy_id": pid },
+                    "top_n": 1_000_000,
+                    "max_sample_paths": 1_000_000,
+                    "corpus": {
+                        "format": "synthetic_inventory",
+                        "hosts": [{ "hostname": "ws-1", "group": "workstations" }],
+                        "files": [{ "path": "C:\\Apps\\ok.exe", "sha256": sha256_of('a') }]
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::CREATED, "{body_ok}");
+    assert_eq!(body_ok["progress"]["total_events"], 1);
+
+    // 3. SimulationStore caps retained simulations per tenant without affecting other tenants.
+    let store = SimulationStore::default();
+    let now = 1_740_000_000_i64;
+    let template_rec = state
+        .policy_sim
+        .get(
+            &state.root_tenant_id.to_string(),
+            body_ok["id"].as_str().unwrap(),
+            now,
+        )
+        .unwrap();
+    let mut other = template_rec.clone();
+    other.id = "other-tenant-sim".to_owned();
+    other.tenant_id = "tenant-other".to_owned();
+    other.created_at_secs = now;
+    other.expires_at_secs = now + SIMULATION_RETENTION_SECS;
+    store.insert(other, now);
+
+    for i in 0..(MAX_SIMULATIONS_PER_TENANT + 10) {
+        let mut r = template_rec.clone();
+        r.id = format!("sim-{i:04}");
+        r.tenant_id = "tenant-a".to_owned();
+        r.created_at_secs = now + i64::try_from(i).unwrap();
+        r.expires_at_secs = now + SIMULATION_RETENTION_SECS;
+        store.insert(r, now);
+    }
+    assert!(
+        store.get("tenant-a", "sim-0000", now).is_none(),
+        "oldest simulations past per-tenant cap must be evicted"
+    );
+    assert!(
+        store
+            .get(
+                "tenant-a",
+                &format!("sim-{:04}", MAX_SIMULATIONS_PER_TENANT + 9),
+                now
+            )
+            .is_some()
+    );
+    assert!(
+        store.get("tenant-other", "other-tenant-sim", now).is_some(),
+        "evicting tenant-a must not affect tenant-other"
+    );
+}
+
+#[tokio::test]
+async fn blocking_simulation_permit_stays_held_when_caller_future_drops() {
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // Start blocking work inside a spawned task and abort/drop the awaiting future
+    // immediately after the blocking closure begins executing (simulating client disconnect).
+    let sem_clone = Arc::clone(&sem);
+    let handle = tokio::spawn(async move {
+        let _ = routes::run_blocking_with_permit(sem_clone, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            let _ = done_tx.send(());
+        })
+        .await;
+    });
+
+    started_rx.await.unwrap();
+    handle.abort();
+    let _ = handle.await;
+
+    // Permit MUST still be held while the blocking thread is running.
+    assert_eq!(sem.available_permits(), 0);
+    assert!(sem.try_acquire().is_err());
+
+    // Once the blocking closure finishes, the owned permit drops and becomes available.
+    release_tx.send(()).unwrap();
+    done_rx.await.unwrap();
+    // Wait until the permit drops immediately after `done_tx.send(())`.
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(5), sem.acquire())
+        .await
+        .expect("permit must be released once blocking task finishes")
+        .unwrap();
+}

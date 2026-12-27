@@ -1572,7 +1572,7 @@ impl ItsmService {
                 .as_deref()
                 .map_or(l.mapped_state, |s| conn.map_state(s));
             l.mapped_state = mapped;
-            if snap.approver.is_some() {
+            if def.field_map.approver.is_some() || snap.approver.is_some() {
                 l.ticket_approver.clone_from(&snap.approver);
             }
             if def.comment_sync {
@@ -2129,12 +2129,7 @@ impl Drop for PollGuard<'_> {
 const DEFAULT_REPLAY_FLOOR: i64 = 300;
 
 fn needs_full_read(def: &ItsmConnector) -> bool {
-    def.ticket_driven_approvals
-        && (def.field_map.approver.is_some()
-            || def.field_map.duration.is_some()
-            || def.field_map.scope.is_some()
-            || def.field_map.created_at.is_some())
-        || def.comment_sync
+    def.ticket_driven_approvals || def.comment_sync
 }
 
 fn verify_hex_body(sig: &str, body: &[u8], secret: &[u8]) -> Result<(), ItsmError> {
@@ -2190,6 +2185,19 @@ fn decide(
             }
         }
     }
+    let ticket_approver = snap
+        .approver
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned);
+    if outcome == MappedState::Approved && ticket_approver.is_none() {
+        link.decision_blocked = Some(
+            "refused: ticket approver identity is missing, so separation of duties cannot be verified"
+                .to_owned(),
+        );
+        return None;
+    }
     let grant = if outcome == MappedState::Approved {
         match narrow_grant(link.requested, snap) {
             Ok(g) => Some(g),
@@ -2208,10 +2216,7 @@ fn decide(
         request_id: link.object_id.clone(),
         outcome,
         grant,
-        ticket_approver: snap
-            .approver
-            .clone()
-            .or_else(|| link.ticket_approver.clone()),
+        ticket_approver,
         approver_of_record: def
             .representative_service_user
             .clone()

@@ -65,12 +65,23 @@ impl PushSubscriptionInput {
         let Some(rest) = ep.strip_prefix("https://") else {
             return Err("endpoint must be an https:// URL".to_owned());
         };
-        if rest.is_empty() || ep.len() > MAX_ENDPOINT_LEN || ep.contains(char::is_whitespace) {
+        if rest.is_empty()
+            || ep.len() > MAX_ENDPOINT_LEN
+            || ep
+                .bytes()
+                .any(|b| b.is_ascii_control() || b == b' ' || b >= 0x80)
+            || ep.contains('\\')
+        {
             return Err("endpoint is not a valid URL".to_owned());
         }
-        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if host.is_empty() || host.contains('@') {
-            return Err("endpoint host is invalid".to_owned());
+        let parsed = crate::webhooks::ssrf::SsrfPolicy::default()
+            .validate_url(ep, false)
+            .map_err(|e| format!("endpoint rejected by SSRF policy: {}", e.message))?;
+        if parsed.host == "metadata"
+            || parsed.host == "metadata.goog"
+            || parsed.host.ends_with(".metadata.goog")
+        {
+            return Err("endpoint host is blocked by SSRF policy".to_owned());
         }
         let p = URL_SAFE_NO_PAD
             .decode(self.p256dh.trim_end_matches('='))
@@ -250,7 +261,9 @@ impl PushRegistry {
     ) -> Result<PushSubscription, String> {
         input.validate()?;
         let id =
-            sha256_hex(format!("{user_id}\n{}", input.endpoint.trim()).as_bytes())[..32].to_owned();
+            sha256_hex(format!("{tenant_id}\n{user_id}\n{}", input.endpoint.trim()).as_bytes())
+                [..32]
+                .to_owned();
         let mut subs = lock_tracked(&self.subs);
         if !subs.contains_key(&id)
             && subs

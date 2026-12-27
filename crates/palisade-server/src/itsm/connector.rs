@@ -1109,6 +1109,12 @@ impl ItsmConnector {
                     "ticket-driven approvals need a state mapped to `approved`",
                 ));
             }
+            if self.field_map.approver.is_none() {
+                issues.push(issue(
+                    "field_map.approver",
+                    "required for ticket-driven approvals so separation of duties can be verified",
+                ));
+            }
             match self.representative_service_user.as_deref().map(str::trim) {
                 Some(u) if !u.is_empty() && u.chars().count() <= 256 => {}
                 _ => issues.push(issue(

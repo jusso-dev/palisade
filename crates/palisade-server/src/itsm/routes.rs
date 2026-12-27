@@ -34,7 +34,7 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use palisade_proto::approvals::governance::{
@@ -42,7 +42,8 @@ use palisade_proto::approvals::governance::{
 };
 use palisade_proto::approvals::{
     ActorType, ApprovalMethod, ApprovalRequest, ApprovalScope, DecidedVia, DualControlTrigger,
-    ReputationAdvisory, RequestStatus, Resolution, TransitionActor, TransitionPermission,
+    ReputationAdvisory, RequestStatus, RequestType, Resolution, TransitionActor,
+    TransitionPermission,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -78,6 +79,11 @@ pub const MANAGE: &str = "integration.manage";
 pub const PREFIX: &str = "/api/v1/integrations/itsm";
 /// The largest inbound callback body, in bytes.
 pub const MAX_INBOUND_BYTES: usize = 256 * 1024;
+/// Inbound callbacks accepted per source IP or connector per minute.
+pub const INBOUND_RATE_LIMIT_PER_MIN: usize = 60;
+/// Authoritative ceiling for time-boxed elevation/audit/JIT approval requests
+/// when no exception review horizon is attached (24 hours).
+const DEFAULT_ELEVATION_REQUEST_DURATION_SECS: u64 = 86_400;
 
 const fn perm(p: &'static str) -> RouteAccess {
     RouteAccess::Permission {
@@ -594,7 +600,16 @@ async fn trigger(
         let Some((req, _)) = state.approvals.get_request(&tenant, &context.object_id) else {
             return not_found("approval request not found");
         };
-        fill_from_approval(&mut context, &req);
+        let default_duration_secs = u64::from(
+            state
+                .approval_channels
+                .config(&tenant)
+                .quick_decision
+                .expiry_days
+                .max(1),
+        )
+        .saturating_mul(86_400);
+        fill_from_approval(&mut context, &req, default_duration_secs);
     }
     let now = state.now_secs();
     let result = state
@@ -649,8 +664,8 @@ async fn trigger(
 }
 
 /// Overwrites the caller's description of an approval request with the
-/// stored facts.
-fn fill_from_approval(c: &mut TicketContext, req: &palisade_proto::approvals::ApprovalRequest) {
+/// stored facts, including authoritative `requested` scope and duration bounds.
+fn fill_from_approval(c: &mut TicketContext, req: &ApprovalRequest, default_duration_secs: u64) {
     c.object_kind = "approval".to_owned();
     c.request_id = Some(req.id.clone());
     c.request_number = Some(req.number.clone());
@@ -670,9 +685,13 @@ fn fill_from_approval(c: &mut TicketContext, req: &palisade_proto::approvals::Ap
         c.file.publisher.clone_from(&f.signer_cn);
         c.file.product.clone_from(&f.product_name);
         c.file.version.clone_from(&f.file_version);
+    } else {
+        c.file = Default::default();
     }
     if let Some(p) = &req.process_context {
         c.parent.path.clone_from(&p.parent_path);
+    } else {
+        c.parent = Default::default();
     }
     c.justification = Some(req.reason.clone());
     c.reason = Some(req.reason.clone());
@@ -680,6 +699,33 @@ fn fill_from_approval(c: &mut TicketContext, req: &palisade_proto::approvals::Ap
     c.status = Some(req.status.as_str().to_owned());
     c.policy.id = Some(req.policy_id.clone());
     c.policy.version = Some(req.policy_version.to_string());
+    let scope = req
+        .exception
+        .as_ref()
+        .map_or(GrantScope::Computer, |ex| match ex.scope {
+            ApprovalScope::Computer => GrantScope::Computer,
+            ApprovalScope::Computers => GrantScope::Computers,
+            ApprovalScope::ComputerGroup => GrantScope::ComputerGroup,
+            ApprovalScope::Tenant => GrantScope::Tenant,
+            ApprovalScope::Global => GrantScope::Global,
+        });
+    let duration_secs = if let Some(ex) = &req.exception {
+        u64::try_from(
+            ex.review_by_unix_secs
+                .saturating_sub(req.created_at_unix_secs),
+        )
+        .unwrap_or(0)
+        .max(1)
+    } else if matches!(
+        req.request_type,
+        RequestType::Elevate | RequestType::TemporaryAuditSession | RequestType::JitAdmin
+    ) {
+        DEFAULT_ELEVATION_REQUEST_DURATION_SECS
+    } else {
+        default_duration_secs.max(1)
+    };
+    c.requested.scope = Some(scope);
+    c.requested.duration_secs = Some(duration_secs);
 }
 
 fn surface_sync_failure(
@@ -795,11 +841,32 @@ async fn inbound(
             format!("a callback is at most {MAX_INBOUND_BYTES} bytes"),
         );
     }
+    let now = state.now_secs();
+    for (bucket_key, scope) in [
+        (client_ip_from_headers(&headers), "itsm_inbound"),
+        (format!("{tenant}:{id}"), "itsm_inbound_connector"),
+    ] {
+        if let Err(retry) =
+            state
+                .rate_limiter
+                .check_and_record(&bucket_key, scope, INBOUND_RATE_LIMIT_PER_MIN, now)
+        {
+            let mut res = problem_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate-limited",
+                "Too many requests",
+                format!("rate limit exceeded; retry after {retry}s"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
+                res.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            return res;
+        }
+    }
     let pairs: Vec<(String, String)> = headers
         .iter()
         .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
         .collect();
-    let now = state.now_secs();
     let outcome = state.itsm.inbound(&tenant, &id, &pairs, &body, now).await;
     let (status, response, audit_outcome, detail) = match outcome {
         Ok(o) => {
@@ -1139,6 +1206,17 @@ fn apply_one(
         }
     }
     if d.outcome == MappedState::Approved {
+        if d.ticket_approver
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(
+                "ticket approver identity is missing; separation of duties cannot be verified"
+                    .to_owned()
+                    .into(),
+            );
+        }
         let triggers = dual_control_triggers(state, &req, d.grant);
         if !triggers.is_empty() {
             return Err(GatewayError::DualControlRequired(triggers)

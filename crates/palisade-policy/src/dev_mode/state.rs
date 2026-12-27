@@ -15,6 +15,13 @@ use super::model::{
     MAX_TENANT_DURATION_SECS, MIN_SESSION_DURATION_SECS, UserContext,
 };
 
+/// Maximum number of times a single developer-mode session may be renewed.
+pub const MAX_SESSION_RENEWALS: u32 = 3;
+
+/// Maximum cumulative duration (in seconds) a single developer-mode session
+/// may stay active across initial activation and all renewals (24 hours).
+pub const MAX_CUMULATIVE_SESSION_DURATION_SECS: u64 = MAX_TENANT_DURATION_SECS;
+
 /// Paired wall-clock and monotonic time sample supplied by the caller.
 ///
 /// Using both bounds prevents wall-clock rollback or forward jumps from
@@ -230,6 +237,24 @@ pub enum DevModeError {
     OutsideScheduledWindow,
     /// Device risk level is too high to activate, renew, or resume developer mode.
     DeviceRiskTooHigh(DeviceRiskLevel),
+    /// Session has already expired (or suffered clock regression) and cannot be renewed.
+    SessionExpired,
+    /// Session reached the maximum permitted number of renewals.
+    RenewalLimitExceeded {
+        /// Renewals already performed on this session.
+        renewal_count: u32,
+        /// Maximum renewals permitted per session.
+        max_renewals: u32,
+    },
+    /// Renewal would exceed the maximum cumulative lifetime for a single session.
+    CumulativeDurationExceeded {
+        /// Total session span in seconds if the renewal were granted.
+        total_secs: u64,
+        /// Maximum permitted cumulative session lifetime in seconds.
+        max_secs: u64,
+    },
+    /// Renewal of an approval-gated profile requires explicit approver sign-off.
+    ReapprovalRequired,
 }
 
 impl fmt::Display for DevModeError {
@@ -277,6 +302,26 @@ impl fmt::Display for DevModeError {
                     "device risk level {level:?} prevents developer mode activation"
                 )
             }
+            Self::SessionExpired => {
+                f.write_str("developer mode session has already expired and cannot be renewed")
+            }
+            Self::RenewalLimitExceeded {
+                renewal_count,
+                max_renewals,
+            } => write!(
+                f,
+                "session has already been renewed {renewal_count} time(s) (maximum {max_renewals})"
+            ),
+            Self::CumulativeDurationExceeded {
+                total_secs,
+                max_secs,
+            } => write!(
+                f,
+                "cumulative session duration {total_secs}s exceeds maximum {max_secs}s"
+            ),
+            Self::ReapprovalRequired => {
+                f.write_str("renewal of an approval-gated profile requires approver sign-off")
+            }
         }
     }
 }
@@ -317,6 +362,12 @@ pub struct DevModeSession {
     pub persist_across_logoff: bool,
     /// Whether high device risk suspends this session.
     pub suspend_on_high_risk: bool,
+    /// UTC timestamp when this session first became active (preserved across renewals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_started_at_utc: Option<i64>,
+    /// Monotonic timestamp when this session first became active (preserved across renewals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_started_at_mono: Option<u64>,
     /// UTC timestamp when the current active period started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_utc: Option<i64>,
@@ -362,6 +413,8 @@ impl DevModeSession {
             expiring_lead_secs: profile.dev_mode.expiring_lead_secs,
             persist_across_logoff: profile.dev_mode.persist_across_logoff,
             suspend_on_high_risk: profile.dev_mode.suspend_on_high_risk,
+            initial_started_at_utc: None,
+            initial_started_at_mono: None,
             started_at_utc: None,
             started_at_mono: None,
             expires_at_utc: None,
@@ -492,6 +545,8 @@ impl DevModeSession {
         self.suspend_on_high_risk = profile.dev_mode.suspend_on_high_risk;
         self.renewal_count = 0;
         self.match_count = 0;
+        self.initial_started_at_utc = None;
+        self.initial_started_at_mono = None;
         self.last_clock = now;
         self.state = DevModeState::Requested;
 
@@ -563,10 +618,15 @@ impl DevModeSession {
     /// Renews an [`DevModeState::Active`] or [`DevModeState::Expiring`] session
     /// with a fresh justification.
     ///
+    /// Sessions governed by [`EntryMethod::Approval`] cannot self-renew via this
+    /// method and require [`Self::renew_with_approver`].
+    ///
     /// # Errors
     ///
-    /// Returns [`DevModeError`] if not active/expiring, risk is too high,
-    /// justification is blank or unchanged, MFA/ticket is missing, or duration is invalid.
+    /// Returns [`DevModeError`] if not active/expiring, already expired, renewal
+    /// or cumulative lifetime caps are exceeded, approval sign-off is required,
+    /// risk is too high, justification is blank or unchanged, MFA/ticket is
+    /// missing, or duration is invalid.
     pub fn renew(
         &mut self,
         profile: &DeveloperProfile,
@@ -574,10 +634,52 @@ impl DevModeSession {
         req: RenewalRequest,
         now: ClockSample,
     ) -> Result<DevModeTransitionEvent, DevModeError> {
+        self.renew_inner(profile, risk, None, req, now)
+    }
+
+    /// Renews an [`DevModeState::Active`] or [`DevModeState::Expiring`] session
+    /// with explicit approver sign-off (required for [`EntryMethod::Approval`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DevModeError`] under the same conditions as [`Self::renew`],
+    /// including [`DevModeError::ReapprovalRequired`] if `approver` is blank.
+    pub fn renew_with_approver(
+        &mut self,
+        profile: &DeveloperProfile,
+        risk: DeviceRiskLevel,
+        approver: String,
+        req: RenewalRequest,
+        now: ClockSample,
+    ) -> Result<DevModeTransitionEvent, DevModeError> {
+        self.renew_inner(profile, risk, Some(approver), req, now)
+    }
+
+    fn renew_inner(
+        &mut self,
+        profile: &DeveloperProfile,
+        risk: DeviceRiskLevel,
+        approver: Option<String>,
+        req: RenewalRequest,
+        now: ClockSample,
+    ) -> Result<DevModeTransitionEvent, DevModeError> {
         if !self.is_allowing() {
             return Err(DevModeError::InvalidTransition {
                 from: self.state,
                 action: "renew",
+            });
+        }
+        let mono_regressed = now.mono_secs < self.last_clock.mono_secs;
+        let backward_wall_jump =
+            self.last_clock.utc_secs.saturating_sub(now.utc_secs) > MAX_CLOCK_JUMP_DRIFT_SECS;
+        if mono_regressed || backward_wall_jump || self.remaining_secs(now) == 0 {
+            self.clear_to_off(now);
+            return Err(DevModeError::SessionExpired);
+        }
+        if self.renewal_count >= MAX_SESSION_RENEWALS {
+            return Err(DevModeError::RenewalLimitExceeded {
+                renewal_count: self.renewal_count,
+                max_renewals: MAX_SESSION_RENEWALS,
             });
         }
         if self.suspend_on_high_risk && risk.is_high_or_above() {
@@ -591,6 +693,12 @@ impl DevModeSession {
             return Err(DevModeError::JustificationNotFresh);
         }
         let ticket_ref = normalize_opt(req.ticket_ref).or_else(|| self.ticket_ref.clone());
+        let approver_clean = normalize_opt(approver);
+        let requires_approval = matches!(profile.dev_mode.entry, EntryMethod::Approval { .. })
+            || matches!(self.entry_method, EntryMethod::Approval { .. });
+        if requires_approval && approver_clean.is_none() {
+            return Err(DevModeError::ReapprovalRequired);
+        }
         match &profile.dev_mode.entry {
             EntryMethod::SelfService {
                 require_mfa,
@@ -621,8 +729,32 @@ impl DevModeSession {
                 .unwrap_or(profile.dev_mode.default_duration_secs),
             profile.dev_mode.max_duration_secs,
         )?;
+        let init_utc = self
+            .initial_started_at_utc
+            .or(self.started_at_utc)
+            .unwrap_or(now.utc_secs);
+        let init_mono = self
+            .initial_started_at_mono
+            .or(self.started_at_mono)
+            .unwrap_or(now.mono_secs);
+        let dur_i64 = i64::try_from(duration_secs).unwrap_or(i64::MAX);
+        let new_exp_utc = now.utc_secs.saturating_add(dur_i64);
+        let new_exp_mono = now.mono_secs.saturating_add(duration_secs);
+        let wall_total = u64::try_from(new_exp_utc.saturating_sub(init_utc).max(0)).unwrap_or(0);
+        let mono_total = new_exp_mono.saturating_sub(init_mono);
+        let total_secs = wall_total.max(mono_total);
+        if total_secs > MAX_CUMULATIVE_SESSION_DURATION_SECS {
+            return Err(DevModeError::CumulativeDurationExceeded {
+                total_secs,
+                max_secs: MAX_CUMULATIVE_SESSION_DURATION_SECS,
+            });
+        }
+
         self.justification = fresh_justification;
         self.ticket_ref = ticket_ref;
+        if let Some(a) = approver_clean {
+            self.approver = Some(a);
+        }
         self.duration_secs = duration_secs;
         self.renewal_count = self.renewal_count.saturating_add(1);
         self.activate_window(duration_secs, now);
@@ -766,6 +898,12 @@ impl DevModeSession {
 
     fn activate_window(&mut self, duration_secs: u64, now: ClockSample) {
         let dur_i64 = i64::try_from(duration_secs).unwrap_or(i64::MAX);
+        if self.initial_started_at_utc.is_none() {
+            self.initial_started_at_utc = Some(now.utc_secs);
+        }
+        if self.initial_started_at_mono.is_none() {
+            self.initial_started_at_mono = Some(now.mono_secs);
+        }
         self.started_at_utc = Some(now.utc_secs);
         self.started_at_mono = Some(now.mono_secs);
         self.expires_at_utc = Some(now.utc_secs.saturating_add(dur_i64));
@@ -780,6 +918,8 @@ impl DevModeSession {
 
     fn clear_to_off(&mut self, now: ClockSample) {
         self.state = DevModeState::Off;
+        self.initial_started_at_utc = None;
+        self.initial_started_at_mono = None;
         self.expires_at_utc = None;
         self.expires_at_mono = None;
         self.last_clock = now;

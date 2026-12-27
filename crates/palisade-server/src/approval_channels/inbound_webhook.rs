@@ -50,6 +50,10 @@ pub const INFLIGHT_TTL_SECS: i64 = 120;
 pub const MAX_IDEMPOTENCY_KEYS_PER_INTEGRATION: usize = 512;
 /// Most remembered idempotency keys kept across all integrations.
 pub const MAX_IDEMPOTENCY_KEYS: usize = 4096;
+/// Most remembered signed-request replay entries kept per integration.
+pub const MAX_REPLAY_ENTRIES_PER_INTEGRATION: usize = 512;
+/// Most remembered signed-request replay entries kept across all integrations.
+pub const MAX_REPLAY_ENTRIES: usize = 4096;
 
 /// What a mapped external value means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +305,15 @@ pub enum IdempotencyClaim {
     Conflict,
     /// Still being processed.
     InFlight,
+    /// Signed `(integration_id, ts, sha256(body))` request was already seen
+    /// under a different `Idempotency-Key` within the replay window.
+    SignatureReplay,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct InboundReplayRecord {
+    idempotency_key: String,
+    exp: i64,
 }
 
 /// Stored value for an idempotency key (`Option<EntryValue>` in storage so
@@ -320,17 +333,30 @@ fn entry_is_live(entry: &Option<EntryValue>, now_secs: i64) -> bool {
     }
 }
 
-/// Idempotency keys per integration.
+/// Idempotency keys and signed-request replay state per integration.
 #[derive(Debug, Default)]
 pub struct InboundRegistry {
     /// `(integration, key) -> response` (or bounded in-flight lease).
     keys: Tracked<TouchMap<(String, String), Option<EntryValue>>>,
+    /// `(integration, body_digest, timestamp) -> replay record` preventing
+    /// replays with fresh `Idempotency-Key` headers from bypassing replay
+    /// protection or evicting the idempotency cache.
+    replays: Tracked<TouchMap<(String, String, i64), InboundReplayRecord>>,
 }
 
 impl InboundRegistry {
     /// The stored state (ADR 0023).
-    pub(crate) fn part(&self) -> Part<'_> {
-        Part::touched("approval_callback", &self.keys, |s| s, |s| s, |_, _| None)
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            Part::touched("approval_callback", &self.keys, |s| s, |s| s, |_, _| None),
+            Part::touched(
+                "approval_inbound_replay",
+                &self.replays,
+                |s| s,
+                |s| s,
+                |_, _| None,
+            ),
+        ]
     }
 
     fn count_for(
@@ -397,6 +423,96 @@ impl InboundRegistry {
         true
     }
 
+    fn make_replay_room(
+        replays: &mut TouchMap<(String, String, i64), InboundReplayRecord>,
+        integration_id: &str,
+        now_secs: i64,
+    ) {
+        let count_for = |map: &TouchMap<(String, String, i64), InboundReplayRecord>| {
+            map.keys().filter(|(i, _, _)| i == integration_id).count()
+        };
+        if count_for(replays) < MAX_REPLAY_ENTRIES_PER_INTEGRATION
+            && replays.len() < MAX_REPLAY_ENTRIES
+        {
+            return;
+        }
+        replays.retain(|_, v| v.exp > now_secs);
+        while count_for(replays) >= MAX_REPLAY_ENTRIES_PER_INTEGRATION {
+            let Some(victim) = replays
+                .iter()
+                .filter(|((i, _, _), _)| i == integration_id)
+                .min_by(|a, b| a.1.exp.cmp(&b.1.exp).then_with(|| a.0.cmp(b.0)))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            replays.remove(&victim);
+        }
+        while replays.len() >= MAX_REPLAY_ENTRIES {
+            let Some(victim) = replays
+                .iter()
+                .min_by(|a, b| a.1.exp.cmp(&b.1.exp).then_with(|| a.0.cmp(b.0)))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            replays.remove(&victim);
+        }
+    }
+
+    /// Claims `key` for a signed request `(integration_id, ts, digest)`.
+    ///
+    /// Replays carrying the same `key` and `digest` still return the cached
+    /// idempotent response; replays carrying a fresh `key` for an already-seen
+    /// `(integration_id, ts, digest)` are rejected with
+    /// [`IdempotencyClaim::SignatureReplay`] without mutating or evicting the
+    /// idempotency cache.
+    pub fn claim_signed(
+        &self,
+        integration_id: &str,
+        ts: i64,
+        key: &str,
+        digest: &str,
+        now_secs: i64,
+    ) -> IdempotencyClaim {
+        let mut keys = lock_tracked(&self.keys);
+        let mut replays = lock_tracked(&self.replays);
+        let k = (integration_id.to_owned(), key.to_owned());
+        let rk = (integration_id.to_owned(), digest.to_owned(), ts);
+        let in_flight = Some(EntryValue::InFlight {
+            in_flight_exp: now_secs.saturating_add(INFLIGHT_TTL_SECS),
+        });
+        match keys.get(&k) {
+            Some(Some(EntryValue::Completed(r))) if r.exp > now_secs => {
+                return if r.body_digest == digest {
+                    IdempotencyClaim::Replay(r.clone())
+                } else {
+                    IdempotencyClaim::Conflict
+                };
+            }
+            Some(Some(EntryValue::InFlight { in_flight_exp })) if *in_flight_exp > now_secs => {
+                return IdempotencyClaim::InFlight;
+            }
+            _ => {}
+        }
+        if replays.get(&rk).is_some_and(|r| r.exp > now_secs) {
+            return IdempotencyClaim::SignatureReplay;
+        }
+        if !keys.contains_key(&k) && !Self::make_room(&mut keys, integration_id, now_secs) {
+            return IdempotencyClaim::InFlight;
+        }
+        keys.insert(k, in_flight);
+        Self::make_replay_room(&mut replays, integration_id, now_secs);
+        replays.insert(
+            rk,
+            InboundReplayRecord {
+                idempotency_key: key.to_owned(),
+                exp: now_secs.saturating_add(2 * REPLAY_WINDOW_SECS),
+            },
+        );
+        IdempotencyClaim::Fresh
+    }
+
     /// Claims `key` for a request with body digest `digest`.
     pub fn claim(
         &self,
@@ -459,6 +575,21 @@ impl InboundRegistry {
                 exp: now_secs.saturating_add(IDEMPOTENCY_TTL_SECS),
             })),
         );
+    }
+
+    /// Releases a claimed key and its associated signed-request replay entry
+    /// (for example after a transient 5xx failure so the caller may retry).
+    pub fn release_signed(&self, integration_id: &str, ts: i64, key: &str, digest: &str) {
+        let mut keys = lock_tracked(&self.keys);
+        let mut replays = lock_tracked(&self.replays);
+        let k = (integration_id.to_owned(), key.to_owned());
+        if matches!(keys.get(&k), Some(None | Some(EntryValue::InFlight { .. }))) {
+            keys.remove(&k);
+            let rk = (integration_id.to_owned(), digest.to_owned(), ts);
+            if replays.get(&rk).is_some_and(|r| r.idempotency_key == key) {
+                replays.remove(&rk);
+            }
+        }
     }
 
     /// Releases a claimed key without storing a response (so the caller

@@ -11,7 +11,7 @@ use std::sync::PoisonError;
 use palisade_policy::dev_mode::{
     ActivationRequest, ClockSample, DevModeEndReason, DevModeError, DevModeSession, DevModeState,
     DevModeTransitionEvent, DevProfileLintReport, DeveloperProfile, DeviceContext, DeviceRiskLevel,
-    MAX_TENANT_DURATION_SECS, RenewalRequest, UserContext, lint_developer_profile,
+    EntryMethod, MAX_TENANT_DURATION_SECS, RenewalRequest, UserContext, lint_developer_profile,
 };
 use palisade_policy::model::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -764,21 +764,7 @@ impl DevModeStore {
             .sessions
             .get_mut(session_id)
             .ok_or_else(|| DevModeStoreError::SessionNotFound(session_id.to_owned()))?;
-        let same_principal_id = approver_id
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .is_some_and(|a| {
-                rec.requested_by_id
-                    .as_deref()
-                    .is_some_and(|r| r.trim().eq_ignore_ascii_case(a))
-            });
-        let same_requester = rec
-            .requested_by
-            .as_deref()
-            .is_some_and(|r| r.trim().eq_ignore_ascii_case(approver_clean));
-        let same_target_user = !rec.username.trim().is_empty()
-            && rec.username.trim().eq_ignore_ascii_case(approver_clean);
-        if same_principal_id || same_requester || same_target_user {
+        if Self::is_same_principal_or_target(rec, approver_id, approver_clean) {
             return Err(DevModeStoreError::SelfApprovalNotAllowed);
         }
         let ev = rec.session.approve(
@@ -790,7 +776,32 @@ impl DevModeStore {
         Ok((rec.clone(), ev))
     }
 
+    fn is_same_principal_or_target(
+        rec: &DevModeSessionRecord,
+        actor_id: Option<&str>,
+        actor_username: &str,
+    ) -> bool {
+        let same_principal_id = actor_id
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .is_some_and(|a| {
+                rec.requested_by_id
+                    .as_deref()
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case(a))
+            });
+        let same_requester = rec
+            .requested_by
+            .as_deref()
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case(actor_username));
+        let same_target_user = !rec.username.trim().is_empty()
+            && rec.username.trim().eq_ignore_ascii_case(actor_username);
+        same_principal_id || same_requester || same_target_user
+    }
+
     /// Renews an active or expiring developer-mode session with a fresh justification.
+    ///
+    /// Sessions governed by [`EntryMethod::Approval`] require calling
+    /// [`Self::renew_session_with_actor`] so separation of duties is enforced.
     ///
     /// # Errors
     ///
@@ -799,6 +810,29 @@ impl DevModeStore {
         &self,
         tenant_id: &str,
         session_id: &str,
+        risk: DeviceRiskLevel,
+        req: RenewalRequest,
+        now_utc: i64,
+    ) -> Result<(DevModeSessionRecord, DevModeTransitionEvent), DevModeStoreError> {
+        self.renew_session_with_actor(tenant_id, session_id, None, None, risk, req, now_utc)
+    }
+
+    /// Renews an active or expiring developer-mode session, enforcing separation
+    /// of duties for [`EntryMethod::Approval`] profiles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DevModeStoreError::SelfApprovalNotAllowed`] when the acting
+    /// principal matches the requester or target developer on an approval-gated
+    /// profile, or [`DevModeStoreError`] on missing session/profile or policy
+    /// validation failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn renew_session_with_actor(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        actor_id: Option<&str>,
+        actor_username: Option<&str>,
         risk: DeviceRiskLevel,
         req: RenewalRequest,
         now_utc: i64,
@@ -825,9 +859,26 @@ impl DevModeStore {
             .sessions
             .get_mut(session_id)
             .ok_or_else(|| DevModeStoreError::SessionNotFound(session_id.to_owned()))?;
-        let ev = rec
-            .session
-            .renew(&profile, risk, req, Self::server_clock(now_utc))?;
+        let requires_approval = matches!(profile.dev_mode.entry, EntryMethod::Approval { .. })
+            || matches!(rec.session.entry_method, EntryMethod::Approval { .. });
+        let ev = if requires_approval {
+            let Some(actor_clean) = actor_username.map(str::trim).filter(|a| !a.is_empty()) else {
+                return Err(DevModeStoreError::Policy(DevModeError::ReapprovalRequired));
+            };
+            if Self::is_same_principal_or_target(rec, actor_id, actor_clean) {
+                return Err(DevModeStoreError::SelfApprovalNotAllowed);
+            }
+            rec.session.renew_with_approver(
+                &profile,
+                risk,
+                actor_clean.to_owned(),
+                req,
+                Self::server_clock(now_utc),
+            )?
+        } else {
+            rec.session
+                .renew(&profile, risk, req, Self::server_clock(now_utc))?
+        };
         Ok((rec.clone(), ev))
     }
 

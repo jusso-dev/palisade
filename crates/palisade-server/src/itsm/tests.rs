@@ -828,7 +828,10 @@ async fn a_refused_decision_is_tried_again_with_backoff_until_it_applies() {
     svc.dispatch(TENANT, "table-api", TriggerKind::ApprovalCreated, &ctx, NOW)
         .await
         .unwrap();
-    mock.set_ticket("sys1", |t| t["approval"] = json!("approved"));
+    mock.set_ticket("sys1", |t| {
+        t["approval"] = json!("approved");
+        t["approver"] = json!({"name": "pat.approver"});
+    });
 
     let mut news = Vec::new();
     for at in [NOW + 60, NOW + 120, NOW + 180] {
@@ -884,6 +887,7 @@ async fn widening_ticket_is_refused_and_flagged() {
     .unwrap();
     mock.set_ticket("sys1", |t| {
         t["approval"] = json!("approved");
+        t["approver"] = json!({"name": "pat.approver"});
         t["u_approved_scope"] = json!("global");
     });
     let r = svc
@@ -1057,7 +1061,10 @@ async fn signed_callback_syncs_state_and_bad_signatures_are_refused() {
     )
     .await
     .unwrap();
-    mock.set_ticket("sys1", |t| t["approval"] = json!("approved"));
+    mock.set_ticket("sys1", |t| {
+        t["approval"] = json!("approved");
+        t["approver"] = json!({"name": "pat.approver"});
+    });
     let body = json!({"record": {"id": "sys1", "approval": "approved"}})
         .to_string()
         .into_bytes();
@@ -2487,8 +2494,10 @@ async fn api_ticket_cannot_replace_a_second_approver() {
         .set_config(&tenant, cfg)
         .unwrap();
     let id = api.ticketed_request(&admin, "grp-sensitive").await;
-    api.mock
-        .set_ticket("sys1", |t| t["approval"] = json!("approved"));
+    api.mock.set_ticket("sys1", |t| {
+        t["approval"] = json!("approved");
+        t["approver"] = json!({"name": "pat.approver"});
+    });
     let refused = async |status: RequestStatus| {
         let decisions = api.decisions(&admin).await;
         assert_eq!(decisions.len(), 1);
@@ -2530,4 +2539,118 @@ async fn api_ticket_cannot_replace_a_second_approver() {
     let denied = api.decisions(&admin).await;
     assert_eq!(denied[0]["applied"], true, "{denied:?}");
     assert_eq!(api.status(&id), RequestStatus::Rejected);
+}
+
+#[tokio::test]
+async fn itsm_hardening_authoritative_requested_bounds_approver_required_and_inbound_rate_limit() {
+    // 1. Connector with ticket_driven_approvals=true MUST declare field_map.approver.
+    let mut no_approver = table_api();
+    no_approver.field_map.approver = None;
+    let issues = no_approver
+        .compile(&crate::webhooks::ssrf::SsrfPolicy::default())
+        .unwrap_err();
+    assert!(
+        issues.iter().any(|i| i.path == "field_map.approver"),
+        "{issues:?}"
+    );
+
+    // 2. fill_from_approval authoritatively populates requested scope & duration so caller cannot widen to Global/permanent.
+    let api = Api::new();
+    api.add_user("palisade-integration", "Super Admin", false);
+    let admin = api.integration_admin_token();
+    let tenant = api.tenant();
+    api.state
+        .itsm
+        .create_connector(&tenant, table_api())
+        .unwrap();
+    let req = api.state.approvals.create_request(
+        &tenant,
+        api.state.next_id(),
+        serde_json::from_value(json!({
+            "computer_id": "c1", "hostname": "WS-0042", "requester_sid": "S-1-5-21-1",
+            "requester_email": "alex@example.com", "file_name": "tool.exe",
+            "file_path": "C:\\tool.exe", "reason": "run tool"
+        }))
+        .unwrap(),
+        api.state.now_secs(),
+    );
+    let mut widened = approval_ctx(&req.id);
+    widened.requested.scope = Some(GrantScope::Global);
+    widened.requested.duration_secs = None;
+    let (st, link) = api
+        .call(
+            "POST",
+            "/api/v1/integrations/itsm/connectors/table-api/tickets",
+            &admin,
+            Some(json!({ "trigger": "approval_created", "context": widened })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{link}");
+    assert_eq!(link["requested"]["scope"], "computer");
+    assert!(
+        link["requested"]["duration_secs"].as_u64().is_some(),
+        "caller must not widen approval request to permanent: {link}"
+    );
+
+    // Ticket approving wider scope (global) is refused by narrow_grant.
+    api.mock.set_ticket("sys1", |t| {
+        t["approval"] = json!("approved");
+        t["approver"] = json!({"name": "pat.approver"});
+        t["u_approved_scope"] = json!("global");
+    });
+    let decisions = api.decisions(&admin).await;
+    assert!(decisions.is_empty(), "{decisions:?}");
+    let links = api.state.itsm.links(&tenant, false);
+    assert!(
+        links[0]
+            .decision_blocked
+            .as_deref()
+            .is_some_and(|m| m.contains("wider")),
+        "{:?}",
+        links[0].decision_blocked
+    );
+    assert_eq!(api.status(&req.id), RequestStatus::Pending);
+
+    // 3. Missing approver identity on an approved ticket fails closed (SoD cannot be bypassed).
+    api.mock.set_ticket("sys1", |t| {
+        t["approval"] = json!("approved");
+        t["approver"] = json!({});
+        t["u_approved_scope"] = json!("computer");
+    });
+    let decisions = api.decisions(&admin).await;
+    assert!(decisions.is_empty(), "{decisions:?}");
+    let links = api.state.itsm.links(&tenant, false);
+    assert!(
+        links[0]
+            .decision_blocked
+            .as_deref()
+            .is_some_and(|m| m.contains("approver identity is missing")),
+        "{:?}",
+        links[0].decision_blocked
+    );
+    assert_eq!(api.status(&req.id), RequestStatus::Pending);
+
+    // 4. Inbound webhook is rate-limited (429 + Retry-After).
+    let uri = format!("/api/v1/integrations/itsm/connectors/table-api/inbound?tenant={tenant}");
+    let mut last_status = StatusCode::OK;
+    let mut saw_retry_after = false;
+    for _ in 0..(super::routes::INBOUND_RATE_LIMIT_PER_MIN + 5) {
+        let resp = api
+            .app
+            .clone()
+            .oneshot(
+                Request::post(&uri)
+                    .body(Body::from(r#"{"record":{"id":"sys1"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        last_status = resp.status();
+        if last_status == StatusCode::TOO_MANY_REQUESTS {
+            saw_retry_after = resp.headers().contains_key(axum::http::header::RETRY_AFTER);
+            break;
+        }
+    }
+    assert_eq!(last_status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(saw_retry_after);
 }

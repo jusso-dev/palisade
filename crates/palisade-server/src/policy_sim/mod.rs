@@ -40,6 +40,16 @@ use crate::mgmt::policy_lifecycle::{
 
 /// Retention period for persisted simulation results (7 days in seconds, #192).
 pub const SIMULATION_RETENTION_SECS: i64 = 7 * 86_400;
+/// Maximum number of events replayed in a single policy simulation request.
+pub const MAX_SIMULATION_EVENTS: usize = 100_000;
+/// Maximum `top_n` cap accepted on policy simulation reports.
+pub const MAX_SIMULATION_TOP_N: usize = 500;
+/// Maximum `max_sample_paths` cap accepted per file impact entry.
+pub const MAX_SIMULATION_SAMPLE_PATHS: usize = 50;
+/// Maximum number of retained simulation records per tenant.
+pub const MAX_SIMULATIONS_PER_TENANT: usize = 200;
+/// Maximum number of policy simulations executing concurrently on blocking threads.
+pub const MAX_CONCURRENT_SIMULATIONS: usize = 4;
 
 /// Lifecycle state of a server-side simulation job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,12 +158,29 @@ impl SimulationStore {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Inserts a completed simulation record and prunes any entries whose
-    /// 7-day retention window has elapsed at `now_secs`.
+    /// Inserts a completed simulation record, prunes any entries whose 7-day
+    /// retention window has elapsed at `now_secs`, and enforces
+    /// [`MAX_SIMULATIONS_PER_TENANT`] by evicting the oldest records for the
+    /// same tenant.
     pub fn insert(&self, record: SimulationRecord, now_secs: i64) -> SimulationRecord {
         let mut map = self.lock();
         map.retain(|_, r| r.expires_at_secs > now_secs);
-        map.insert(record.id.clone(), record.clone());
+        let keep_id = record.id.clone();
+        let tenant_id = record.tenant_id.clone();
+        map.insert(keep_id.clone(), record.clone());
+        let tenant_entries: Vec<(i64, String)> = map
+            .iter()
+            .filter(|(id, r)| r.tenant_id == tenant_id && id.as_str() != keep_id.as_str())
+            .map(|(id, r)| (r.created_at_secs, id.clone()))
+            .collect();
+        if tenant_entries.len() + 1 > MAX_SIMULATIONS_PER_TENANT {
+            let excess = (tenant_entries.len() + 1) - MAX_SIMULATIONS_PER_TENANT;
+            let mut victims = tenant_entries;
+            victims.sort();
+            for (_, victim_id) in victims.into_iter().take(excess) {
+                map.remove(&victim_id);
+            }
+        }
         record
     }
 

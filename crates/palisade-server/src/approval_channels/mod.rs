@@ -460,9 +460,9 @@ impl ApprovalChannelService {
             ),
             part_value!(self.ledger, "approval_channel_log", self),
             self.email.part(),
-            self.inbound.part(),
             self.dual_control.part(),
         ];
+        parts.extend(self.inbound.parts());
         parts.extend(self.chat.parts());
         parts.extend(self.push.parts());
         parts

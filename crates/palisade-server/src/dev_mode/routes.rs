@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use palisade_policy::dev_mode::{
     DevModeEndReason, DevModeError, DevModeState, DeveloperProfile, DeviceContext, DeviceRiskLevel,
-    RenewalRequest, check_device_guard,
+    EntryMethod, RenewalRequest, check_device_guard,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -293,11 +293,30 @@ fn store_error_resp(err: DevModeStoreError) -> Response {
                 "Invalid developer mode state transition",
                 policy_err.to_string(),
             ),
+            DevModeError::SessionExpired => problem_resp(
+                StatusCode::CONFLICT,
+                "session-expired",
+                "Developer mode session expired",
+                policy_err.to_string(),
+            ),
+            DevModeError::RenewalLimitExceeded { .. } => problem_resp(
+                StatusCode::CONFLICT,
+                "renewal-limit-exceeded",
+                "Developer mode renewal limit exceeded",
+                policy_err.to_string(),
+            ),
+            DevModeError::ReapprovalRequired => problem_resp(
+                StatusCode::FORBIDDEN,
+                "reapproval-required",
+                "Approver sign-off required",
+                policy_err.to_string(),
+            ),
             DevModeError::EmptyJustification
             | DevModeError::JustificationNotFresh
             | DevModeError::MfaRequired
             | DevModeError::TicketRequired
             | DevModeError::DurationOutOfRange { .. }
+            | DevModeError::CumulativeDurationExceeded { .. }
             | DevModeError::OutsideScheduledWindow => problem_resp(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation",
@@ -495,10 +514,11 @@ async fn request_dev_mode(
         Ok(v) => v.to_string(),
         Err(r) => return *r,
     };
+    let actor_person = state.api_auth.person_behind(&principal.id);
     let (record, events) = match state.dev_mode.request_session_by(
         &principal.acting_tenant,
         session_id,
-        Some(principal.id.clone()),
+        Some(actor_person),
         Some(principal.username.clone()),
         input,
         now,
@@ -568,10 +588,11 @@ async fn approve_dev_mode(
         }
     };
     let previous = state.dev_mode.get_session(&principal.acting_tenant, &id);
+    let actor_person = state.api_auth.person_behind(&principal.id);
     let (record, ev) = match state.dev_mode.approve_session_with_actor(
         &principal.acting_tenant,
         &id,
-        Some(&principal.id),
+        Some(actor_person.as_str()),
         principal.username.clone(),
         req.duration_secs,
         state.now_secs(),
@@ -626,6 +647,29 @@ async fn renew_dev_mode(
     };
     let now = state.now_secs();
     let previous = state.dev_mode.get_session(&principal.acting_tenant, &id);
+    let requires_approval = previous.as_ref().is_some_and(|rec| {
+        matches!(rec.session.entry_method, EntryMethod::Approval { .. })
+            || state
+                .dev_mode
+                .get_profile(&principal.acting_tenant, &rec.profile_id)
+                .is_some_and(|p| matches!(p.dev_mode.entry, EntryMethod::Approval { .. }))
+    });
+    let principal = if requires_approval {
+        match authorize_request(
+            &state,
+            &headers,
+            &Method::POST,
+            perm_step_up(ELEVATION_APPROVE),
+            None,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        }
+    } else {
+        principal
+    };
     let mut effective_risk = req.device_risk;
     if let Some(prev_rec) = previous.as_ref()
         && let Some(comp) = lookup_inventory_computer(
@@ -646,9 +690,13 @@ async fn renew_dev_mode(
             return store_error_resp(DevModeStoreError::Policy(err));
         }
     }
-    let (record, ev) = match state.dev_mode.renew_session(
+    let actor_person = requires_approval.then(|| state.api_auth.person_behind(&principal.id));
+    let actor_username = requires_approval.then_some(principal.username.as_str());
+    let (record, ev) = match state.dev_mode.renew_session_with_actor(
         &principal.acting_tenant,
         &id,
+        actor_person.as_deref(),
+        actor_username,
         effective_risk,
         RenewalRequest {
             justification: req.justification,
