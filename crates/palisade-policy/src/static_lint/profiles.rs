@@ -8,9 +8,18 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yaml_rust2::{Yaml, YamlLoader};
 
+use crate::dsl::parse::{self, Node, Value};
+use crate::dsl::{Limits, Location, YamlDocument, YamlError, YamlErrorKind};
 use crate::model::{Date, RuleId, RuleSetId, Timestamp};
+
+/// Strict parser bounds for `.palisade-lint.yaml` configuration files.
+const LINT_CONFIG_LIMITS: Limits = Limits {
+    max_bytes: 1024 * 1024,
+    max_depth: 16,
+    max_nodes: 16_384,
+    max_lookahead: 64 * 1024,
+};
 
 use super::registry::{LintCategory, LintSeverity, lookup_lint, resolve_lint_spec};
 use super::{Diagnostic, FailOn, SuppressionInfo};
@@ -188,54 +197,74 @@ impl LintConfig {
     ///
     /// Returns [`ConfigError`] on invalid YAML, unknown profile/rule/severity, or wrong types.
     pub fn from_yaml(input: &str) -> Result<Self, ConfigError> {
-        let docs = YamlLoader::load_from_str(input).map_err(|e| ConfigError {
+        if input.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        let mut root: Option<Node> = None;
+        parse::parse_config(input, &LINT_CONFIG_LIMITS, |node| {
+            root = Some(node);
+            Ok(())
+        })
+        .map_err(|e| ConfigError {
             message: format!("invalid .palisade-lint.yaml syntax: {e}"),
         })?;
-        let Some(root) = docs.first() else {
+        let Some(root) = root else {
             return Ok(Self::default());
         };
-        let map = root.as_hash().ok_or_else(|| ConfigError {
-            message: ".palisade-lint.yaml root must be a mapping".to_owned(),
-        })?;
+        if matches!(root.value, Value::Null) {
+            return Ok(Self::default());
+        }
+        let Value::Map(map) = &root.value else {
+            return Err(ConfigError {
+                message: ".palisade-lint.yaml root must be a mapping".to_owned(),
+            });
+        };
 
         let mut cfg = Self::default();
-        for (k, v) in map {
-            let key = k.as_str().ok_or_else(|| ConfigError {
-                message: ".palisade-lint.yaml keys must be strings".to_owned(),
-            })?;
-            match key {
+        for entry in &map.entries {
+            match entry.key.as_str() {
                 "extends" | "profile" => {
-                    let raw = v.as_str().ok_or_else(|| ConfigError {
-                        message: format!("`{key}` must be a profile name string"),
-                    })?;
+                    let Value::Str(raw) = &entry.value.value else {
+                        return Err(ConfigError {
+                            message: format!("`{}` must be a profile name string", entry.key),
+                        });
+                    };
                     cfg.profile = ProfileId::parse(raw).ok_or_else(|| ConfigError {
                         message: format!("unknown lint profile `{raw}`"),
                     })?;
                 }
                 "fail_on" | "fail-on" => {
-                    let raw = v.as_str().ok_or_else(|| ConfigError {
-                        message: format!("`{key}` must be a severity string"),
-                    })?;
+                    let Value::Str(raw) = &entry.value.value else {
+                        return Err(ConfigError {
+                            message: format!("`{}` must be a severity string", entry.key),
+                        });
+                    };
                     cfg.fail_on = FailOn::parse(raw).ok_or_else(|| ConfigError {
                         message: format!("invalid fail_on severity `{raw}`"),
                     })?;
                 }
                 "show_suppressed" | "show-suppressed" => {
-                    cfg.show_suppressed = v.as_bool().ok_or_else(|| ConfigError {
-                        message: format!("`{key}` must be a boolean"),
-                    })?;
+                    let Value::Bool(flag) = entry.value.value else {
+                        return Err(ConfigError {
+                            message: format!("`{}` must be a boolean", entry.key),
+                        });
+                    };
+                    cfg.show_suppressed = flag;
                 }
                 "rules" => {
-                    let rules = v.as_hash().ok_or_else(|| ConfigError {
-                        message: "`rules` must be a mapping of lint IDs to severities".to_owned(),
-                    })?;
-                    for (rk, rv) in rules {
-                        let rkey = rk.as_str().ok_or_else(|| ConfigError {
-                            message: "`rules` keys must be strings".to_owned(),
-                        })?;
-                        let rval = rv.as_str().ok_or_else(|| ConfigError {
-                            message: format!("rule `{rkey}` value must be a string"),
-                        })?;
+                    let Value::Map(rules) = &entry.value.value else {
+                        return Err(ConfigError {
+                            message: "`rules` must be a mapping of lint IDs to severities"
+                                .to_owned(),
+                        });
+                    };
+                    for rule_entry in &rules.entries {
+                        let rkey = rule_entry.key.as_str();
+                        let Value::Str(rval) = &rule_entry.value.value else {
+                            return Err(ConfigError {
+                                message: format!("rule `{rkey}` value must be a string"),
+                            });
+                        };
                         let action = if rval.eq_ignore_ascii_case("off") {
                             RuleAction::Off
                         } else {
@@ -362,87 +391,149 @@ pub struct ScopedSuppression {
     pub entry: InlineSuppression,
 }
 
-/// Extracts `x-lint-ignore` blocks from raw YAML policy text and returns the
-/// stripped YAML (safe for strict `dsl::from_str`) plus parsed suppressions.
+/// Parses `raw_yaml` under strict [`Limits::DEFAULT`] (rejecting anchors,
+/// aliases, tags, and oversized/over-nested inputs), extracts and removes
+/// inline `x-lint-ignore` annotations directly from the parsed AST, and
+/// decodes the resulting policy document with preserved source locations.
+pub(crate) fn parse_yaml_with_suppressions(
+    raw_yaml: &str,
+) -> Result<(YamlDocument, String, Vec<ScopedSuppression>), YamlError> {
+    let mut root: Option<Node> = None;
+    parse::parse(raw_yaml, &Limits::DEFAULT, true, |node| {
+        root = Some(node);
+        Ok(())
+    })?;
+    let mut root = root.ok_or_else(|| {
+        YamlError::new(YamlErrorKind::Syntax, "the input holds no YAML document")
+            .at(Location { line: 1, column: 1 })
+    })?;
+    let mut suppressions = Vec::new();
+    let stripped_any = extract_and_strip_suppressions_from_node(&mut root, &mut suppressions);
+    let doc = crate::dsl::decode_document(root)?;
+    let raw_for_format = if stripped_any {
+        strip_x_lint_ignore_lines(raw_yaml)
+    } else {
+        raw_yaml.to_owned()
+    };
+    Ok((doc, raw_for_format, suppressions))
+}
+
+/// Extracts `x-lint-ignore` blocks from raw YAML policy text under strict
+/// [`Limits::DEFAULT`] and returns the stripped YAML (safe for strict
+/// `dsl::from_str`) plus parsed suppressions.
 #[must_use]
 pub fn extract_yaml_suppressions(raw_yaml: &str) -> (String, Vec<ScopedSuppression>) {
     let mut suppressions = Vec::new();
-    if let Ok(docs) = YamlLoader::load_from_str(raw_yaml)
-        && let Some(root) = docs.first()
+    let mut root: Option<Node> = None;
+    let mut stripped_any = false;
+    if parse::parse(raw_yaml, &Limits::DEFAULT, true, |node| {
+        root = Some(node);
+        Ok(())
+    })
+    .is_ok()
+        && let Some(mut node) = root
     {
-        collect_suppressions_from_yaml(root, &mut suppressions);
+        stripped_any = extract_and_strip_suppressions_from_node(&mut node, &mut suppressions);
     }
-    let stripped = strip_x_lint_ignore_lines(raw_yaml);
+    let stripped = if stripped_any {
+        strip_x_lint_ignore_lines(raw_yaml)
+    } else {
+        raw_yaml.to_owned()
+    };
     (stripped, suppressions)
 }
 
-fn collect_suppressions_from_yaml(root: &Yaml, out: &mut Vec<ScopedSuppression>) {
-    let Some(map) = root.as_hash() else {
-        return;
+fn extract_and_strip_suppressions_from_node(
+    root: &mut Node,
+    out: &mut Vec<ScopedSuppression>,
+) -> bool {
+    let Value::Map(map) = &mut root.value else {
+        return false;
     };
-    if let Some(ignore_node) = yaml_get(map, "x-lint-ignore") {
-        parse_ignore_list(ignore_node, SuppressionTarget::Document, out);
+    let mut removed_any = false;
+    if let Some(entry) = map.remove("x-lint-ignore") {
+        removed_any = true;
+        parse_ignore_list(&entry.value, SuppressionTarget::Document, out);
     }
-    if let Some(policy_map) = yaml_get(map, "policy").and_then(Yaml::as_hash)
-        && let Some(ignore_node) = yaml_get(policy_map, "x-lint-ignore")
+    if let Some(policy_entry) = map.get_mut("policy")
+        && let Value::Map(policy_map) = &mut policy_entry.value.value
+        && let Some(entry) = policy_map.remove("x-lint-ignore")
     {
-        parse_ignore_list(ignore_node, SuppressionTarget::Document, out);
+        removed_any = true;
+        parse_ignore_list(&entry.value, SuppressionTarget::Document, out);
     }
-    if let Some(sets) = yaml_get(map, "rule_sets").and_then(Yaml::as_vec) {
+    if let Some(sets_entry) = map.get_mut("rule_sets")
+        && let Value::Seq(sets) = &mut sets_entry.value.value
+    {
         for set in sets {
-            let Some(set_map) = set.as_hash() else {
+            let Value::Map(set_map) = &mut set.value else {
                 continue;
             };
-            let set_id = yaml_get(set_map, "id")
-                .and_then(Yaml::as_str)
-                .and_then(|s| s.parse::<RuleSetId>().ok());
-            if let (Some(sid), Some(ignore_node)) = (set_id, yaml_get(set_map, "x-lint-ignore")) {
-                parse_ignore_list(ignore_node, SuppressionTarget::RuleSet(sid), out);
+            let set_id = set_map.get("id").and_then(|e| match &e.value.value {
+                Value::Str(s) => s.parse::<RuleSetId>().ok(),
+                _ => None,
+            });
+            if let Some(entry) = set_map.remove("x-lint-ignore") {
+                removed_any = true;
+                if let Some(sid) = set_id {
+                    parse_ignore_list(&entry.value, SuppressionTarget::RuleSet(sid), out);
+                }
             }
-            if let Some(rules) = yaml_get(set_map, "rules").and_then(Yaml::as_vec) {
+            if let Some(rules_entry) = set_map.get_mut("rules")
+                && let Value::Seq(rules) = &mut rules_entry.value.value
+            {
                 for rule in rules {
-                    let Some(rule_map) = rule.as_hash() else {
+                    let Value::Map(rule_map) = &mut rule.value else {
                         continue;
                     };
-                    let rule_id = yaml_get(rule_map, "id")
-                        .and_then(Yaml::as_str)
-                        .and_then(|s| s.parse::<RuleId>().ok());
-                    if let (Some(rid), Some(ignore_node)) =
-                        (rule_id, yaml_get(rule_map, "x-lint-ignore"))
-                    {
-                        parse_ignore_list(ignore_node, SuppressionTarget::Rule(rid), out);
+                    let rule_id = rule_map.get("id").and_then(|e| match &e.value.value {
+                        Value::Str(s) => s.parse::<RuleId>().ok(),
+                        _ => None,
+                    });
+                    if let Some(entry) = rule_map.remove("x-lint-ignore") {
+                        removed_any = true;
+                        if let Some(rid) = rule_id {
+                            parse_ignore_list(&entry.value, SuppressionTarget::Rule(rid), out);
+                        }
                     }
                 }
             }
         }
     }
+    removed_any
 }
 
-fn yaml_get<'a>(map: &'a yaml_rust2::yaml::Hash, key: &str) -> Option<&'a Yaml> {
-    map.get(&Yaml::String(key.to_owned()))
+fn node_str(node: &Node) -> Option<&str> {
+    match &node.value {
+        Value::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
 }
 
-fn parse_ignore_list(node: &Yaml, target: SuppressionTarget, out: &mut Vec<ScopedSuppression>) {
-    let Some(items) = node.as_vec() else {
+fn parse_ignore_list(node: &Node, target: SuppressionTarget, out: &mut Vec<ScopedSuppression>) {
+    let Value::Seq(items) = &node.value else {
         return;
     };
     for item in items {
-        let Some(m) = item.as_hash() else {
+        let Value::Map(m) = &item.value else {
             continue;
         };
-        let id = yaml_get(m, "id")
-            .and_then(Yaml::as_str)
+        let id = m
+            .get("id")
+            .and_then(|e| node_str(&e.value))
             .unwrap_or_default()
             .trim()
             .to_owned();
         if id.is_empty() {
             continue;
         }
-        let reason = yaml_get(m, "reason")
-            .and_then(Yaml::as_str)
+        let reason = m
+            .get("reason")
+            .and_then(|e| node_str(&e.value))
             .map(ToOwned::to_owned);
-        let until = yaml_get(m, "until")
-            .and_then(Yaml::as_str)
+        let until = m
+            .get("until")
+            .and_then(|e| node_str(&e.value))
             .map(ToOwned::to_owned);
         out.push(ScopedSuppression {
             target,

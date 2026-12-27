@@ -2460,3 +2460,41 @@ rule_sets:
     let human_no_raw = format_human(&rep_final, None, false);
     assert!(human_no_raw.contains("--> <policy>:1:1"));
 }
+
+#[test]
+fn yaml_alias_bombs_are_rejected_by_lint_config_and_lint_yaml() {
+    // Classic YAML alias-expansion bomb ("billion laughs").
+    let bomb = "\
+a: &a [\"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
+g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]
+";
+    assert!(LintConfig::from_yaml(bomb).is_err());
+    assert!(lint_yaml(bomb, &LintConfig::default(), &LintContext::at(now())).is_err());
+    let (_, sups) = extract_yaml_suppressions(bomb);
+    assert!(sups.is_empty());
+}
+
+#[test]
+fn lint_yaml_preserves_block_scalars_containing_x_lint_ignore_text() {
+    let yaml = "\
+schema_version: 1.0.0
+policy:
+  id: 01936b2e-8c4a-7000-8000-000000000001
+  name: Block Scalar Test
+  description: |
+    Example docs mentioning inline suppression:
+    x-lint-ignore:
+      - id: PAL3001
+        reason: not a real suppression
+  revision: 1
+  mode: audit
+";
+    let report = lint_yaml(yaml, &LintConfig::default(), &LintContext::at(now()))
+        .expect("block scalar containing x-lint-ignore text must parse cleanly");
+    assert!(report.suppressed.is_empty());
+}

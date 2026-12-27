@@ -39,6 +39,20 @@ impl Map {
     pub(crate) fn get(&self, key: &str) -> Option<&Entry> {
         self.index.get(key).and_then(|&i| self.entries.get(i))
     }
+
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Entry> {
+        let i = *self.index.get(key)?;
+        self.entries.get_mut(i)
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> Option<Entry> {
+        let pos = self.index.remove(key)?;
+        let removed = self.entries.remove(pos);
+        for (i, entry) in self.entries.iter().enumerate().skip(pos) {
+            self.index.insert(entry.key.clone(), i);
+        }
+        Some(removed)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,14 +74,38 @@ pub(crate) fn parse(
     single: bool,
     on_document: impl FnMut(Node) -> Result<(), YamlError>,
 ) -> Result<(), YamlError> {
-    parse_with(input, limits, single, true, on_document)
+    parse_with_options(input, limits, single, true, false, on_document)
 }
 
+/// Parses a bounded YAML configuration document (such as `.palisade-lint.yaml`)
+/// with the same strict limits and anchor/alias bans as [`parse`], while
+/// resolving YAML 1.2 plain scalars like `off` as strings rather than rejecting
+/// them as YAML 1.1 ambiguous scalars.
+pub(crate) fn parse_config(
+    input: &str,
+    limits: &Limits,
+    on_document: impl FnMut(Node) -> Result<(), YamlError>,
+) -> Result<(), YamlError> {
+    parse_with_options(input, limits, true, true, true, on_document)
+}
+
+#[cfg(test)]
 pub(crate) fn parse_with(
     input: &str,
     limits: &Limits,
     single: bool,
     json_fast_path: bool,
+    on_document: impl FnMut(Node) -> Result<(), YamlError>,
+) -> Result<(), YamlError> {
+    parse_with_options(input, limits, single, json_fast_path, false, on_document)
+}
+
+fn parse_with_options(
+    input: &str,
+    limits: &Limits,
+    single: bool,
+    json_fast_path: bool,
+    allow_ambiguous_scalars: bool,
     mut on_document: impl FnMut(Node) -> Result<(), YamlError>,
 ) -> Result<(), YamlError> {
     if input.len() > limits.max_bytes {
@@ -88,6 +126,7 @@ pub(crate) fn parse_with(
         stack: Vec::new(),
         roots: Vec::new(),
         nodes: 0,
+        allow_ambiguous_scalars,
     };
     if json_fast_path && is_json(input, limits.max_depth) {
         json::read(input, &mut builder)?;
@@ -499,6 +538,7 @@ struct Builder<'l> {
     stack: Vec<Frame>,
     roots: Vec<Node>,
     nodes: usize,
+    allow_ambiguous_scalars: bool,
 }
 
 impl Builder<'_> {
@@ -549,7 +589,16 @@ impl Builder<'_> {
             return Ok(());
         }
         let value = if plain {
-            resolve_plain(&text).map_err(|e| e.at(at))?
+            match resolve_plain(&text) {
+                Ok(v) => v,
+                Err(e)
+                    if self.allow_ambiguous_scalars
+                        && e.kind() == YamlErrorKind::AmbiguousScalar =>
+                {
+                    Value::Str(text)
+                }
+                Err(e) => return Err(e.at(at)),
+            }
         } else {
             Value::Str(text)
         };
