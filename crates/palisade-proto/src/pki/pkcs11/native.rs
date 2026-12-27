@@ -13,6 +13,7 @@ use cryptoki::object::{
 };
 use cryptoki::session::{Session, UserType};
 use cryptoki::types::RawAuthPin;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{
     KeyError, KeyType, Pkcs11Error, Pkcs11KeyHandle, Pkcs11Mechanism, Pkcs11Provider, PublicKey,
@@ -23,10 +24,22 @@ fn module_error(error: cryptoki::error::Error) -> Pkcs11Error {
     Pkcs11Error::Module(error.to_string())
 }
 
+struct SlotLogin {
+    refs: usize,
+    mac: crypto::MacKey,
+    pin_tag: [u8; 32],
+}
+
+impl Drop for SlotLogin {
+    fn drop(&mut self) {
+        self.pin_tag.zeroize();
+    }
+}
+
 struct ModuleState {
     library: Pkcs11,
     init_refs: usize,
-    slot_logins: BTreeMap<u64, usize>,
+    slot_logins: BTreeMap<u64, SlotLogin>,
 }
 
 fn acquire_init<E>(
@@ -44,7 +57,7 @@ fn acquire_init<E>(
 
 fn release_init(
     init_refs: &mut usize,
-    slot_logins: &mut BTreeMap<u64, usize>,
+    slot_logins: &mut BTreeMap<u64, SlotLogin>,
     finalize: impl FnOnce(),
 ) {
     if *init_refs == 0 {
@@ -57,30 +70,54 @@ fn release_init(
     }
 }
 
-fn acquire_slot_login<E>(
-    slot_logins: &mut BTreeMap<u64, usize>,
+fn acquire_slot_login(
+    slot_logins: &mut BTreeMap<u64, SlotLogin>,
     slot_id: u64,
-    login: impl FnOnce() -> Result<(), E>,
-    on_overflow: impl FnOnce() -> E,
-) -> Result<(), E> {
-    let count = slot_logins.get(&slot_id).copied().unwrap_or(0);
-    let next = count.checked_add(1).ok_or_else(on_overflow)?;
-    if count == 0 {
-        login()?;
+    pin: &[u8],
+    login: impl FnOnce() -> Result<(), Pkcs11Error>,
+) -> Result<(), Pkcs11Error> {
+    match slot_logins.entry(slot_id) {
+        Entry::Occupied(mut entry) => {
+            let existing = entry.get_mut();
+            if !existing.mac.verify(pin, &existing.pin_tag) {
+                return Err(Pkcs11Error::AuthFailed);
+            }
+            existing.refs = existing.refs.checked_add(1).ok_or_else(|| {
+                Pkcs11Error::Module("PKCS#11 slot login refcount overflow".into())
+            })?;
+            Ok(())
+        }
+        Entry::Vacant(entry) => {
+            // Generate the MAC key before calling C_Login so an RNG failure cannot
+            // leave the token logged in without a tracked SlotLogin entry.
+            let mut key = Zeroizing::new([0u8; 32]);
+            crypto::random(&mut *key).map_err(|e| Pkcs11Error::Module(e.0.into()))?;
+            let mac = crypto::MacKey::new(&key);
+            let pin_tag = mac.tag(pin);
+            login()?;
+            entry.insert(SlotLogin {
+                refs: 1,
+                mac,
+                pin_tag,
+            });
+            Ok(())
+        }
     }
-    slot_logins.insert(slot_id, next);
-    Ok(())
 }
 
-fn release_slot_login(slot_logins: &mut BTreeMap<u64, usize>, slot_id: u64, logout: impl FnOnce()) {
+fn release_slot_login(
+    slot_logins: &mut BTreeMap<u64, SlotLogin>,
+    slot_id: u64,
+    logout: impl FnOnce(),
+) {
     let should_logout = match slot_logins.entry(slot_id) {
         Entry::Occupied(mut entry) => {
-            let count = entry.get_mut();
-            if *count <= 1 {
+            let slot = entry.get_mut();
+            if slot.refs <= 1 {
                 entry.remove();
                 true
             } else {
-                *count -= 1;
+                slot.refs -= 1;
                 false
             }
         }
@@ -176,17 +213,12 @@ impl SlotSession {
             let mut guard = module
                 .lock()
                 .map_err(|_| Pkcs11Error::Module("PKCS#11 module state lock poisoned".into()))?;
-            acquire_slot_login(
-                &mut guard.slot_logins,
-                slot_id,
-                || {
-                    let pin = RawAuthPin::new(Box::new(pin.to_vec()));
-                    session
-                        .login_with_raw(UserType::User, &pin)
-                        .map_err(|_| Pkcs11Error::AuthFailed)
-                },
-                || Pkcs11Error::Module("PKCS#11 slot login refcount overflow".into()),
-            )?;
+            acquire_slot_login(&mut guard.slot_logins, slot_id, pin, || {
+                let pin = RawAuthPin::new(Box::new(pin.to_vec()));
+                session
+                    .login_with_raw(UserType::User, &pin)
+                    .map_err(|_| Pkcs11Error::AuthFailed)
+            })?;
         }
         Ok(Self {
             session: Mutex::new(Some(session)),
@@ -442,60 +474,53 @@ mod tests {
     }
 
     #[test]
-    fn slot_login_refcount_logs_in_once_and_logs_out_only_on_last_session() {
+    fn slot_login_refcount_verifies_pin_and_logs_out_only_on_last_session() {
         let mut slot_logins = BTreeMap::new();
         let mut events = Vec::new();
 
-        // Failed login does not increment count.
-        let err = acquire_slot_login(
-            &mut slot_logins,
-            1,
-            || {
-                events.push("login_1_fail");
-                Err("auth")
-            },
-            || "overflow",
-        );
-        assert_eq!(err, Err("auth"));
+        // Failed initial login does not insert a slot entry.
+        let err = acquire_slot_login(&mut slot_logins, 1, b"wrong", || {
+            events.push("login_1_fail");
+            Err(Pkcs11Error::AuthFailed)
+        });
+        assert!(matches!(err, Err(Pkcs11Error::AuthFailed)));
         assert!(!slot_logins.contains_key(&1));
 
-        // Slot 1 opens two sessions; slot 2 opens one session.
-        acquire_slot_login(
-            &mut slot_logins,
-            1,
-            || {
-                events.push("login_1");
-                Ok::<(), &str>(())
-            },
-            || "overflow",
-        )
+        // Slot 1 opens with valid PIN.
+        acquire_slot_login(&mut slot_logins, 1, b"pin-1", || {
+            events.push("login_1");
+            Ok(())
+        })
         .unwrap();
-        acquire_slot_login(
-            &mut slot_logins,
-            1,
-            || {
-                events.push("login_1_dup");
-                Ok::<(), &str>(())
-            },
-            || "overflow",
-        )
+        assert_eq!(slot_logins.get(&1).map(|s| s.refs), Some(1));
+
+        // Mismatched PIN on an active slot MUST fail with AuthFailed without altering refs.
+        let mismatch = acquire_slot_login(&mut slot_logins, 1, b"wrong-pin", || {
+            events.push("login_1_mismatch_unexpected");
+            Ok(())
+        });
+        assert!(matches!(mismatch, Err(Pkcs11Error::AuthFailed)));
+        assert_eq!(slot_logins.get(&1).map(|s| s.refs), Some(1));
+
+        // Matching PIN on an active slot succeeds and increments refs without re-running C_Login.
+        acquire_slot_login(&mut slot_logins, 1, b"pin-1", || {
+            events.push("login_1_dup");
+            Ok(())
+        })
         .unwrap();
-        acquire_slot_login(
-            &mut slot_logins,
-            2,
-            || {
-                events.push("login_2");
-                Ok::<(), &str>(())
-            },
-            || "overflow",
-        )
+        assert_eq!(slot_logins.get(&1).map(|s| s.refs), Some(2));
+
+        // Slot 2 opens independently with its own PIN.
+        acquire_slot_login(&mut slot_logins, 2, b"pin-2", || {
+            events.push("login_2");
+            Ok(())
+        })
         .unwrap();
-        assert_eq!(slot_logins.get(&1), Some(&2));
-        assert_eq!(slot_logins.get(&2), Some(&1));
+        assert_eq!(slot_logins.get(&2).map(|s| s.refs), Some(1));
 
         // Closing one session on slot 1 does not log out.
         release_slot_login(&mut slot_logins, 1, || events.push("logout_1_early"));
-        assert_eq!(slot_logins.get(&1), Some(&1));
+        assert_eq!(slot_logins.get(&1).map(|s| s.refs), Some(1));
 
         // Closing the only session on slot 2 logs out slot 2.
         release_slot_login(&mut slot_logins, 2, || events.push("logout_2"));
@@ -505,9 +530,28 @@ mod tests {
         release_slot_login(&mut slot_logins, 1, || events.push("logout_1"));
         assert!(slot_logins.is_empty());
 
+        // After logout, a new session on slot 1 can log in with a rotated PIN.
+        acquire_slot_login(&mut slot_logins, 1, b"pin-1-rotated", || {
+            events.push("login_1_rotated");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(slot_logins.get(&1).map(|s| s.refs), Some(1));
+        assert!(matches!(
+            acquire_slot_login(&mut slot_logins, 1, b"pin-1", || Ok(())),
+            Err(Pkcs11Error::AuthFailed)
+        ));
+
         assert_eq!(
             events,
-            vec!["login_1_fail", "login_1", "login_2", "logout_2", "logout_1"]
+            vec![
+                "login_1_fail",
+                "login_1",
+                "login_2",
+                "logout_2",
+                "logout_1",
+                "login_1_rotated"
+            ]
         );
     }
 
@@ -516,7 +560,7 @@ mod tests {
         #[derive(Default)]
         struct MockState {
             init_refs: usize,
-            slot_logins: BTreeMap<u64, usize>,
+            slot_logins: BTreeMap<u64, SlotLogin>,
             initialized: bool,
             logged_in_slots: BTreeMap<u64, bool>,
         }
@@ -527,6 +571,7 @@ mod tests {
             let state = Arc::clone(&state);
             threads.push(std::thread::spawn(move || {
                 let slot_id = tid % 2;
+                let pin: &[u8] = if slot_id == 0 { b"pin-0" } else { b"pin-1" };
                 for _ in 0..50 {
                     {
                         let mut g = state.lock().unwrap();
@@ -547,17 +592,19 @@ mod tests {
                         assert!(g.initialized, "login without active init");
                         let was_logged_in =
                             g.logged_in_slots.get(&slot_id).copied().unwrap_or(false);
-                        acquire_slot_login(
-                            &mut g.slot_logins,
-                            slot_id,
-                            || {
-                                assert!(!was_logged_in, "double C_Login on slot");
-                                Ok::<(), ()>(())
-                            },
-                            || (),
-                        )
+                        acquire_slot_login(&mut g.slot_logins, slot_id, pin, || {
+                            assert!(!was_logged_in, "double C_Login on slot");
+                            Ok(())
+                        })
                         .unwrap();
                         g.logged_in_slots.insert(slot_id, true);
+                        // Wrong PIN while slot is active must be rejected without altering refs.
+                        let refs_before = g.slot_logins.get(&slot_id).map(|s| s.refs);
+                        assert!(matches!(
+                            acquire_slot_login(&mut g.slot_logins, slot_id, b"wrong", || Ok(())),
+                            Err(Pkcs11Error::AuthFailed)
+                        ));
+                        assert_eq!(g.slot_logins.get(&slot_id).map(|s| s.refs), refs_before);
                     }
                     {
                         let mut g = state.lock().unwrap();
