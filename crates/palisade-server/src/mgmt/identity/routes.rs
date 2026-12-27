@@ -2295,8 +2295,12 @@ async fn scim_store_user(
         },
     );
     if !f.active {
-        // Personal access tokens stop working with the account (#187).
-        state.api_auth.revoke_user_pats(&user.id, now);
+        // Personal access tokens in this tenant stop working with the account (#187).
+        for pat in state.api_auth.list_pats(&user.id) {
+            if pat.tenant_id == c.tenant_id {
+                let _ = state.api_auth.revoke_pat(&user.id, &pat.id, now);
+            }
+        }
         let revoked = state
             .auth
             .set_user_active(&user.id, false, now)
@@ -2501,17 +2505,29 @@ async fn scim_delete_user(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    if render_user(&state, &c, &id).is_none() {
+    let Some(user) = state.auth.get_user(&id) else {
+        return scim_status(404, "user not found");
+    };
+    if user.tenant_id != c.tenant_id || render_user(&state, &c, &id).is_none() {
         return scim_status(404, "user not found");
     }
-    let now = state.now_secs();
-    for b in state.rbac.bindings_for_principal(&id) {
-        state.rbac.revoke_binding(&b.id);
+    if user.is_break_glass || user.is_instance_operator {
+        return scim_status(403, "this account cannot be deleted through SCIM");
     }
-    state.identity.remove_scim_user(&id);
-    state.api_auth.revoke_user_pats(&id, now);
+    let now = state.now_secs();
     if !state.auth.delete_user(&id, now) {
         return scim_status(403, "this account cannot be deleted through SCIM");
+    }
+    for b in state.rbac.bindings_for_principal(&id) {
+        if b.scope.tenant_id == c.tenant_id {
+            state.rbac.revoke_binding(&b.id);
+        }
+    }
+    state.identity.remove_scim_user(&id);
+    for pat in state.api_auth.list_pats(&id) {
+        if pat.tenant_id == c.tenant_id {
+            let _ = state.api_auth.revoke_pat(&id, &pat.id, now);
+        }
     }
     if let Err(r) = scim_audit(
         &state,
@@ -2530,10 +2546,27 @@ async fn scim_delete_user(
     StatusCode::NO_CONTENT.into_response()
 }
 
+fn is_scim_managed_member(state: &MgmtState, c: &Connection, user_id: &str) -> bool {
+    let Some(u) = state.auth.get_user(user_id) else {
+        return false;
+    };
+    if u.tenant_id != c.tenant_id || u.is_break_glass || u.is_instance_operator {
+        return false;
+    }
+    state
+        .identity
+        .scim_user_meta(user_id)
+        .is_some_and(|m| m.connection_id == c.id)
+}
+
 fn render_group(state: &MgmtState, c: &Connection, g: &super::ScimGroup) -> Value {
     scim::group_resource(
         g,
-        &|uid: &str| state.auth.get_user(uid).map(|u| u.display_name),
+        &|uid: &str| {
+            is_scim_managed_member(state, c, uid)
+                .then(|| state.auth.get_user(uid).map(|u| u.display_name))
+                .flatten()
+        },
         &scim_base(c),
     )
 }
@@ -2566,14 +2599,10 @@ fn valid_members(
 ) -> Result<BTreeSet<String>, Box<Response>> {
     let mut out = BTreeSet::new();
     for id in ids {
-        if state
-            .auth
-            .get_user(&id)
-            .is_none_or(|u| u.tenant_id != c.tenant_id)
-        {
+        if !is_scim_managed_member(state, c, &id) {
             return Err(Box::new(scim_err(&scim::ScimError::bad(
                 "invalidValue",
-                "a member is not a user in this tenant",
+                "a member is not a SCIM-managed user in this connection",
             ))));
         }
         out.insert(id);

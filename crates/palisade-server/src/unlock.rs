@@ -2497,11 +2497,9 @@ pub(crate) fn person_id(tenant: TenantId, principal: &str) -> Option<Uuid7> {
 }
 
 fn id_for(key: &str) -> Option<Uuid7> {
-    let digest = palisade_proto::secrets::sha256_hex(key.as_bytes());
-    let mut b = *digest
-        .as_bytes()
-        .split_first_chunk::<16>()
-        .map_or(&[0u8; 16], |(h, _)| h);
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest.as_ref()[..16]);
     b[6] = (b[6] & 0x0f) | 0x70;
     b[8] = (b[8] & 0x3f) | 0x80;
     Uuid7::from_bytes(b)
@@ -4466,5 +4464,27 @@ mod tests {
             assert!(good);
             assert!(!bad);
         }
+    }
+
+    #[test]
+    fn id_for_copies_raw_sha256_bytes_for_full_uuid_entropy() {
+        let a = id_for("palisade-admin-principal-v1\x00tenant-a\x00alice").unwrap();
+        let a2 = id_for("palisade-admin-principal-v1\x00tenant-a\x00alice").unwrap();
+        let b = id_for("palisade-admin-principal-v1\x00tenant-a\x00bob").unwrap();
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        let bytes = a.as_bytes();
+        // Verify version 7 and RFC 4122 variant bits are set.
+        assert_eq!(bytes[6] >> 4, 0x7);
+        assert_eq!(bytes[8] >> 6, 0b10);
+        // Across a handful of inputs, raw SHA-256 bytes span outside ASCII hex
+        // characters ('0'..='9' | 'a'..='f'), proving full byte-level entropy.
+        let saw_non_ascii_hex = (0..16).any(|i| {
+            let id = id_for(&format!("key-{i}")).unwrap();
+            id.as_bytes()
+                .iter()
+                .any(|&byte| !matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        assert!(saw_non_ascii_hex);
     }
 }

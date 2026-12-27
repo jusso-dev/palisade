@@ -21,9 +21,10 @@ use serde_json::{Map, Value, json};
 
 use super::MgmtState;
 use super::api::{
-    BatchItemResult, BatchResponse, IdempotencyCheck, LegalHoldTargetKind, MAX_BATCH_OPS,
-    evaluate_server_health, format_etag, hash_request_bytes, multi_status_response,
-    paginate_sorted, parse_if_match, security_headers_middleware, validate_display_name,
+    BackgroundJob, BatchItemResult, BatchResponse, IdempotencyCheck, LegalHoldTargetKind,
+    MAX_ACTIVE_JOBS_PER_TENANT, MAX_BATCH_OPS, evaluate_server_health, format_etag,
+    hash_request_bytes, multi_status_response, paginate_sorted, parse_if_match,
+    security_headers_middleware, validate_display_name,
 };
 use super::audit::{
     ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
@@ -3171,27 +3172,29 @@ pub(crate) async fn resolve_client_ip_middleware(
         .any(|cidr| ip_in_cidr(peer_ip, cidr));
 
     let resolved_ip = if peer_is_trusted_proxy {
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| {
-                let parsed: Vec<IpAddr> = raw
-                    .split(',')
-                    .filter_map(|part| part.trim().parse::<IpAddr>().ok())
-                    .collect();
-                // Walk right-to-left and pick the first hop outside trusted proxies.
-                parsed
+        // Flatten all X-Forwarded-For header values in order before walking
+        // right-to-left so a client-supplied leading header cannot shadow the
+        // hop appended by a trusted proxy in a second header.
+        let parsed: Vec<IpAddr> = req
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|raw| raw.split(','))
+            .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+            .collect();
+        // Walk right-to-left and pick the first hop outside trusted proxies.
+        parsed
+            .iter()
+            .rev()
+            .find(|ip| {
+                !state
+                    .trusted_proxies
                     .iter()
-                    .rev()
-                    .find(|ip| {
-                        !state
-                            .trusted_proxies
-                            .iter()
-                            .any(|cidr| ip_in_cidr(**ip, cidr))
-                    })
-                    .or_else(|| parsed.first())
-                    .copied()
+                    .any(|cidr| ip_in_cidr(**ip, cidr))
             })
+            .or_else(|| parsed.first())
+            .copied()
             .unwrap_or(peer_ip)
     } else {
         peer_ip
@@ -7938,10 +7941,13 @@ async fn policies_submit_draft(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    match state
-        .policies
-        .submit_draft_for_review(&principal.acting_tenant, &id, state.now_secs())
-    {
+    let actor = state.api_auth.person_behind(&principal.id);
+    match state.policies.submit_draft_for_review_by(
+        &principal.acting_tenant,
+        &id,
+        &actor,
+        state.now_secs(),
+    ) {
         Ok(draft) => axum::Json(draft).into_response(),
         Err(e) => policy_err_response(e),
     }
@@ -8093,11 +8099,12 @@ async fn policies_publish(
         Ok(id) => id,
         Err(r) => return *r,
     };
+    let actor = state.api_auth.person_behind(&principal.id);
     match state.policies.publish_draft(
         rev_id,
         &principal.acting_tenant,
         &id,
-        &principal.id,
+        &actor,
         req.reason.clone(),
         req.ticket_ref.clone(),
         req.source,
@@ -8429,6 +8436,7 @@ async fn rule_groups_create(
         Ok(id) => id,
         Err(r) => return *r,
     };
+    let owner_id = state.api_auth.person_behind(&principal.id);
     match state.policies.create_rule_group(
         rg_id,
         principal.acting_tenant.clone(),
@@ -8436,7 +8444,7 @@ async fn rule_groups_create(
         req.description,
         req.action,
         req.platform,
-        principal.id.clone(),
+        owner_id,
         false,
         req.entries,
         req.child_group_ids,
@@ -8516,10 +8524,11 @@ async fn rule_groups_update(
         .into_iter()
         .find(|rg| rg.id == id)
         .and_then(|rg| serde_json::to_value(rg).ok());
+    let actor_id = state.api_auth.person_behind(&principal.id);
     match state.policies.update_rule_group(
         &principal.acting_tenant,
         &id,
-        &principal.id,
+        &actor_id,
         can_any,
         req.entries,
         req.child_group_ids,
@@ -8580,9 +8589,10 @@ async fn rule_groups_delete(
         },
         state.now_secs(),
     );
+    let actor_id = state.api_auth.person_behind(&principal.id);
     match state
         .policies
-        .delete_rule_group(&principal.acting_tenant, &id, &principal.id, can_any)
+        .delete_rule_group(&principal.acting_tenant, &id, &actor_id, can_any)
     {
         Ok(()) => {
             audit_action(
@@ -9348,6 +9358,38 @@ const ALLOWED_JOB_TYPES: &[&str] = &[
     "deployment_reconcile",
 ];
 
+fn required_permission_for_job_type(job_type: &str) -> Option<&'static str> {
+    match job_type {
+        "export" => Some("event.export"),
+        "audit_verify" => Some("audit.verify_chain"),
+        "policy_diff" => Some("policy.view_history"),
+        "deployment_reconcile" => Some("deploy.view"),
+        _ => None,
+    }
+}
+
+fn principal_can_access_job(
+    state: &MgmtState,
+    principal: &Principal,
+    job: &BackgroundJob,
+    for_cancel: bool,
+) -> bool {
+    let is_owner = job.created_by == principal.id
+        || state.api_auth.person_behind(&job.created_by)
+            == state.api_auth.person_behind(&principal.id);
+    if is_owner {
+        return true;
+    }
+    if for_cancel {
+        principal.permissions.contains("tenant.update")
+            || principal.permissions.contains("instance.settings_manage")
+    } else {
+        principal.permissions.contains("instance.health_view")
+            || principal.permissions.contains("tenant.update")
+            || principal.permissions.contains("instance.settings_manage")
+    }
+}
+
 async fn jobs_create(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
     let principal =
         match authorize_request(&state, &headers, &Method::POST, perm("api.use"), None).await {
@@ -9358,7 +9400,7 @@ async fn jobs_create(State(state): State<MgmtState>, headers: HeaderMap, body: B
         Ok(v) => v,
         Err(r) => return *r,
     };
-    if !ALLOWED_JOB_TYPES.contains(&req.job_type.as_str()) {
+    let Some(required_perm) = required_permission_for_job_type(req.job_type.as_str()) else {
         return problem_resp(
             StatusCode::BAD_REQUEST,
             "validation",
@@ -9369,18 +9411,31 @@ async fn jobs_create(State(state): State<MgmtState>, headers: HeaderMap, body: B
                 ALLOWED_JOB_TYPES.join(", ")
             ),
         );
+    };
+    if !principal.permissions.contains(required_perm) {
+        return forbidden_missing_perm(required_perm);
     }
     let job_id = match next_id_or_500(&state) {
         Ok(id) => id,
         Err(r) => return *r,
     };
-    let job = state.jobs.enqueue(
+    let Some(job) = state.jobs.try_enqueue(
         job_id,
         principal.acting_tenant.clone(),
         req.job_type.clone(),
         principal.id.clone(),
         state.now_secs(),
-    );
+        MAX_ACTIVE_JOBS_PER_TENANT,
+    ) else {
+        return problem_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too-many-requests",
+            "Too many active jobs",
+            format!(
+                "tenant already has the maximum of {MAX_ACTIVE_JOBS_PER_TENANT} active background jobs"
+            ),
+        );
+    };
 
     // Execute the queued job asynchronously while respecting cancellation.
     let bg_state = state.clone();
@@ -9442,6 +9497,14 @@ async fn jobs_get(
             "job not found",
         );
     };
+    if !principal_can_access_job(&state, &principal, &job, false) {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Forbidden",
+            "only the job creator or a tenant administrator may view this job",
+        );
+    }
     axum::Json(job).into_response()
 }
 
@@ -9455,6 +9518,22 @@ async fn jobs_cancel(
             Ok(p) => p,
             Err(r) => return *r,
         };
+    let Some(existing) = state.jobs.get(&principal.acting_tenant, &id) else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "job not found",
+        );
+    };
+    if !principal_can_access_job(&state, &principal, &existing, true) {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Forbidden",
+            "only the job creator or a tenant administrator may cancel this job",
+        );
+    }
     let Some(job) = state
         .jobs
         .cancel(&principal.acting_tenant, &id, state.now_secs())
@@ -11161,10 +11240,6 @@ mod tests {
             .unwrap();
 
         // Child D has `support_access = ReadOnly` (allows GET by instance_operator, blocks PATCH).
-        let settings_ro = TenantSettings {
-            support_access: SupportAccessLevel::ReadOnly,
-            ..TenantSettings::default()
-        };
         let tenant_ro = state
             .tenants
             .create_tenant(
@@ -11173,9 +11248,13 @@ mod tests {
                 TenantKind::Organisation,
                 "support-ro".to_owned(),
                 "Support RO".to_owned(),
-                settings_ro,
+                TenantSettings::default(),
                 None,
             )
+            .unwrap();
+        state
+            .tenants
+            .set_support_access(&tenant_ro.id, SupportAccessLevel::ReadOnly, None, None)
             .unwrap();
 
         // Child E has `support_access = None` (hidden from instance_operator even though Root is Full).
@@ -12213,5 +12292,386 @@ mod tests {
         assert!(spec["paths"]["/api/v1/groups/batch"]["post"]["responses"]["207"].is_object());
         assert!(spec["paths"]["/api/v1/groups"]["post"]["responses"]["201"].is_object());
         assert!(spec["paths"]["/api/v1/groups/{group}"]["delete"]["responses"]["204"].is_object());
+    }
+
+    #[tokio::test]
+    async fn w5_7_multi_header_xff_pat_checkout_locks_and_jobs_rbac_and_caps() {
+        // 1. Multi-header X-Forwarded-For behind trusted proxy uses all headers in order.
+        let mut xff_state = MgmtState::for_tests();
+        xff_state.trusted_proxies = std::sync::Arc::new(vec!["127.0.0.1/32".to_owned()]);
+        let xff_root = xff_state.root_tenant_id.to_string();
+        let xff_admin_tok = issue_token(&xff_state, vec!["admin:all"]);
+        xff_state
+            .tenants
+            .update_tenant(
+                &xff_root,
+                None,
+                Some(TenantSettings {
+                    ip_blocklist: vec!["203.0.113.5/32".to_owned()],
+                    ..TenantSettings::default()
+                }),
+                None,
+            )
+            .unwrap();
+        let xff_app = test_app(xff_state);
+        // Client sends spoofed first XFF header; trusted proxy appends real IP in a second header.
+        let (st_multi_xff, _, body_multi_xff) = send(
+            &xff_app,
+            Request::get(format!("/api/v1/tenants/{xff_root}"))
+                .header(header::AUTHORIZATION, &xff_admin_tok)
+                .header("x-forwarded-for", "198.51.100.77")
+                .header("x-forwarded-for", "203.0.113.5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_multi_xff, StatusCode::FORBIDDEN, "{body_multi_xff}");
+        assert!(
+            body_multi_xff["type"]
+                .as_str()
+                .unwrap()
+                .contains("ip-restricted")
+        );
+
+        // 2. Policy checkout lock enforcement on submit_draft + PAT person_behind consistency.
+        let state = MgmtState::for_tests();
+        let root_id = state.root_tenant_id.to_string();
+        let alice = state
+            .auth
+            .create_user(
+                state.next_id(),
+                root_id.clone(),
+                "alice-w5".to_owned(),
+                "alice-w5@example.com".to_owned(),
+                "Alice W5".to_owned(),
+                "Pass-W5-Alice-1234!",
+                false,
+                false,
+            )
+            .unwrap();
+        let bob = state
+            .auth
+            .create_user(
+                state.next_id(),
+                root_id.clone(),
+                "bob-w5".to_owned(),
+                "bob-w5@example.com".to_owned(),
+                "Bob W5".to_owned(),
+                "Pass-W5-Bob-1234!",
+                false,
+                false,
+            )
+            .unwrap();
+        // Give Alice & Bob policy + rule_group.manage_own permissions (no manage_any).
+        let custom_role = state
+            .rbac
+            .create_role(
+                state.next_id(),
+                root_id.clone(),
+                "PolicyAuthorOnly".to_owned(),
+                String::new(),
+                vec![
+                    "api.use".to_owned(),
+                    "policy.view".to_owned(),
+                    "policy.edit_draft".to_owned(),
+                    "policy.submit_for_review".to_owned(),
+                    "policy.publish".to_owned(),
+                    "rule_group.view".to_owned(),
+                    "rule_group.manage_own".to_owned(),
+                ],
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        for uid in [&alice.id, &bob.id] {
+            state
+                .rbac
+                .grant_binding(
+                    RoleBinding {
+                        id: state.next_id().to_string(),
+                        principal_id: uid.clone(),
+                        role_id: custom_role.id.clone(),
+                        scope: RoleScope {
+                            tenant_id: root_id.clone(),
+                            scope_kind: ScopeKind::TenantOnly,
+                            group_ids: Vec::new(),
+                            policy_ids: Vec::new(),
+                            rule_group_ids: Vec::new(),
+                        },
+                        source: BindingSource::Manual,
+                        valid_from_secs: 0,
+                        valid_until_secs: None,
+                        granted_by: Some("test".to_owned()),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        let (_, alice_pat_raw) = state
+            .api_auth
+            .create_pat(
+                &alice.id,
+                &root_id,
+                crate::api_auth::NewPersonalToken {
+                    name: "alice-pat".to_owned(),
+                    scopes: vec![
+                        "api.use".to_owned(),
+                        "policy.view".to_owned(),
+                        "policy.edit_draft".to_owned(),
+                        "policy.submit_for_review".to_owned(),
+                        "policy.publish".to_owned(),
+                        "rule_group.view".to_owned(),
+                        "rule_group.manage_own".to_owned(),
+                    ],
+                    expires_in_days: Some(7),
+                    ..crate::api_auth::NewPersonalToken::default()
+                },
+                state.now_secs(),
+            )
+            .unwrap();
+        let alice_pat = format!("Bearer {}", alice_pat_raw.expose());
+        let (_, bob_pat_raw) = state
+            .api_auth
+            .create_pat(
+                &bob.id,
+                &root_id,
+                crate::api_auth::NewPersonalToken {
+                    name: "bob-pat".to_owned(),
+                    scopes: vec![
+                        "api.use".to_owned(),
+                        "policy.view".to_owned(),
+                        "policy.edit_draft".to_owned(),
+                        "policy.submit_for_review".to_owned(),
+                        "policy.publish".to_owned(),
+                        "rule_group.view".to_owned(),
+                        "rule_group.manage_own".to_owned(),
+                    ],
+                    expires_in_days: Some(7),
+                    ..crate::api_auth::NewPersonalToken::default()
+                },
+                state.now_secs(),
+            )
+            .unwrap();
+        let bob_pat = format!("Bearer {}", bob_pat_raw.expose());
+
+        let app = test_app(state.clone());
+        let pol = state
+            .policies
+            .create_policy(
+                state.next_id(),
+                root_id.clone(),
+                "LockedPol".to_owned(),
+                String::new(),
+                Platform::Windows,
+                PolicyScopeLevel::Group,
+                None,
+                OverridePermission::Full,
+                false,
+                1,
+            )
+            .unwrap();
+        // Alice locks and saves draft directly as her user ID.
+        state
+            .policies
+            .acquire_lock(
+                &root_id,
+                &pol.id,
+                &alice.id,
+                &alice.display_name,
+                state.now_secs(),
+                DEFAULT_LOCK_TTL_SECS,
+            )
+            .unwrap();
+        state
+            .policies
+            .upsert_draft(
+                state.next_id(),
+                &root_id,
+                &pol.id,
+                &alice.id,
+                PolicyDocument::default(),
+                true,
+                state.now_secs(),
+            )
+            .unwrap();
+
+        // Bob cannot submit Alice's locked draft (423 Locked).
+        let (st_bob_submit, _, _) = send(
+            &app,
+            Request::post(format!("/api/v1/policies/{}/draft/submit", pol.id))
+                .header(header::AUTHORIZATION, &bob_pat)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bob_submit, StatusCode::LOCKED);
+
+        // Alice CAN submit and publish her locked draft via her PAT (person_behind matches lock).
+        let (st_alice_submit, _, _) = send(
+            &app,
+            Request::post(format!("/api/v1/policies/{}/draft/submit", pol.id))
+                .header(header::AUTHORIZATION, &alice_pat)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_alice_submit, StatusCode::OK);
+        let (st_alice_pub, _, _) = send(
+            &app,
+            Request::post(format!("/api/v1/policies/{}/publish", pol.id))
+                .header(header::AUTHORIZATION, &alice_pat)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "reason": "PAT publish" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_alice_pub, StatusCode::CREATED);
+
+        // Rule group created via Alice's PAT is owned by Alice (person_behind),
+        // so Bob cannot edit/delete it while Alice's PAT can.
+        let (st_rg_create, _, rg_body) = send(
+            &app,
+            Request::post("/api/v1/rule-groups")
+                .header(header::AUTHORIZATION, &alice_pat)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "AliceRG" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rg_create, StatusCode::CREATED, "{rg_body}");
+        assert_eq!(rg_body["owner_id"], alice.id);
+        let rg_id = rg_body["id"].as_str().unwrap().to_owned();
+
+        let (st_rg_bob_upd, _, _) = send(
+            &app,
+            Request::put(format!("/api/v1/rule-groups/{rg_id}"))
+                .header(header::AUTHORIZATION, &bob_pat)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "entries": [] }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rg_bob_upd, StatusCode::FORBIDDEN);
+
+        let (st_rg_alice_upd, _, _) = send(
+            &app,
+            Request::put(format!("/api/v1/rule-groups/{rg_id}"))
+                .header(header::AUTHORIZATION, &alice_pat)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "entries": [] }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rg_alice_upd, StatusCode::OK);
+
+        let (st_rg_alice_del, _, _) = send(
+            &app,
+            Request::delete(format!("/api/v1/rule-groups/{rg_id}"))
+                .header(header::AUTHORIZATION, &alice_pat)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rg_alice_del, StatusCode::NO_CONTENT);
+
+        // 3. /api/v1/jobs per-job-type RBAC, creator-or-admin checks, and per-tenant cap.
+        let api_only_tok = issue_token(&state, vec!["api.use"]);
+        let exporter_a_tok = issue_token(&state, vec!["api.use", "event.export"]);
+        let exporter_b_tok = issue_token(&state, vec!["api.use", "event.export"]);
+        let admin_tok = issue_token(&state, vec!["admin:all"]);
+
+        for (job_type, expected_perm) in [
+            ("export", "event.export"),
+            ("audit_verify", "audit.verify_chain"),
+            ("policy_diff", "policy.view_history"),
+            ("deployment_reconcile", "deploy.view"),
+        ] {
+            let (st, _, body) = send(
+                &app,
+                Request::post("/api/v1/jobs")
+                    .header(header::AUTHORIZATION, &api_only_tok)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "job_type": job_type }).to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "job_type={job_type}: {body}");
+            assert_eq!(body["missing_permission"], expected_perm);
+        }
+
+        // Exporter A enqueues a job; Exporter B cannot view or cancel it, admin can.
+        let (st_enq, _, job_body) = send(
+            &app,
+            Request::post("/api/v1/jobs")
+                .header(header::AUTHORIZATION, &exporter_a_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "job_type": "export" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_enq, StatusCode::ACCEPTED, "{job_body}");
+        let jid = job_body["id"].as_str().unwrap().to_owned();
+
+        let (st_b_get, _, _) = send(
+            &app,
+            Request::get(format!("/api/v1/jobs/{jid}"))
+                .header(header::AUTHORIZATION, &exporter_b_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_b_get, StatusCode::FORBIDDEN);
+
+        let (st_b_del, _, _) = send(
+            &app,
+            Request::delete(format!("/api/v1/jobs/{jid}"))
+                .header(header::AUTHORIZATION, &exporter_b_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_b_del, StatusCode::FORBIDDEN);
+
+        let (st_a_get, _, _) = send(
+            &app,
+            Request::get(format!("/api/v1/jobs/{jid}"))
+                .header(header::AUTHORIZATION, &exporter_a_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_a_get, StatusCode::OK);
+
+        let (st_adm_del, _, _) = send(
+            &app,
+            Request::delete(format!("/api/v1/jobs/{jid}"))
+                .header(header::AUTHORIZATION, &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_adm_del, StatusCode::OK);
+
+        // Fill active jobs to MAX_ACTIVE_JOBS_PER_TENANT and verify 429 on next POST.
+        for _ in 0..MAX_ACTIVE_JOBS_PER_TENANT {
+            state.jobs.enqueue(
+                state.next_id(),
+                root_id.clone(),
+                "export".to_owned(),
+                "seeder".to_owned(),
+                state.now_secs(),
+            );
+        }
+        let (st_cap, _, _) = send(
+            &app,
+            Request::post("/api/v1/jobs")
+                .header(header::AUTHORIZATION, &admin_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "job_type": "export" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cap, StatusCode::TOO_MANY_REQUESTS);
     }
 }

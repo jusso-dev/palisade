@@ -2705,3 +2705,237 @@ async fn scim_patch_group_enforces_member_cap() {
         MAX_SCIM_GROUP_MEMBERS
     );
 }
+
+#[tokio::test]
+async fn scim_valid_members_rejects_local_break_glass_and_other_connection_users() {
+    let h = harness();
+    let (_cid1, token1) = scim_setup(&h).await;
+    // Create a local non-SCIM user and a break-glass user in the same tenant.
+    let local_user = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            h.tenant(),
+            "local-only".to_owned(),
+            "local@example.test".to_owned(),
+            "Secret Local Display Name".to_owned(),
+            "LocalPass-12345!",
+            false,
+            false,
+        )
+        .unwrap();
+    let break_glass = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            h.tenant(),
+            "bg-admin".to_owned(),
+            "bg@example.test".to_owned(),
+            "Break Glass Account".to_owned(),
+            "BreakGlass-12345!",
+            true,
+            false,
+        )
+        .unwrap();
+    let operator = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            h.tenant(),
+            "inst-op".to_owned(),
+            "op@example.test".to_owned(),
+            "Instance Operator".to_owned(),
+            "Operator-12345!",
+            false,
+            true,
+        )
+        .unwrap();
+
+    for (label, uid) in [
+        ("local", &local_user.id),
+        ("break-glass", &break_glass.id),
+        ("operator", &operator.id),
+    ] {
+        let (s, v) = h
+            .scim(
+                &token1,
+                "POST",
+                "/scim/v2/Groups",
+                Some(json!({
+                    "displayName": format!("Probe-{label}"),
+                    "members": [{ "value": uid }],
+                })),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{label}: {v}");
+        assert_eq!(v["scimType"], "invalidValue");
+    }
+}
+
+#[tokio::test]
+async fn scim_delete_user_checks_deletability_before_revoking_and_scopes_to_tenant() {
+    let h = harness();
+    let (cid, token) = scim_setup(&h).await;
+    let other_tenant = h
+        .state
+        .tenants
+        .create_tenant(
+            h.state.next_id(),
+            Some(h.tenant()),
+            super::super::super::tenants::TenantKind::Organisation,
+            "other-tenant".to_owned(),
+            "Other Tenant".to_owned(),
+            super::super::super::tenants::TenantSettings::default(),
+            None,
+        )
+        .unwrap();
+
+    // 1. Break-glass account that somehow has SCIM metadata: DELETE returns 403
+    //    and leaves its RBAC bindings and PATs completely untouched.
+    let bg = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            h.tenant(),
+            "bg-protected".to_owned(),
+            "bg-prot@example.test".to_owned(),
+            "BG Protected".to_owned(),
+            "BreakGlass-98765!",
+            true,
+            false,
+        )
+        .unwrap();
+    h.state.identity.set_scim_user_meta(
+        &bg.id,
+        super::super::ScimUserMeta {
+            connection_id: cid.clone(),
+            external_id: None,
+            given_name: None,
+            family_name: None,
+            created: NOW,
+            modified: NOW,
+        },
+    );
+    h.state
+        .rbac
+        .grant_binding(
+            super::super::super::rbac::RoleBinding {
+                id: h.state.next_id().to_string(),
+                principal_id: bg.id.clone(),
+                role_id: "builtin:tenant_admin".to_owned(),
+                scope: super::super::super::rbac::RoleScope {
+                    tenant_id: h.tenant(),
+                    scope_kind: super::super::super::rbac::ScopeKind::TenantOnly,
+                    group_ids: Vec::new(),
+                    policy_ids: Vec::new(),
+                    rule_group_ids: Vec::new(),
+                },
+                source: super::super::super::rbac::BindingSource::Manual,
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                granted_by: Some("test".to_owned()),
+            },
+            None,
+        )
+        .unwrap();
+    let (bg_pat, _) = h
+        .state
+        .api_auth
+        .create_pat(
+            &bg.id,
+            &h.tenant(),
+            crate::api_auth::NewPersonalToken {
+                name: "bg-pat".to_owned(),
+                scopes: vec!["api.use".to_owned()],
+                expires_in_days: Some(7),
+                ..crate::api_auth::NewPersonalToken::default()
+            },
+            NOW,
+        )
+        .unwrap();
+
+    let (s_bg, v_bg) = h
+        .scim(&token, "DELETE", &format!("/scim/v2/Users/{}", bg.id), None)
+        .await;
+    assert_eq!(s_bg, StatusCode::FORBIDDEN, "{v_bg}");
+    assert_eq!(h.state.rbac.bindings_for_principal(&bg.id).len(), 1);
+    assert!(
+        h.state
+            .api_auth
+            .list_pats(&bg.id)
+            .iter()
+            .any(|p| p.id == bg_pat.id && p.revoked_at.is_none())
+    );
+
+    // 2. Normal SCIM user with bindings/PATs in both the SCIM tenant and another
+    //    tenant: DELETE revokes only the SCIM tenant's bindings and PATs.
+    let (s_cr, u_cr) = h
+        .scim(
+            &token,
+            "POST",
+            "/scim/v2/Users",
+            Some(json!({ "userName": "scoped-del@example.test" })),
+        )
+        .await;
+    assert_eq!(s_cr, StatusCode::CREATED, "{u_cr}");
+    let uid = u_cr["id"].as_str().unwrap().to_owned();
+    for tid in [h.tenant(), other_tenant.id.clone()] {
+        h.state
+            .rbac
+            .grant_binding(
+                super::super::super::rbac::RoleBinding {
+                    id: h.state.next_id().to_string(),
+                    principal_id: uid.clone(),
+                    role_id: "builtin:auditor".to_owned(),
+                    scope: super::super::super::rbac::RoleScope {
+                        tenant_id: tid.clone(),
+                        scope_kind: super::super::super::rbac::ScopeKind::TenantOnly,
+                        group_ids: Vec::new(),
+                        policy_ids: Vec::new(),
+                        rule_group_ids: Vec::new(),
+                    },
+                    source: super::super::super::rbac::BindingSource::Manual,
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    granted_by: Some("test".to_owned()),
+                },
+                None,
+            )
+            .unwrap();
+        h.state
+            .api_auth
+            .create_pat(
+                &uid,
+                &tid,
+                crate::api_auth::NewPersonalToken {
+                    name: format!("pat-{tid}"),
+                    scopes: vec!["api.use".to_owned()],
+                    expires_in_days: Some(7),
+                    ..crate::api_auth::NewPersonalToken::default()
+                },
+                NOW,
+            )
+            .unwrap();
+    }
+
+    let (s_del, _) = h
+        .scim(&token, "DELETE", &format!("/scim/v2/Users/{uid}"), None)
+        .await;
+    assert_eq!(s_del, StatusCode::NO_CONTENT);
+    let remaining_bindings = h.state.rbac.bindings_for_principal(&uid);
+    assert_eq!(remaining_bindings.len(), 1);
+    assert_eq!(remaining_bindings[0].scope.tenant_id, other_tenant.id);
+    let pats = h.state.api_auth.list_pats(&uid);
+    assert!(
+        pats.iter()
+            .any(|p| p.tenant_id == h.tenant() && p.revoked_at.is_some())
+    );
+    assert!(
+        pats.iter()
+            .any(|p| p.tenant_id == other_tenant.id && p.revoked_at.is_none())
+    );
+}
