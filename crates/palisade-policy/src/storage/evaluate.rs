@@ -164,7 +164,17 @@ pub fn evaluate_storage(
     matching.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
 
     let decided = match settings.precedence {
-        StoragePrecedence::FirstMatch => matching.first().copied(),
+        StoragePrecedence::FirstMatch => matching
+            .iter()
+            .copied()
+            .find(|p| p.mode == StoragePolicyMode::Enforce)
+            .or_else(|| {
+                matching
+                    .iter()
+                    .copied()
+                    .find(|p| p.action == StorageAction::Deny)
+            })
+            .or_else(|| matching.first().copied()),
         StoragePrecedence::DenyWins => matching
             .iter()
             .copied()

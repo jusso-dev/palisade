@@ -233,3 +233,174 @@ fn errors_baseline_and_engine_install() {
         "the bundle's policy is not valid (0 findings)"
     );
 }
+
+#[test]
+fn compile_and_load_e8_governance_and_perf_exclusion_policies() {
+    use crate::bundle::compile::compile_learning_end;
+    use crate::model::{
+        CompliancePreset, Date, Mode, ModeTimeBox, PerfExclusion, RiskRating, Timestamp,
+    };
+    use crate::validate::ErrorCode;
+
+    let cat = Catalogue::new(Vec::new()).unwrap();
+    let lim = &BundleLimits::DEFAULT;
+
+    // 1. E8 / require_justification policy with enabled permitting and exception rules.
+    let mut e8_doc = PolicyBuilder::new()
+        .rule_set(
+            RuleSetBuilder::mixed(1)
+                .rule(RuleBuilder::allow(1, hash('a')))
+                .rule(RuleBuilder::allow(
+                    2,
+                    crate::test_util::under(r"C:\Apps\LineOfBusiness\"),
+                )),
+        )
+        .build();
+    e8_doc.policy.unknown.preset = Some(CompliancePreset::E8Ml2);
+    e8_doc.policy.governance.require_justification = Some(true);
+    let now = Timestamp(1_764_201_600);
+    let r1 = &mut e8_doc.rule_sets[0].rules[0];
+    r1.metadata.justification = Some("Approved line-of-business binary".into());
+    r1.metadata.review_by = Some(Date::parse("2026-06-01").unwrap());
+    let r2 = &mut e8_doc.rule_sets[0].rules[1];
+    r2.metadata.justification = Some("Temporary path exception during migration".into());
+    r2.metadata.review_by = Some(Date::parse("2026-03-01").unwrap());
+    r2.metadata.approved_by = Some("secops@example.test".into());
+    r2.metadata.approved_at = Some(now);
+    r2.metadata.risk_rating = Some(RiskRating::Medium);
+    r2.expires_at = Some(Timestamp(now.0 + 90 * 86_400));
+
+    let e8_validated = e8_doc.validate().unwrap();
+    let e8_source = Source {
+        policy: &e8_validated,
+        catalogue: &cat,
+        from: Visibility::Global,
+        sources: SourceRevisions {
+            policies: vec![(
+                e8_validated.document().policy.id,
+                e8_validated.document().policy.revision,
+            )],
+            libraries: Vec::new(),
+        },
+        facts: crate::analysis::Facts::default(),
+        admin: None,
+    };
+    let e8_compiled = compile(&e8_source, header(), lim).unwrap();
+    e8_compiled.bundle.validate().unwrap();
+    let e8_loaded = load(&e8_compiled.bytes, lim, None).unwrap();
+    assert_eq!(
+        e8_loaded.policy().document().policy.unknown.preset,
+        Some(CompliancePreset::E8Ml2)
+    );
+    // Authoring validation on the stripped bundle document still enforces governance presence.
+    let stripped_errs = e8_compiled
+        .bundle
+        .body
+        .document()
+        .clone()
+        .validate()
+        .unwrap_err();
+    assert!(
+        stripped_errs
+            .iter()
+            .any(|e| e.code == ErrorCode::JustificationRequired),
+        "{stripped_errs:?}"
+    );
+    assert!(
+        stripped_errs
+            .iter()
+            .any(|e| e.code == ErrorCode::ReviewDateRequired),
+        "{stripped_errs:?}"
+    );
+    assert!(
+        stripped_errs
+            .iter()
+            .any(|e| e.code == ErrorCode::ExceptionIncomplete),
+        "{stripped_errs:?}"
+    );
+
+    // 2. Policy with PerfExclusions AND a Learning time box (tests compile, load, and compile_learning_end).
+    let mut perf_doc = PolicyBuilder::new()
+        .rule_set(RuleSetBuilder::mixed(1).rule(RuleBuilder::allow(1, hash('c'))))
+        .build();
+    perf_doc.policy.governance.require_justification = Some(true);
+    perf_doc.policy.mode = Mode::Enforce;
+    perf_doc.policy.mode_options.time_box = Some(ModeTimeBox {
+        mode: Mode::Learning,
+        from: Timestamp(1_000),
+        until: Timestamp(4_600),
+        reason: "Pilot learning window".into(),
+        ticket: None,
+    });
+    let allow_rule = &mut perf_doc.rule_sets[0].rules[0];
+    allow_rule.metadata.justification = Some("Build tool hash".into());
+    allow_rule.metadata.review_by = Some(Date::parse("2026-06-01").unwrap());
+    perf_doc
+        .policy
+        .exclusions
+        .inventory_exclusions
+        .push(PerfExclusion {
+            pattern: r"D:\Data\Builds".to_owned(),
+            owner: "build-team".to_owned(),
+            reason: "ephemeral build outputs".to_owned(),
+            created_at: Some(now),
+            expires_at: Timestamp(now.0 + 30 * 86_400),
+        });
+    perf_doc
+        .policy
+        .exclusions
+        .monitoring_exclusions
+        .push(PerfExclusion {
+            pattern: format!("sha256:{}", "a".repeat(64)),
+            owner: "dba-team".to_owned(),
+            reason: "high-churn helper".to_owned(),
+            created_at: None,
+            expires_at: Timestamp(now.0 + 30 * 86_400),
+        });
+    let perf_validated = perf_doc.validate().unwrap();
+    let perf_source = Source {
+        policy: &perf_validated,
+        catalogue: &cat,
+        from: Visibility::Global,
+        sources: SourceRevisions {
+            policies: vec![(
+                perf_validated.document().policy.id,
+                perf_validated.document().policy.revision,
+            )],
+            libraries: Vec::new(),
+        },
+        facts: crate::analysis::Facts::default(),
+        admin: None,
+    };
+    let h = Header {
+        expires_at: Some(9_000_000_000),
+        ..header()
+    };
+    let perf_compiled = compile(&perf_source, h, lim).unwrap();
+    perf_compiled.bundle.validate().unwrap();
+    let perf_loaded = load(&perf_compiled.bytes, lim, None).unwrap();
+    assert_eq!(
+        perf_loaded
+            .policy()
+            .document()
+            .policy
+            .exclusions
+            .inventory_exclusions[0]
+            .owner,
+        ""
+    );
+    assert!(
+        perf_compiled
+            .bundle
+            .body
+            .document()
+            .clone()
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.code == ErrorCode::InvalidExclusion && e.path.ends_with("/owner"))
+    );
+
+    let ended = compile_learning_end(&perf_compiled.bundle, 1_000_000_000, lim).unwrap();
+    load(&ended.bytes, lim, None).unwrap();
+}

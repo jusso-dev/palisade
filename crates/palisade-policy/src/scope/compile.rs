@@ -227,9 +227,11 @@ impl CompiledScope {
         (e.result, e.failure.and_then(|f| f.dimension))
     }
 
-    fn reads_deny_only(&self, ctx: &EvaluationContext) -> bool {
+    fn needs_two_pass(&self, ctx: &EvaluationContext) -> bool {
         self.dims.iter().any(|d| matches!(d, Dim::Principals(_)))
-            && self.token(ctx).is_some_and(Token::has_deny_only)
+            && self
+                .token(ctx)
+                .is_some_and(|t| t.has_deny_only() || ctx.scope.offline_user_groups_absent)
     }
 
     fn token<'c>(&self, ctx: &'c EvaluationContext) -> Option<&'c Token> {
@@ -360,7 +362,9 @@ impl CompiledScope {
                         None => malformed(notes),
                     })),
             },
-            Principal::Cloud { .. } if ctx.scope.offline_user_groups_absent => Tri::NoMatch,
+            Principal::Cloud { .. } if ctx.scope.offline_user_groups_absent => {
+                Tri::from_bool(member)
+            }
             Principal::Cloud { tenant, object } => {
                 self.cached(token.cloud_groups(), Some(tenant), object, ctx, notes)
             }
@@ -371,17 +375,18 @@ impl CompiledScope {
                 } else {
                     held(token.holds_any_of(sids), notes)
                 };
-                if by_sid == Tri::Match
-                    || objects.is_empty()
-                    || ctx.scope.offline_user_groups_absent
-                {
+                if by_sid == Tri::Match || objects.is_empty() {
                     return by_sid;
                 }
-                let by_object = match self.fresh(token.cloud_groups(), ctx, notes) {
-                    Ok(cache) => cache
-                        .contains_any(objects)
-                        .map_or_else(|| malformed(notes), Tri::from_bool),
-                    Err(t) => t,
+                let by_object = if ctx.scope.offline_user_groups_absent {
+                    Tri::from_bool(member)
+                } else {
+                    match self.fresh(token.cloud_groups(), ctx, notes) {
+                        Ok(cache) => cache
+                            .contains_any(objects)
+                            .map_or_else(|| malformed(notes), Tri::from_bool),
+                        Err(t) => t,
+                    }
                 };
                 by_sid.or(by_object)
             }
@@ -526,7 +531,7 @@ fn eval_scopes(
         }
     };
     let absent = pass(false);
-    if !chain.iter().any(|(_, s)| s.reads_deny_only(ctx)) {
+    if !chain.iter().any(|(_, s)| s.needs_two_pass(ctx)) {
         return absent;
     }
     let member = pass(true);

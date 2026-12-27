@@ -73,9 +73,12 @@ impl ModelRule {
 
     fn excepts(&self, device: &DeviceIdentity) -> bool {
         device.serial.as_deref().is_some_and(|serial| {
-            self.except_serials
-                .iter()
-                .any(|p| wildcard_match_ci(p, serial))
+            let serial = serial.trim();
+            !serial.is_empty()
+                && self
+                    .except_serials
+                    .iter()
+                    .any(|p| wildcard_match_ci(p.trim(), serial))
         })
     }
 }

@@ -262,7 +262,17 @@ fn principals_deny_only_cloud_cache_and_unknown_membership() {
     cache_at(&mut mc, now - 86_400);
     assert_eq!(allow(&cloud, &mc), Match);
     mc.scope.offline_user_groups_absent = true;
+    // Positive Allow include remains NoMatch, while Allow excludes/negations and Deny rules fail closed.
     assert_eq!(allow(&cloud, &mc), NoMatch);
+    assert_eq!(deny(&cloud, &mc), Match);
+    let cloud_exc = p_exc(P::CloudGroup(cloud_obj(TENANT, CLOUD_GROUP)));
+    let cloud_neg = Scope {
+        negate: true,
+        ..cloud.clone()
+    };
+    for s in [&cloud_exc, &cloud_neg] {
+        assert_eq!((allow(s, &mc), deny(s, &mc)), (NoMatch, Match));
+    }
     mc.scope.offline_user_groups_absent = false;
     let bt = Token::new().with_directory_groups(now, &[CLOUD_GROUP.to_owned()]);
     let bg = bt.cloud_groups().unwrap();
@@ -310,9 +320,18 @@ fn principals_deny_only_cloud_cache_and_unknown_membership() {
     );
     assert_eq!(allow(&scoped, &dc), Match);
     dc.scope.offline_user_groups_absent = true;
-    assert_eq!(allow(&scoped, &dc), NoMatch);
+    assert_eq!((allow(&scoped, &dc), deny(&scoped, &dc)), (NoMatch, Match));
+    let scoped_exc = p_exc(P::PrincipalSet(set(PSET)));
+    assert_eq!(
+        (allow(&scoped_exc, &dc), deny(&scoped_exc, &dc)),
+        (NoMatch, Match)
+    );
     dc.scope.process_token = Some(tok(Some(ALICE), &[(FINANCE, false)]));
-    assert_eq!(allow(&scoped, &dc), Match);
+    assert_eq!((allow(&scoped, &dc), deny(&scoped, &dc)), (Match, Match));
+    assert_eq!(
+        (allow(&scoped_exc, &dc), deny(&scoped_exc, &dc)),
+        (NoMatch, NoMatch)
+    );
 
     let synced = Token::new().with_directory_groups(
         MONDAY_10,
@@ -899,6 +918,13 @@ proptest! {
     fn allows_read_no_more_than_denies_with_deny_only_groups(s in scope(), c in context(), filtered in any::<bool>()) {
         let mut c = c;
         if filtered { c.scope.process_token = Some(tok(Some(ALICE), &[(USERS, false), (ADMINS, true)])); }
+        prop_assert!(rank(allow(&s, &c)) <= rank(deny(&s, &c)));
+    }
+
+    #[test]
+    fn allows_read_no_more_than_denies_when_offline_cloud_groups_absent(s in scope(), c in context()) {
+        let mut c = c;
+        c.scope.offline_user_groups_absent = true;
         prop_assert!(rank(allow(&s, &c)) <= rank(deny(&s, &c)));
     }
 }
