@@ -1,7 +1,9 @@
 //! PostgreSQL persistence for break-glass unlock state (#222): recovery
-//! approvals (`0026_recovery_approval.sql`) and standard unlock tokens, group
+//! approvals (`0026_recovery_approval.sql`), standard unlock tokens, group
 //! stop-code hashes, escrowed daily secrets, pending lockout resets, pending
-//! release commands, and append-only audit entries (`0044_unlock_store.sql`).
+//! release commands, and append-only audit entries (`0044_unlock_store.sql`),
+//! and four-eyes pending release requests
+//! (`0056_device_pending_release_request.sql`).
 //! Each change commits its audit entry in the same tenant-scoped transaction.
 use super::*;
 use crate::db::{Database, DbError, TenantScope, TenantTx};
@@ -778,4 +780,134 @@ pub(super) async fn confirm_release(
     }
     tx.commit().await?;
     Ok(confirmed)
+}
+
+pub(super) async fn insert_pending_release_request(
+    db: &Database,
+    record: &PendingReleaseRecord,
+    max_per_tenant: usize,
+    entry: &UnlockAuditEntry,
+) -> Result<(), UnlockError> {
+    let mut tx = begin(db, record.tenant).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 22201))")
+        .bind(uuid(record.tenant.0))
+        .execute(tx.conn())
+        .await?;
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM palisade.device_pending_release_request
+         WHERE tenant_id = $1 AND status = 'pending_approval'",
+    )
+    .bind(uuid(record.tenant.0))
+    .fetch_one(tx.conn())
+    .await?;
+    if usize::try_from(pending_count).unwrap_or(usize::MAX) >= max_per_tenant {
+        return Err(UnlockError::InvalidState(
+            "too many pending device release requests for tenant",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO palisade.device_pending_release_request
+            (tenant_id, id, device_id, issuer_id, approver_id, status, metadata)
+         VALUES ($1, $2, $3, $4, NULL, 'pending_approval', $5::text::jsonb)",
+    )
+    .bind(uuid(record.tenant.0))
+    .bind(uuid(record.id))
+    .bind(uuid(record.device.0))
+    .bind(uuid(record.issuer))
+    .bind(encode(record)?)
+    .execute(tx.conn())
+    .await?;
+    standard_audit(&mut tx, record.tenant, entry).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn get_pending_release_request(
+    db: &Database,
+    tenant: TenantId,
+    release_id: Uuid7,
+) -> Result<Option<PendingReleaseRecord>, UnlockError> {
+    let mut tx = begin(db, tenant).await?;
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT metadata::text FROM palisade.device_pending_release_request
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(uuid(tenant.0))
+    .bind(uuid(release_id))
+    .fetch_optional(tx.conn())
+    .await?;
+    tx.commit().await?;
+    row.map(decode).transpose()
+}
+
+pub(super) async fn approve_pending_release_request(
+    db: &Database,
+    tenant: TenantId,
+    release_id: Uuid7,
+    approver: Uuid7,
+    now: Timestamp,
+    denial_audit: ReleaseDenialAuditFn<'_>,
+    issue: ReleaseIssueFn<'_>,
+) -> Result<IssuedReleaseCommand, UnlockError> {
+    let mut tx = begin(db, tenant).await?;
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT metadata::text FROM palisade.device_pending_release_request
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(uuid(tenant.0))
+    .bind(uuid(release_id))
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(json) = row else {
+        return Err(UnlockError::NotFound("device release request"));
+    };
+    let mut record: PendingReleaseRecord = decode(json)?;
+    if record.status != TokenStatus::PendingApproval {
+        return Err(UnlockError::InvalidState(
+            "device release request is not pending approval",
+        ));
+    }
+    if record.issuer == approver {
+        let denial = denial_audit(&record);
+        standard_audit(&mut tx, tenant, &denial).await?;
+        tx.commit().await?;
+        return Err(UnlockError::SelfApprovalForbidden);
+    }
+    let (issued, audit_entry) = issue(&record)?;
+    record.status = TokenStatus::Active;
+    record.approver = Some(approver);
+    record.approved_at = Some(now);
+    let result = sqlx::query(
+        "UPDATE palisade.device_pending_release_request
+         SET status = 'active', approver_id = $3, metadata = $4::text::jsonb
+         WHERE tenant_id = $1 AND id = $2
+           AND status = 'pending_approval'
+           AND issuer_id <> $3",
+    )
+    .bind(uuid(tenant.0))
+    .bind(uuid(release_id))
+    .bind(uuid(approver))
+    .bind(encode(&record)?)
+    .execute(tx.conn())
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(UnlockError::InvalidState(
+            "device release request is not pending approval",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO palisade.device_pending_release (tenant_id, device_id, nonce, encoded)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (tenant_id, device_id) DO UPDATE
+         SET nonce = EXCLUDED.nonce, encoded = EXCLUDED.encoded",
+    )
+    .bind(uuid(tenant.0))
+    .bind(uuid(record.device.0))
+    .bind(issued.nonce.as_slice())
+    .bind(&issued.command_bytes)
+    .execute(tx.conn())
+    .await?;
+    standard_audit(&mut tx, tenant, &audit_entry).await?;
+    tx.commit().await?;
+    Ok(issued)
 }

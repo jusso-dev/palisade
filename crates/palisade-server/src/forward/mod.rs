@@ -204,6 +204,14 @@ impl Destination {
         }
     }
 
+    /// Whether this destination is explicitly scoped to `tenant`.
+    ///
+    /// Unfiltered destinations (`filter.tenants.is_empty()`) are instance-wide
+    /// and therefore not explicitly scoped to an individual tenant.
+    fn allows_tenant(&self, tenant: TenantId) -> bool {
+        !self.settings.filter.tenants.is_empty() && self.settings.filter.tenants.contains(&tenant)
+    }
+
     fn status(&self) -> DestinationStatus {
         let (queued, queued_bytes) = self.queue.len();
         let c = &self.counters;
@@ -403,10 +411,42 @@ impl Forwarder {
         self.destinations.values().map(|d| d.status()).collect()
     }
 
+    /// The status of destinations explicitly scoped to `tenant`, by name.
+    ///
+    /// Unfiltered (instance-wide) destinations and destinations scoped to other
+    /// tenants are omitted.
+    #[must_use]
+    pub fn status_for_tenant(&self, tenant: TenantId) -> Vec<DestinationStatus> {
+        self.destinations
+            .values()
+            .filter(|d| d.allows_tenant(tenant))
+            .map(|d| d.status())
+            .collect()
+    }
+
     /// Whether a destination named `name` exists.
     #[must_use]
     pub fn has(&self, name: &str) -> bool {
         self.destinations.contains_key(name)
+    }
+
+    /// Whether a destination named `name` exists and is explicitly scoped to
+    /// `tenant`.
+    #[must_use]
+    pub fn has_for_tenant(&self, name: &str, tenant: TenantId) -> bool {
+        self.destinations
+            .get(name)
+            .is_some_and(|d| d.allows_tenant(tenant))
+    }
+
+    /// Like [`Self::test_send`], restricted to destinations explicitly scoped
+    /// to `tenant`. Returns `None` if no such destination exists or it is
+    /// outside `tenant`'s scope.
+    pub async fn test_send_for_tenant(&self, name: &str, tenant: TenantId) -> Option<TestResult> {
+        if !self.has_for_tenant(name, tenant) {
+            return None;
+        }
+        self.test_send(name, tenant).await
     }
 
     /// Sends a synthetic event to the destination `name` on a fresh

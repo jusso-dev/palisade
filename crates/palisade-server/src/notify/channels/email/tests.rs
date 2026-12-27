@@ -565,3 +565,157 @@ async fn overlong_reply_lines_are_refused() {
     )));
     assert!(s.expect(&[220]).await.is_err());
 }
+
+#[tokio::test]
+async fn xoauth2_isolates_cached_tokens_across_distinct_configs() {
+    let relay = Relay {
+        offer_starttls: true,
+        auth: "XOAUTH2",
+        ..Relay::default()
+    };
+    let http = Arc::new(MockTransport::default());
+    http.responses.lock().unwrap().extend([
+        token_response("tok-tenant-a"),
+        token_response("tok-tenant-b"),
+    ]);
+    let (mut s, log) = sender(relay, http.clone());
+    s.secrets = Arc::new(MapSecrets::with(&[
+        ("oauth.secret.a", "secret-a"),
+        ("oauth.secret.b", "secret-b"),
+    ]));
+    let msg = message();
+
+    let cfg_a = cfg(
+        Security::Starttls,
+        Auth::Xoauth2 {
+            username: "bot-a@example.com".into(),
+            oauth2: OAuth2Config {
+                token_url: "https://login.example.com/tenant-a/oauth2/token".into(),
+                client_id: "client-a".into(),
+                client_secret_ref: SecretRef::new("oauth.secret.a"),
+                scope: "https://mail.example.com/.default".into(),
+                refresh_token_ref: None,
+            },
+        },
+    );
+    let cfg_b = cfg(
+        Security::Starttls,
+        Auth::Xoauth2 {
+            username: "bot-b@example.com".into(),
+            oauth2: OAuth2Config {
+                token_url: "https://login.example.com/tenant-b/oauth2/token".into(),
+                client_id: "client-b".into(),
+                client_secret_ref: SecretRef::new("oauth.secret.b"),
+                scope: "https://mail.example.com/.default".into(),
+                refresh_token_ref: None,
+            },
+        },
+    );
+
+    // Send twice for each tenant on the shared EmailSender.
+    s.send(&cfg_a, &email(&msg)).await.unwrap();
+    s.send(&cfg_b, &email(&msg)).await.unwrap();
+    s.send(&cfg_a, &email(&msg)).await.unwrap();
+    s.send(&cfg_b, &email(&msg)).await.unwrap();
+
+    // Exactly one token fetch per distinct OAuth2 config.
+    assert_eq!(http.requests.lock().unwrap().len(), 2);
+
+    let auths: Vec<String> = log
+        .lock()
+        .unwrap()
+        .lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("AUTH XOAUTH2 "))
+        .map(|b64| String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap())
+        .collect();
+    assert_eq!(auths.len(), 4);
+    assert_eq!(
+        auths[0],
+        "user=bot-a@example.com\x01auth=Bearer tok-tenant-a\x01\x01"
+    );
+    assert_eq!(
+        auths[1],
+        "user=bot-b@example.com\x01auth=Bearer tok-tenant-b\x01\x01"
+    );
+    assert_eq!(auths[2], auths[0]);
+    assert_eq!(auths[3], auths[1]);
+}
+
+#[tokio::test]
+async fn xoauth2_rejection_drops_only_the_rejected_key_and_evicts_when_full() {
+    let relay = Relay {
+        offer_starttls: true,
+        auth: "XOAUTH2",
+        reject_token: true,
+        ..Relay::default()
+    };
+    let http = Arc::new(MockTransport::default());
+    http.responses
+        .lock()
+        .unwrap()
+        .extend([token_response("tok-b-1"), token_response("tok-b-2")]);
+    let (s, _) = sender(relay, http.clone());
+
+    let oauth_a = OAuth2Config {
+        token_url: "https://login.example.com/tenant-a/token".into(),
+        client_id: "client-a".into(),
+        client_secret_ref: SecretRef::new("oauth.secret"),
+        scope: "scope-a".into(),
+        refresh_token_ref: None,
+    };
+    let oauth_b = OAuth2Config {
+        token_url: "https://login.example.com/tenant-b/token".into(),
+        client_id: "client-b".into(),
+        client_secret_ref: SecretRef::new("oauth.secret"),
+        scope: "scope-b".into(),
+        refresh_token_ref: None,
+    };
+    // Pre-seed Tenant A's token in the cache.
+    s.tokens.lock().unwrap().insert(
+        OAuth2CacheKey::from_config(&oauth_a),
+        CachedToken {
+            token: Secret::new("tok-a".into()),
+            expires_at: 2_000_000_000,
+        },
+    );
+
+    let msg = message();
+    let cfg_b = cfg(
+        Security::Starttls,
+        Auth::Xoauth2 {
+            username: "bot-b@example.com".into(),
+            oauth2: oauth_b.clone(),
+        },
+    );
+    assert!(s.send(&cfg_b, &email(&msg)).await.is_err());
+    // Tenant B's key was dropped on rejection, while Tenant A's cached token survived.
+    {
+        let cache = s.tokens.lock().unwrap();
+        assert!(cache.contains_key(&OAuth2CacheKey::from_config(&oauth_a)));
+        assert!(!cache.contains_key(&OAuth2CacheKey::from_config(&oauth_b)));
+    }
+
+    // Fill cache to capacity with synthetic entries and verify a new insert keeps it bounded.
+    {
+        let mut cache = s.tokens.lock().unwrap();
+        cache.clear();
+        for i in 0..MAX_CACHED_TOKENS {
+            cache.insert(
+                OAuth2CacheKey {
+                    token_url: format!("https://login.example.com/t-{i}/token"),
+                    client_id: format!("c-{i}"),
+                    scope: "mail".into(),
+                    client_secret_ref: "oauth.secret".into(),
+                    refresh_token_ref: None,
+                },
+                CachedToken {
+                    token: Secret::new(format!("tok-{i}")),
+                    expires_at: 1_767_225_600 + 100 + i64::try_from(i).unwrap(),
+                },
+            );
+        }
+    }
+    let _ = s.access_token(&oauth_b, 1_767_225_600).await.unwrap();
+    assert_eq!(s.tokens.lock().unwrap().len(), MAX_CACHED_TOKENS);
+}

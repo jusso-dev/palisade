@@ -4,8 +4,9 @@
 //!
 //! [`OutboxStore`] is the storage seam. [`MemoryOutbox`] is the in-process
 //! implementation; a Postgres implementation keeps the same contract (one
-//! row per message keyed by `(event_id, rule_id, channel_id, recipient)`,
-//! so re-routing the same event never sends twice).
+//! row per message keyed by
+//! `(tenant_id, event_id, rule_id, channel_id, recipient)`, so re-routing the
+//! same event never sends twice and distinct tenants never collide).
 //!
 //! Rows hold the rendered message and the recipient address, never a
 //! secret: channel credentials are resolved at send time.
@@ -109,14 +110,16 @@ pub struct OutboxEntry {
     pub folded_into: Option<u64>,
 }
 
-/// The uniqueness key of a row.
-pub type DedupKey = (String, String, String, String);
+/// The uniqueness key of a row:
+/// `(tenant_id, event_id, rule_id, channel_id, recipient)`.
+pub type DedupKey = (String, String, String, String, String);
 
 impl OutboxEntry {
     /// The deduplication key.
     #[must_use]
     pub fn dedup_key(&self) -> DedupKey {
         (
+            self.tenant_id.clone(),
             self.event_id.clone(),
             self.rule_id.clone(),
             self.channel_id.clone(),
@@ -362,6 +365,10 @@ mod tests {
         assert_eq!(o.insert(entry("e1", "a")), Some(1));
         assert_eq!(o.insert(entry("e1", "a")), None);
         assert_eq!(o.insert(entry("e1", "b")), Some(2));
+        // A different tenant with the same event/rule/channel/recipient must not collide.
+        let mut tenant2 = entry("e1", "a");
+        tenant2.tenant_id = "t2".into();
+        assert_eq!(o.insert(tenant2), Some(3));
     }
 
     #[test]

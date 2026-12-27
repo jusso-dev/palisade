@@ -468,6 +468,29 @@ impl M2ControlsStore {
         acceptor: &str,
         now: i64,
     ) -> Result<PolicyExceptionRecord, &'static str> {
+        self.accept_risk_resolved(tenant_id, id, acceptor, now, |principal_id| {
+            principal_id.to_owned()
+        })
+        .map(|(_, updated)| updated)
+    }
+
+    /// Records risk acceptance on a pending exception, resolving owner and
+    /// acceptor identities via `resolve_person` so a user cannot bypass the
+    /// `#125` four-eyes check using their own PAT, and returning `(previous, updated)`
+    /// so the caller can roll back if mandatory audit logging fails (#211).
+    ///
+    /// # Errors
+    ///
+    /// A message when the exception is missing, not awaiting acceptance,
+    /// expired, or violates the `#125` distinct-approver check.
+    pub fn accept_risk_resolved(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        acceptor: &str,
+        now: i64,
+        resolve_person: impl Fn(&str) -> String,
+    ) -> Result<(PolicyExceptionRecord, PolicyExceptionRecord), &'static str> {
         let mut guard = self.exceptions.lock().unwrap_or_else(|e| e.into_inner());
         let rec = guard
             .get_mut(id)
@@ -479,14 +502,17 @@ impl M2ControlsStore {
         if rec.expires_at_unix_secs.is_some_and(|at| at <= now) {
             return Err("policy exception has already expired");
         }
-        if matches!(rec.kind, ExceptionKind::BlocklistExemption) && rec.owner_id == acceptor {
+        if matches!(rec.kind, ExceptionKind::BlocklistExemption)
+            && resolve_person(&rec.owner_id) == resolve_person(acceptor)
+        {
             return Err("blocklist exemptions require a distinct second approver (#125)");
         }
+        let prev = rec.clone();
         rec.accepted_by = Some(acceptor.to_owned());
         rec.accepted_at_unix_secs = Some(now);
         rec.approved_by = Some(acceptor.to_owned());
         rec.status = ExceptionStatus::Active;
-        Ok(rec.clone())
+        Ok((prev, rec.clone()))
     }
 
     /// Sets the next review of an exception (campaign renewal, #211).
@@ -2861,6 +2887,23 @@ mod tests {
             state
                 .m2_controls
                 .accept_risk(&state.root_tenant_id.to_string(), &id, owner_id, now)
+                .is_err()
+        );
+        // Distinct principal IDs resolving to the same person (e.g. session + PAT) are blocked.
+        assert!(
+            state
+                .m2_controls
+                .accept_risk_resolved(
+                    &state.root_tenant_id.to_string(),
+                    &id,
+                    "pat-owned-by-alice",
+                    now,
+                    |pid| if pid == "pat-owned-by-alice" {
+                        owner_id.to_owned()
+                    } else {
+                        pid.to_owned()
+                    },
+                )
                 .is_err()
         );
 
