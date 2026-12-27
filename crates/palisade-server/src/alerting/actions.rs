@@ -27,7 +27,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,8 +39,10 @@ use crate::mgmt::tracked::{Part, TouchMap, Tracked, key_text, lock_tracked};
 pub const SERVICE_IDENTITY: &str = "service:alert-automation";
 /// Longest policy enable/disable expiry (30 days).
 pub const MAX_POLICY_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
-/// Most entries kept in the dispatch outbox.
+/// Most entries kept in the dispatch outbox across all tenants.
 pub const MAX_OUTBOX: usize = 10_000;
+/// Most entries kept in the dispatch outbox for one tenant.
+pub const MAX_OUTBOX_PER_TENANT: usize = 2_000;
 
 /// A built-in agent action. This is the whole list: the agent never runs
 /// administrator-supplied scripts or commands.
@@ -338,18 +340,130 @@ pub trait ActionDispatcher: Send + Sync + std::fmt::Debug {
     /// Returns a message on failure; the action is retried.
     fn dispatch(&self, request: &ActionRequest) -> Result<String, String>;
 
+    /// Whether [`Self::dispatch`] queues the action for asynchronous delivery
+    /// rather than completing it synchronously. Asynchronous dispatchers leave
+    /// the parent alert's [`ActionRecord`] in [`ActionStatus::Pending`] until
+    /// the background worker reports delivery via
+    /// [`super::AlertingService::record_outbox_outcome`].
+    fn is_async(&self) -> bool {
+        false
+    }
+
     /// What it stores (ADR 0023).
     fn parts(&self) -> Vec<Part<'_>> {
         Vec::new()
     }
 }
 
+/// Lifecycle status of an entry in [`OutboxDispatcher`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxStatus {
+    /// Queued and waiting for its first delivery attempt.
+    #[default]
+    Pending,
+    /// Claimed by a worker under a bounded lease.
+    InFlight,
+    /// Delivered to its downstream sink.
+    Dispatched,
+    /// Delivery failed; waiting for its next retry window.
+    Failed,
+    /// Delivery exhausted all retries or failed permanently.
+    DeadLettered,
+}
+
+impl OutboxStatus {
+    /// Whether this entry has finished processing and will not be claimed again.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Dispatched | Self::DeadLettered)
+    }
+}
+
+/// One persisted entry in [`OutboxDispatcher`].
+///
+/// The underlying [`ActionRequest`] is flattened so legacy bare `ActionRequest`
+/// rows persisted under `"alert_action"` deserialize cleanly as [`OutboxStatus::Pending`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    /// The action request to execute.
+    #[serde(flatten)]
+    pub request: ActionRequest,
+    /// Current delivery status.
+    #[serde(default)]
+    pub status: OutboxStatus,
+    /// Number of downstream delivery attempts completed.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Earliest Unix timestamp (seconds) when the next attempt may run.
+    #[serde(default)]
+    pub next_attempt_secs: i64,
+    /// Lease expiry (Unix seconds) while [`OutboxStatus::InFlight`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until_secs: Option<i64>,
+    /// Reference returned by the downstream sink on [`OutboxStatus::Dispatched`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// Last error returned by the downstream sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Timestamp (Unix seconds) of the most recent status transition.
+    #[serde(default)]
+    pub updated_secs: i64,
+}
+
+impl OutboxEntry {
+    /// Creates a new pending outbox entry for `request`.
+    #[must_use]
+    pub fn pending(request: ActionRequest) -> Self {
+        Self {
+            request,
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            next_attempt_secs: 0,
+            lease_until_secs: None,
+            reference: None,
+            last_error: None,
+            updated_secs: 0,
+        }
+    }
+
+    fn matches_idempotency_key(&self, req: &ActionRequest) -> bool {
+        self.request.tenant_id == req.tenant_id
+            && self.request.alert_id == req.alert_id
+            && self.request.action_id == req.action_id
+    }
+
+    fn is_claimable(&self, now_secs: i64) -> bool {
+        match self.status {
+            OutboxStatus::Pending | OutboxStatus::Failed => self.next_attempt_secs <= now_secs,
+            OutboxStatus::InFlight => self.lease_until_secs.is_none_or(|until| until <= now_secs),
+            OutboxStatus::Dispatched | OutboxStatus::DeadLettered => false,
+        }
+    }
+}
+
+/// Snapshot counts of entries in [`OutboxDispatcher`] by status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutboxCounts {
+    /// Pending entries.
+    pub pending: usize,
+    /// Currently leased in-flight entries.
+    pub in_flight: usize,
+    /// Successfully dispatched entries.
+    pub dispatched: usize,
+    /// Failed entries awaiting retry.
+    pub failed: usize,
+    /// Dead-lettered entries.
+    pub dead_lettered: usize,
+}
+
 /// The default dispatcher: queues requests in a bounded, stored outbox that
-/// the integrations drain.
+/// the action dispatcher worker drains into downstream sinks.
 #[derive(Debug, Default)]
 pub struct OutboxDispatcher {
     /// In the order they were queued.
-    queue: Tracked<TouchMap<u64, ActionRequest>>,
+    queue: Tracked<TouchMap<u64, OutboxEntry>>,
 }
 
 impl OutboxDispatcher {
@@ -358,16 +472,216 @@ impl OutboxDispatcher {
     pub fn drain(&self) -> Vec<ActionRequest> {
         let mut queue = lock_tracked(&self.queue);
         let keys: Vec<u64> = queue.keys().copied().collect();
-        keys.iter().filter_map(|k| queue.remove(k)).collect()
+        keys.iter()
+            .filter_map(|k| queue.remove(k))
+            .filter(|e| !e.status.is_terminal())
+            .map(|e| e.request)
+            .collect()
     }
 
-    /// Queued request count.
+    /// Claims up to `max_batch` due entries under a lease of `lease_secs`,
+    /// scheduling round-robin across tenants ordered by each tenant's oldest
+    /// due sequence number so more than `max_batch` active tenants all make
+    /// progress without alphabetical starvation. Drops the queue lock before
+    /// returning.
+    pub fn claim_due(
+        &self,
+        now_secs: i64,
+        max_batch: usize,
+        lease_secs: i64,
+    ) -> Vec<(u64, OutboxEntry)> {
+        if max_batch == 0 {
+            return Vec::new();
+        }
+        let mut queue = lock_tracked(&self.queue);
+        let mut by_tenant: BTreeMap<String, VecDeque<u64>> = BTreeMap::new();
+        for (&seq, entry) in queue.iter() {
+            if entry.is_claimable(now_secs) {
+                by_tenant
+                    .entry(entry.request.tenant_id.clone())
+                    .or_default()
+                    .push_back(seq);
+            }
+        }
+        let mut queues: Vec<(u64, String, VecDeque<u64>)> = by_tenant
+            .into_iter()
+            .filter_map(|(tenant, seqs)| {
+                let head = *seqs.front()?;
+                Some((head, tenant, seqs))
+            })
+            .collect();
+        queues.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut picked = Vec::with_capacity(max_batch.min(queue.len()));
+        while picked.len() < max_batch && !queues.is_empty() {
+            for (_, _, seqs) in &mut queues {
+                if picked.len() >= max_batch {
+                    break;
+                }
+                if let Some(seq) = seqs.pop_front() {
+                    picked.push(seq);
+                }
+            }
+            queues.retain(|(_, _, seqs)| !seqs.is_empty());
+        }
+        let lease_until = now_secs.saturating_add(lease_secs.max(1));
+        let mut claimed = Vec::with_capacity(picked.len());
+        for seq in picked {
+            if let Some(entry) = queue.get_mut(&seq) {
+                entry.status = OutboxStatus::InFlight;
+                entry.lease_until_secs = Some(lease_until);
+                entry.updated_secs = now_secs;
+                claimed.push((seq, entry.clone()));
+            }
+        }
+        claimed
+    }
+
+    /// Releases an [`OutboxStatus::InFlight`] lease back to a claimable state
+    /// (for example when graceful shutdown interrupts a batch) so the next
+    /// worker does not have to wait for `lease_until_secs` to expire.
+    pub fn release_lease(&self, seq: u64, now_secs: i64) -> bool {
+        let mut queue = lock_tracked(&self.queue);
+        let Some(entry) = queue.get_mut(&seq) else {
+            return false;
+        };
+        if entry.status != OutboxStatus::InFlight {
+            return false;
+        }
+        entry.status = if entry.attempts == 0 {
+            OutboxStatus::Pending
+        } else {
+            OutboxStatus::Failed
+        };
+        entry.lease_until_secs = None;
+        entry.next_attempt_secs = now_secs;
+        entry.updated_secs = now_secs;
+        true
+    }
+
+    /// Explicitly re-queues a [`OutboxStatus::DeadLettered`] entry for another
+    /// delivery cycle. Duplicate `dispatch` calls never resurrect dead-lettered
+    /// entries automatically.
+    pub fn replay_dead_letter(&self, seq: u64, now_secs: i64) -> Option<OutboxEntry> {
+        let mut queue = lock_tracked(&self.queue);
+        let entry = queue.get_mut(&seq)?;
+        if entry.status != OutboxStatus::DeadLettered {
+            return None;
+        }
+        entry.status = OutboxStatus::Pending;
+        entry.attempts = 0;
+        entry.next_attempt_secs = now_secs;
+        entry.lease_until_secs = None;
+        entry.last_error = None;
+        entry.updated_secs = now_secs;
+        Some(entry.clone())
+    }
+
+    /// Marks claimed entry `seq` as [`OutboxStatus::Dispatched`]. Returns `None`
+    /// if the entry is missing or was already dispatched (idempotency guard).
+    pub fn mark_dispatched(
+        &self,
+        seq: u64,
+        reference: String,
+        now_secs: i64,
+    ) -> Option<OutboxEntry> {
+        let mut queue = lock_tracked(&self.queue);
+        let entry = queue.get_mut(&seq)?;
+        if entry.status != OutboxStatus::InFlight {
+            return None;
+        }
+        entry.attempts = entry.attempts.saturating_add(1);
+        entry.status = OutboxStatus::Dispatched;
+        entry.reference = Some(reference);
+        entry.last_error = None;
+        entry.lease_until_secs = None;
+        entry.next_attempt_secs = 0;
+        entry.updated_secs = now_secs;
+        Some(entry.clone())
+    }
+
+    /// Records a failed delivery attempt on `seq`, either scheduling an
+    /// exponential backoff retry ([`OutboxStatus::Failed`]) or transitioning to
+    /// [`OutboxStatus::DeadLettered`] when `retryable` is `false` or attempts
+    /// reach `max_attempts`. Returns `None` if `seq` is missing or already terminal.
+    pub fn mark_failed(
+        &self,
+        seq: u64,
+        error: String,
+        retryable: bool,
+        max_attempts: u32,
+        retry_base_secs: u32,
+        now_secs: i64,
+    ) -> Option<OutboxEntry> {
+        let mut queue = lock_tracked(&self.queue);
+        let entry = queue.get_mut(&seq)?;
+        if entry.status != OutboxStatus::InFlight {
+            return None;
+        }
+        entry.attempts = entry.attempts.saturating_add(1);
+        entry.lease_until_secs = None;
+        entry.last_error = Some(error);
+        entry.updated_secs = now_secs;
+        if !retryable || entry.attempts >= max_attempts.max(1) {
+            entry.status = OutboxStatus::DeadLettered;
+            entry.next_attempt_secs = 0;
+        } else {
+            let shift = entry.attempts.saturating_sub(1).min(10);
+            let delay = i64::from(retry_base_secs) << shift;
+            entry.status = OutboxStatus::Failed;
+            entry.next_attempt_secs = now_secs.saturating_add(delay);
+        }
+        Some(entry.clone())
+    }
+
+    /// Removes terminal (`Dispatched` / `DeadLettered`) entries whose last
+    /// update is at or before `older_than_secs`. Returns how many were removed.
+    pub fn prune_terminal(&self, older_than_secs: i64) -> usize {
+        let mut queue = lock_tracked(&self.queue);
+        let before = queue.len();
+        queue.retain(|_, e| !e.status.is_terminal() || e.updated_secs > older_than_secs);
+        before.saturating_sub(queue.len())
+    }
+
+    /// Returns one entry by sequence number.
+    #[must_use]
+    pub fn entry(&self, seq: u64) -> Option<OutboxEntry> {
+        lock_tracked(&self.queue).get(&seq).cloned()
+    }
+
+    /// Lists entries belonging to `tenant_id` in queue order.
+    #[must_use]
+    pub fn entries_for_tenant(&self, tenant_id: &str) -> Vec<(u64, OutboxEntry)> {
+        lock_tracked(&self.queue)
+            .iter()
+            .filter(|(_, e)| e.request.tenant_id == tenant_id)
+            .map(|(&seq, e)| (seq, e.clone()))
+            .collect()
+    }
+
+    /// Returns counts of entries by lifecycle status.
+    #[must_use]
+    pub fn counts(&self) -> OutboxCounts {
+        let mut c = OutboxCounts::default();
+        for e in lock_tracked(&self.queue).values() {
+            match e.status {
+                OutboxStatus::Pending => c.pending += 1,
+                OutboxStatus::InFlight => c.in_flight += 1,
+                OutboxStatus::Dispatched => c.dispatched += 1,
+                OutboxStatus::Failed => c.failed += 1,
+                OutboxStatus::DeadLettered => c.dead_lettered += 1,
+            }
+        }
+        c
+    }
+
+    /// Total stored entry count.
     #[must_use]
     pub fn len(&self) -> usize {
         lock_tracked(&self.queue).len()
     }
 
-    /// Whether nothing is queued.
+    /// Whether nothing is stored in the outbox.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -375,13 +689,61 @@ impl OutboxDispatcher {
 }
 
 impl ActionDispatcher for OutboxDispatcher {
+    fn is_async(&self) -> bool {
+        true
+    }
+
     fn dispatch(&self, request: &ActionRequest) -> Result<String, String> {
         let mut q = lock_tracked(&self.queue);
-        if q.len() >= MAX_OUTBOX {
-            return Err("automation outbox full".to_owned());
+        // Idempotency: do not duplicate an action for the same (tenant, alert, action_id).
+        if let Some((_, existing)) = q.iter().find(|(_, e)| e.matches_idempotency_key(request)) {
+            return match existing.status {
+                OutboxStatus::Dispatched => Ok(existing
+                    .reference
+                    .clone()
+                    .unwrap_or_else(|| format!("outbox:{}", request.action_id))),
+                OutboxStatus::Pending | OutboxStatus::InFlight | OutboxStatus::Failed => {
+                    Ok(format!("outbox:{}", request.action_id))
+                }
+                OutboxStatus::DeadLettered => Err(existing
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "action dead-lettered after exhausting retries".to_owned())),
+            };
         }
-        let next = q.keys().next_back().map_or(1, |last| last + 1);
-        q.insert(next, request.clone());
+        // Per-tenant cap: reclaim this tenant's oldest terminal entries first.
+        let mut tenant_count = q
+            .values()
+            .filter(|e| e.request.tenant_id == request.tenant_id)
+            .count();
+        while tenant_count >= MAX_OUTBOX_PER_TENANT {
+            let victim = q
+                .iter()
+                .find(|(_, e)| e.request.tenant_id == request.tenant_id && e.status.is_terminal())
+                .map(|(&k, _)| k);
+            let Some(seq) = victim else {
+                return Err("tenant automation outbox full".to_owned());
+            };
+            q.remove(&seq);
+            tenant_count = tenant_count.saturating_sub(1);
+        }
+        // Global cap: reclaim caller's terminal entries first, then oldest global terminal entry.
+        while q.len() >= MAX_OUTBOX {
+            let victim = q
+                .iter()
+                .find(|(_, e)| e.request.tenant_id == request.tenant_id && e.status.is_terminal())
+                .or_else(|| q.iter().find(|(_, e)| e.status.is_terminal()))
+                .map(|(&k, _)| k);
+            let Some(seq) = victim else {
+                return Err("automation outbox full".to_owned());
+            };
+            q.remove(&seq);
+        }
+        let next = q
+            .keys()
+            .next_back()
+            .map_or(1, |last| last.saturating_add(1));
+        q.insert(next, OutboxEntry::pending(request.clone()));
         Ok(format!("outbox:{}", request.action_id))
     }
 
@@ -391,7 +753,7 @@ impl ActionDispatcher for OutboxDispatcher {
             &self.queue,
             |s| s,
             |s| s,
-            |_, v| Some(v.tenant_id.clone()),
+            |_, v| Some(v.request.tenant_id.clone()),
         )]
     }
 }
@@ -454,7 +816,7 @@ fn host_counter(host: &str) -> String {
 }
 
 fn recent(t: i64, now: i64) -> bool {
-    now - t < 3_600
+    now.saturating_sub(t) < 3_600
 }
 
 impl Guardrails {
@@ -558,7 +920,9 @@ impl AutomationAudit {
             action: format!("admin.automation.{}", rec.spec.kind()),
             success: matches!(
                 rec.status,
-                ActionStatus::Succeeded | ActionStatus::AwaitingConfirmation
+                ActionStatus::Succeeded
+                    | ActionStatus::AwaitingConfirmation
+                    | ActionStatus::Pending
             ),
             target_type: "alert",
             target_id: alert_id.to_owned(),
@@ -585,20 +949,25 @@ pub fn attempt(
     guard: &Guardrails,
     now: i64,
 ) {
-    rec.attempts = rec.attempts.saturating_add(1);
     rec.updated_secs = now;
     match dispatcher.dispatch(request) {
         Ok(reference) => {
-            rec.status = ActionStatus::Succeeded;
+            if dispatcher.is_async() {
+                rec.status = ActionStatus::Pending;
+            } else {
+                rec.attempts = rec.attempts.saturating_add(1);
+                rec.status = ActionStatus::Succeeded;
+            }
             rec.reference = Some(reference);
             rec.detail = None;
             rec.next_attempt_secs = None;
         }
         Err(e) => {
+            rec.attempts = rec.attempts.saturating_add(1);
             rec.status = ActionStatus::Failed;
             rec.detail = Some(e);
             rec.next_attempt_secs = (rec.attempts < guard.config.max_attempts)
-                .then(|| now + guard.backoff_secs(rec.attempts));
+                .then(|| now.saturating_add(guard.backoff_secs(rec.attempts)));
         }
     }
 }

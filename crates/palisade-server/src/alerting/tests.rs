@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::actions::{
-    ActionDispatcher, ActionRequest, ActionSpec, ActionStatus, AgentAction, GuardrailConfig,
-    Guardrails, OutboxDispatcher, Verdict,
+    ActionDispatcher, ActionRequest, ActionSpec, ActionStatus, AgentAction, AutomationAudit,
+    GuardrailConfig, Guardrails, OutboxDispatcher, Verdict,
 };
 use super::builtin::builtin_rules;
 use super::engine::{Engine, EngineConfig, ThreatConfig, ThreatLevel};
@@ -1457,7 +1457,7 @@ async fn http_rules_alerts_incidents_end_to_end() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body["occurrences"], 3);
-    assert_eq!(body["actions"][0]["status"], "succeeded");
+    assert_eq!(body["actions"][0]["status"], "pending");
 
     let (st, body, _) = call(
         &app,
@@ -1695,4 +1695,771 @@ fn extreme_i64_timestamps_never_overflow_engine_or_alert_book() {
     let _ = book.auto_group(&a3, IncidentGrouping::Host, i64::MAX);
     let _ = book.due_reminders(i64::MAX, 3600);
     let _ = book.auto_resolve(i64::MAX);
+}
+
+// ----- outbox action dispatcher worker --------------------------------------
+
+#[derive(Debug, Default)]
+struct TestNotifyHook {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl super::NotificationSinkHook for TestNotifyHook {
+    fn notify<'a>(
+        &'a self,
+        request: &'a ActionRequest,
+        channels: &'a [String],
+        _template: Option<&'a str>,
+    ) -> super::SinkFuture<'a, Result<String, super::SinkError>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((request.alert_id.clone(), channels.to_vec()));
+        let reference = format!("notify-hook:{}:{}", request.alert_id, request.action_id);
+        Box::pin(async move { Ok(reference) })
+    }
+}
+
+#[derive(Debug, Default)]
+struct TestEndpointHook {
+    calls: Mutex<Vec<(String, String)>>,
+}
+
+impl super::EndpointSinkHook for TestEndpointHook {
+    fn execute_on_host<'a>(
+        &'a self,
+        request: &'a ActionRequest,
+        host_id: &'a str,
+    ) -> super::SinkFuture<'a, Result<String, super::SinkError>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((request.spec.kind().to_owned(), host_id.to_owned()));
+        let reference = format!("quarantine:{host_id}");
+        Box::pin(async move { Ok(reference) })
+    }
+}
+
+#[derive(Debug, Default)]
+struct TestAuditCollector {
+    audits: Mutex<Vec<AutomationAudit>>,
+}
+
+impl super::AuditCallback for TestAuditCollector {
+    fn on_audit(&self, audit: &AutomationAudit) {
+        self.audits.lock().unwrap().push(audit.clone());
+    }
+}
+
+#[tokio::test]
+async fn outbox_worker_dispatches_webhook_notify_and_quarantine_and_is_idempotent() {
+    let state = MgmtState::for_tests();
+    let tenant = state.root_tenant_id.to_string();
+
+    // Register two enabled webhooks plus a host-scoped webhook in the same tenant
+    // to prove targeted webhook dispatch never fans out to unrelated subscriptions.
+    let wh_input = crate::webhooks::model::WebhookInput {
+        name: "soc-alerts".to_owned(),
+        url: "https://hooks.example.com/alerts".to_owned(),
+        enabled: true,
+        event_types: vec!["*".to_owned()],
+        ..Default::default()
+    };
+    state
+        .webhooks
+        .store
+        .create(
+            &tenant,
+            "wh-soc".to_owned(),
+            &wh_input,
+            "tester",
+            &state.webhooks.settings(),
+            T0,
+        )
+        .unwrap();
+    let other_input = crate::webhooks::model::WebhookInput {
+        name: "other-alerts".to_owned(),
+        url: "https://hooks.example.com/other".to_owned(),
+        enabled: true,
+        event_types: vec!["*".to_owned()],
+        ..Default::default()
+    };
+    state
+        .webhooks
+        .store
+        .create(
+            &tenant,
+            "wh-other".to_owned(),
+            &other_input,
+            "tester",
+            &state.webhooks.settings(),
+            T0,
+        )
+        .unwrap();
+    let scoped_input = crate::webhooks::model::WebhookInput {
+        name: "scoped-alerts".to_owned(),
+        url: "https://hooks.example.com/scoped".to_owned(),
+        enabled: true,
+        event_types: vec!["*".to_owned()],
+        scope: crate::webhooks::model::WebhookScope {
+            computer_ids: vec!["other-host".to_owned()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    state
+        .webhooks
+        .store
+        .create(
+            &tenant,
+            "wh-scoped".to_owned(),
+            &scoped_input,
+            "tester",
+            &state.webhooks.settings(),
+            T0,
+        )
+        .unwrap();
+
+    // Configure an active alert rule firing webhook, notify, isolate_host, and a
+    // host-excluded webhook (which must dead-letter without fanning out to wh-other).
+    let mut r = rule("contain", r#"event_type = "agent.tamper""#);
+    r.actions = vec![
+        ActionSpec::Webhook {
+            subscription: "wh-soc".to_owned(),
+        },
+        ActionSpec::Notify {
+            channels: vec!["ops-chat".to_owned()],
+            template: None,
+        },
+        ActionSpec::IsolateHost,
+        ActionSpec::Webhook {
+            subscription: "wh-scoped".to_owned(),
+        },
+    ];
+    state.alerting.upsert_rule(&tenant, r).unwrap();
+
+    let summary = state.alerting.ingest(
+        &tenant,
+        &ev("tamper-1", T0, json!({ "event_type": "agent.tamper" })),
+        T0,
+    );
+    let alert_id = summary
+        .alerts_created
+        .into_iter()
+        .find(|id| {
+            state.alerting.with_book(&tenant, |b| {
+                b.alert(id).is_some_and(|a| a.rule_id == "contain")
+            })
+        })
+        .expect("contain alert must be created");
+    // Enqueuing into the async outbox must keep actions Pending (never prematurely Succeeded).
+    let pre_alert = state
+        .alerting
+        .with_book(&tenant, |b| b.alert(&alert_id).cloned())
+        .unwrap();
+    assert!(
+        pre_alert
+            .actions
+            .iter()
+            .all(|a| a.status == ActionStatus::Pending && a.attempts == 0)
+    );
+    // Drain initial enqueue audits so we observe worker execution audits clearly.
+    let _ = state.alerting.drain_audits();
+
+    let outbox = state.alerting.outbox().expect("default service has outbox");
+    assert_eq!(outbox.counts().pending, 4);
+
+    let notify_hook = Arc::new(TestNotifyHook::default());
+    let endpoint_hook = Arc::new(TestEndpointHook::default());
+    let audits = Arc::new(TestAuditCollector::default());
+    let sink = Arc::new(
+        super::MgmtActionSink::new(state.clone())
+            .with_notify_hook(Arc::clone(&notify_hook) as Arc<dyn super::NotificationSinkHook>)
+            .with_endpoint_hook(Arc::clone(&endpoint_hook) as Arc<dyn super::EndpointSinkHook>),
+    );
+    let dispatcher = super::LiveActionDispatcher::new(
+        Arc::clone(&state.alerting),
+        Arc::clone(&outbox),
+        sink,
+        super::OutboxWorkerConfig::default(),
+    )
+    .with_audit_callback(Arc::clone(&audits) as Arc<dyn super::AuditCallback>);
+
+    let report = dispatcher.process_once(T0 + 5).await;
+    assert_eq!(report.claimed, 4);
+    assert_eq!(report.dispatched, 3);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.dead_lettered, 1);
+
+    // Strictly targeted webhook delivery: 1 for wh-soc, 0 for wh-other and wh-scoped.
+    assert_eq!(
+        state
+            .webhooks
+            .deliveries
+            .list_for_webhook(&tenant, "wh-soc", 10)
+            .len(),
+        1
+    );
+    assert_eq!(
+        state
+            .webhooks
+            .deliveries
+            .list_for_webhook(&tenant, "wh-other", 10)
+            .len(),
+        0,
+        "targeted webhook action must never fan out to other subscriptions"
+    );
+    assert_eq!(
+        state
+            .webhooks
+            .deliveries
+            .list_for_webhook(&tenant, "wh-scoped", 10)
+            .len(),
+        0
+    );
+    assert_eq!(
+        *notify_hook.calls.lock().unwrap(),
+        vec![(alert_id.clone(), vec!["ops-chat".to_owned()])]
+    );
+    assert_eq!(
+        *endpoint_hook.calls.lock().unwrap(),
+        vec![("isolate_host".to_owned(), "h1".to_owned())]
+    );
+    assert_eq!(audits.audits.lock().unwrap().len(), 4);
+    assert_eq!(
+        audits
+            .audits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.success)
+            .count(),
+        3
+    );
+    assert_eq!(state.alerting.drain_audits().len(), 4);
+
+    // Parent alert action records reflect the real downstream references and dead-letter failure.
+    let alert = state
+        .alerting
+        .with_book(&tenant, |b| b.alert(&alert_id).cloned())
+        .unwrap();
+    assert_eq!(alert.actions[0].status, ActionStatus::Succeeded);
+    assert_eq!(alert.actions[1].status, ActionStatus::Succeeded);
+    assert_eq!(alert.actions[2].status, ActionStatus::Succeeded);
+    assert_eq!(alert.actions[3].status, ActionStatus::Failed);
+    assert_eq!(alert.actions[2].reference.as_deref(), Some("quarantine:h1"));
+
+    // Idempotency: a second tick claims nothing, re-dispatching Dispatched returns the same
+    // reference, and re-dispatching DeadLettered stays terminal (never resurrects to Pending).
+    let second = dispatcher.process_once(T0 + 10).await;
+    assert_eq!(second.claimed, 0);
+    assert_eq!(second.dispatched, 0);
+    let existing = outbox.entries_for_tenant(&tenant);
+    assert_eq!(existing.len(), 4);
+    assert!(
+        outbox
+            .mark_dispatched(existing[0].0, "dup".into(), T0 + 11)
+            .is_none()
+    );
+    let dup_ref = outbox.dispatch(&existing[2].1.request).unwrap();
+    assert_eq!(dup_ref, "quarantine:h1");
+    assert!(
+        outbox.dispatch(&existing[3].1.request).is_err(),
+        "dead-lettered entry must stay terminal on duplicate dispatch"
+    );
+    assert_eq!(outbox.counts().dispatched, 3);
+    assert_eq!(outbox.counts().dead_lettered, 1);
+    assert_eq!(outbox.counts().pending, 0);
+    assert_eq!(endpoint_hook.calls.lock().unwrap().len(), 1);
+
+    // SyslogForwardAlert fails closed when syslog_output is unconfigured.
+    let syslog_req = ActionRequest {
+        tenant_id: tenant.clone(),
+        alert_id: alert_id.clone(),
+        rule_id: "contain".to_owned(),
+        action_id: "a-syslog".to_owned(),
+        spec: ActionSpec::SyslogForwardAlert {
+            destinations: vec![],
+        },
+        host_id: None,
+        process_key: None,
+        sha256: None,
+        identity: super::actions::SERVICE_IDENTITY,
+        summary: json!({ "severity": "high" }),
+    };
+    let syslog_sink = super::MgmtActionSink::new(state);
+    let syslog_res = super::ActionSink::execute(&syslog_sink, &syslog_req).await;
+    assert!(syslog_res.is_err());
+    assert!(!syslog_res.unwrap_err().retryable);
+}
+
+#[derive(Debug)]
+struct ScriptedSink {
+    results: Mutex<
+        std::collections::HashMap<
+            String,
+            std::collections::VecDeque<Result<String, super::SinkError>>,
+        >,
+    >,
+    executed: Mutex<Vec<(String, String)>>,
+}
+
+impl ScriptedSink {
+    fn new(scripts: Vec<(&str, Vec<Result<String, super::SinkError>>)>) -> Self {
+        let mut map = std::collections::HashMap::new();
+        for (id, seq) in scripts {
+            map.insert(id.to_owned(), seq.into_iter().collect());
+        }
+        Self {
+            results: Mutex::new(map),
+            executed: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl super::ActionSink for ScriptedSink {
+    fn execute<'a>(
+        &'a self,
+        request: &'a ActionRequest,
+    ) -> super::SinkFuture<'a, Result<String, super::SinkError>> {
+        self.executed
+            .lock()
+            .unwrap()
+            .push((request.tenant_id.clone(), request.action_id.clone()));
+        let res = self
+            .results
+            .lock()
+            .unwrap()
+            .get_mut(&request.action_id)
+            .and_then(|q| q.pop_front())
+            .unwrap_or_else(|| Ok(format!("ok:{}", request.action_id)));
+        Box::pin(async move { res })
+    }
+}
+
+#[tokio::test]
+async fn outbox_worker_retries_with_backoff_then_dead_letters_and_prunes() {
+    let outbox = Arc::new(OutboxDispatcher::default());
+    let alerting = Arc::new(AlertingService::with_outbox(
+        EngineConfig::default(),
+        GuardrailConfig::default(),
+        Arc::clone(&outbox),
+    ));
+    let mut r = rule("retry-rule", "true");
+    r.actions = vec![
+        ActionSpec::Notify {
+            channels: vec!["a".into()],
+            template: None,
+        },
+        ActionSpec::Notify {
+            channels: vec!["b".into()],
+            template: None,
+        },
+        ActionSpec::Notify {
+            channels: vec!["c".into()],
+            template: None,
+        },
+    ];
+    alerting.upsert_rule("t1", r).unwrap();
+    let s = alerting.ingest("t1", &ev("e1", T0, json!({})), T0);
+    let alert_id = s.alerts_created[0].clone();
+    let _ = alerting.drain_audits();
+
+    let sink = Arc::new(ScriptedSink::new(vec![
+        // a1: fails transiently once, then succeeds on retry.
+        (
+            "a1",
+            vec![
+                Err(super::SinkError::retryable("upstream 503")),
+                Ok("delivered-a1".into()),
+            ],
+        ),
+        // a2: fails transiently on all 3 attempts -> DeadLettered.
+        (
+            "a2",
+            vec![
+                Err(super::SinkError::retryable("timeout 1")),
+                Err(super::SinkError::retryable("timeout 2")),
+                Err(super::SinkError::retryable("timeout 3")),
+            ],
+        ),
+        // a3: fails permanently on attempt 1 -> immediately DeadLettered.
+        (
+            "a3",
+            vec![Err(super::SinkError::permanent("missing subscription"))],
+        ),
+    ]));
+    let cfg = super::OutboxWorkerConfig {
+        max_batch: 16,
+        max_attempts: 3,
+        retry_base_secs: 30,
+        lease_secs: 60,
+        terminal_retention_secs: 100,
+        ..Default::default()
+    };
+    let dispatcher =
+        super::LiveActionDispatcher::new(Arc::clone(&alerting), Arc::clone(&outbox), sink, cfg);
+
+    // Tick 1 at T0: a1 & a2 fail retryably (+30s backoff), a3 dead-letters immediately.
+    let r1 = dispatcher.process_once(T0).await;
+    assert_eq!(r1.claimed, 3);
+    assert_eq!(r1.failed, 2);
+    assert_eq!(r1.dead_lettered, 1);
+
+    // Calling alerting.tick while a1/a2 are retrying in outbox must NOT flip them to Succeeded.
+    alerting.tick("t1", T0 + 10);
+    let alert = alerting
+        .with_book("t1", |b| b.alert(&alert_id).cloned())
+        .unwrap();
+    assert_eq!(alert.actions[0].status, ActionStatus::Pending);
+    assert_eq!(alert.actions[1].status, ActionStatus::Pending);
+    assert_eq!(alert.actions[2].status, ActionStatus::Failed);
+
+    // Before backoff expires (T0 + 29), nothing is claimed.
+    assert_eq!(dispatcher.process_once(T0 + 29).await.claimed, 0);
+
+    // At T0 + 30: a1 succeeds, a2 fails attempt 2 (+60s backoff -> T0 + 90).
+    let r2 = dispatcher.process_once(T0 + 30).await;
+    assert_eq!(r2.claimed, 2);
+    assert_eq!(r2.dispatched, 1);
+    assert_eq!(r2.failed, 1);
+    assert_eq!(r2.dead_lettered, 0);
+
+    assert_eq!(dispatcher.process_once(T0 + 89).await.claimed, 0);
+
+    // At T0 + 90: a2 exhausts max_attempts (3) and dead-letters.
+    let r3 = dispatcher.process_once(T0 + 90).await;
+    assert_eq!(r3.claimed, 1);
+    assert_eq!(r3.dead_lettered, 1);
+    assert_eq!(outbox.counts().dispatched, 1);
+    assert_eq!(outbox.counts().dead_lettered, 2);
+
+    // Further ticks do not retry dead-lettered entries.
+    assert_eq!(dispatcher.process_once(T0 + 120).await.claimed, 0);
+
+    // After terminal_retention_secs elapses past T0 + 90, terminal rows are pruned.
+    let r4 = dispatcher.process_once(T0 + 200).await;
+    assert!(r4.pruned >= 2);
+    assert!(outbox.is_empty());
+}
+
+#[tokio::test]
+async fn outbox_worker_enforces_multi_tenant_fairness_and_per_tenant_cap() {
+    let outbox = Arc::new(OutboxDispatcher::default());
+    let alerting = Arc::new(AlertingService::with_outbox(
+        EngineConfig::default(),
+        GuardrailConfig::default(),
+        Arc::clone(&outbox),
+    ));
+    let req = |tenant: &str, id: &str| ActionRequest {
+        tenant_id: tenant.to_owned(),
+        alert_id: format!("alert-{id}"),
+        rule_id: "r1".to_owned(),
+        action_id: id.to_owned(),
+        spec: ActionSpec::Notify {
+            channels: vec![],
+            template: None,
+        },
+        host_id: None,
+        process_key: None,
+        sha256: None,
+        identity: super::actions::SERVICE_IDENTITY,
+        summary: json!({}),
+    };
+
+    // Noisy tenant-b queues 10 items before tenant-a queues 2 items.
+    for i in 0..10 {
+        outbox
+            .dispatch(&req("tenant-b", &format!("b-{i}")))
+            .unwrap();
+    }
+    for i in 0..2 {
+        outbox
+            .dispatch(&req("tenant-a", &format!("a-{i}")))
+            .unwrap();
+    }
+
+    let sink = Arc::new(ScriptedSink::new(vec![]));
+    let dispatcher = super::LiveActionDispatcher::new(
+        alerting,
+        Arc::clone(&outbox),
+        Arc::clone(&sink) as Arc<dyn super::ActionSink>,
+        super::OutboxWorkerConfig {
+            max_batch: 4,
+            ..Default::default()
+        },
+    );
+    let report = dispatcher.process_once(T0).await;
+    assert_eq!(report.claimed, 4);
+    assert_eq!(report.dispatched, 4);
+    let ran = sink.executed.lock().unwrap().clone();
+    let a_count = ran.iter().filter(|(t, _)| t == "tenant-a").count();
+    let b_count = ran.iter().filter(|(t, _)| t == "tenant-b").count();
+    assert_eq!(a_count, 2, "tenant-a must not be starved: {ran:?}");
+    assert_eq!(b_count, 2, "tenant-b shares the batch fairly: {ran:?}");
+
+    // Per-tenant cap isolates tenant-a when tenant-b floods the outbox.
+    let isolated = OutboxDispatcher::default();
+    for i in 0..super::actions::MAX_OUTBOX_PER_TENANT {
+        isolated
+            .dispatch(&req("tenant-b", &format!("fill-{i}")))
+            .unwrap();
+    }
+    assert!(
+        isolated
+            .dispatch(&req("tenant-b", "overflow"))
+            .unwrap_err()
+            .contains("tenant automation outbox full")
+    );
+    assert!(isolated.dispatch(&req("tenant-a", "ok-1")).is_ok());
+
+    // Fairness across >max_batch active tenants (40 tenants, max_batch = 8):
+    // ordering by oldest due seq guarantees every tenant is served within 5 ticks
+    // even when alphabetically earlier tenants hold extra backlog.
+    let many_outbox = Arc::new(OutboxDispatcher::default());
+    let many_alerting = Arc::new(AlertingService::with_outbox(
+        EngineConfig::default(),
+        GuardrailConfig::default(),
+        Arc::clone(&many_outbox),
+    ));
+    for t in 0..40 {
+        let tenant = format!("t-{t:02}");
+        many_outbox.dispatch(&req(&tenant, "first")).unwrap();
+    }
+    // Add extra backlog on the earliest alphabetical tenant.
+    for extra in 0..20 {
+        many_outbox
+            .dispatch(&req("t-00", &format!("extra-{extra}")))
+            .unwrap();
+    }
+    let many_sink = Arc::new(ScriptedSink::new(vec![]));
+    let many_dispatcher = super::LiveActionDispatcher::new(
+        Arc::clone(&many_alerting),
+        Arc::clone(&many_outbox),
+        Arc::clone(&many_sink) as Arc<dyn super::ActionSink>,
+        super::OutboxWorkerConfig {
+            max_batch: 8,
+            ..Default::default()
+        },
+    );
+    for tick in 0..5 {
+        let r = many_dispatcher.process_once(T0 + tick).await;
+        assert_eq!(r.dispatched, 8);
+    }
+    let served: std::collections::BTreeSet<String> = many_sink
+        .executed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, _)| t.clone())
+        .collect();
+    assert_eq!(
+        served.len(),
+        40,
+        "all 40 tenants must be served without alphabetical starvation"
+    );
+
+    // Unknown tenant outcomes must not materialise empty tenant state in AlertingService.
+    let ghost_entry = super::OutboxEntry::pending(req("ghost-tenant", "g1"));
+    let _ = many_alerting.record_outbox_outcome(&ghost_entry, T0);
+    assert!(
+        !many_alerting
+            .tenants
+            .lock()
+            .unwrap()
+            .contains_key("ghost-tenant"),
+        "record_outbox_outcome must not create tenant state for unknown tenants"
+    );
+}
+
+#[derive(Debug)]
+struct SlowAndFastSink {
+    slow_tenant: String,
+    delay: std::time::Duration,
+}
+
+impl super::ActionSink for SlowAndFastSink {
+    fn execute<'a>(
+        &'a self,
+        request: &'a ActionRequest,
+    ) -> super::SinkFuture<'a, Result<String, super::SinkError>> {
+        let is_slow = request.tenant_id == self.slow_tenant;
+        let delay = self.delay;
+        let id = request.action_id.clone();
+        Box::pin(async move {
+            if is_slow {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(format!("done:{id}"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn outbox_worker_bounds_hung_sinks_and_avoids_head_of_line_blocking() {
+    let outbox = Arc::new(OutboxDispatcher::default());
+    let alerting = Arc::new(AlertingService::with_outbox(
+        EngineConfig::default(),
+        GuardrailConfig::default(),
+        Arc::clone(&outbox),
+    ));
+    let mk = |tenant: &str, id: &str| ActionRequest {
+        tenant_id: tenant.to_owned(),
+        alert_id: format!("alert-{id}"),
+        rule_id: "r1".to_owned(),
+        action_id: id.to_owned(),
+        spec: ActionSpec::Notify {
+            channels: vec![],
+            template: None,
+        },
+        host_id: None,
+        process_key: None,
+        sha256: None,
+        identity: super::actions::SERVICE_IDENTITY,
+        summary: json!({}),
+    };
+    outbox.dispatch(&mk("tenant-slow", "s1")).unwrap();
+    outbox.dispatch(&mk("tenant-fast", "f1")).unwrap();
+
+    let sink = Arc::new(SlowAndFastSink {
+        slow_tenant: "tenant-slow".to_owned(),
+        delay: std::time::Duration::from_secs(5),
+    });
+    let dispatcher = super::LiveActionDispatcher::new(
+        Arc::clone(&alerting),
+        Arc::clone(&outbox),
+        sink,
+        super::OutboxWorkerConfig {
+            max_batch: 4,
+            lease_secs: 2,
+            action_timeout: std::time::Duration::from_millis(50),
+            max_concurrency: 4,
+            ..Default::default()
+        },
+    );
+    assert!(dispatcher.effective_action_timeout() < std::time::Duration::from_secs(2));
+
+    let report = dispatcher.process_once(T0).await;
+    assert_eq!(report.claimed, 2);
+    assert_eq!(report.dispatched, 1, "fast tenant completes in same batch");
+    assert_eq!(
+        report.failed, 1,
+        "hung sink times out retryably well before lease_secs"
+    );
+
+    // Graceful shutdown cancels an in-flight hung sink promptly and releases its lease.
+    let cancel_outbox = Arc::new(OutboxDispatcher::default());
+    let cancel_alerting = Arc::new(AlertingService::with_outbox(
+        EngineConfig::default(),
+        GuardrailConfig::default(),
+        Arc::clone(&cancel_outbox),
+    ));
+    cancel_outbox.dispatch(&mk("tenant-slow", "s2")).unwrap();
+    let cancel_dispatcher = Arc::new(super::LiveActionDispatcher::new(
+        cancel_alerting,
+        Arc::clone(&cancel_outbox),
+        Arc::new(SlowAndFastSink {
+            slow_tenant: "tenant-slow".to_owned(),
+            delay: std::time::Duration::from_secs(10),
+        }),
+        super::OutboxWorkerConfig {
+            lease_secs: 60,
+            action_timeout: std::time::Duration::from_secs(10),
+            ..Default::default()
+        },
+    ));
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn({
+        let d = Arc::clone(&cancel_dispatcher);
+        async move { d.process_once_with_shutdown(T0, Some(&rx)).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    tx.send(true).unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+        .await
+        .expect("shutdown must cancel hung batch promptly")
+        .expect("batch task must not panic");
+    assert_eq!(
+        cancel_outbox.counts().pending,
+        1,
+        "cancelled in-flight entry must release its lease back to Pending"
+    );
+}
+
+#[tokio::test]
+async fn outbox_worker_recovers_expired_leases_legacy_rows_and_shuts_down_gracefully() {
+    let outbox = Arc::new(OutboxDispatcher::default());
+    let alerting = Arc::new(AlertingService::with_outbox(
+        EngineConfig::default(),
+        GuardrailConfig::default(),
+        Arc::clone(&outbox),
+    ));
+
+    // Legacy bare ActionRequest JSON row in `"alert_action"` loads as Pending.
+    let legacy_req = ActionRequest {
+        tenant_id: "t1".to_owned(),
+        alert_id: "alert-legacy".to_owned(),
+        rule_id: "r1".to_owned(),
+        action_id: "a-legacy".to_owned(),
+        spec: ActionSpec::Notify {
+            channels: vec![],
+            template: None,
+        },
+        host_id: None,
+        process_key: None,
+        sha256: None,
+        identity: super::actions::SERVICE_IDENTITY,
+        summary: json!({ "rule_id": "r1" }),
+    };
+    let legacy_bytes = serde_json::to_vec(&legacy_req).unwrap();
+    outbox
+        .parts()
+        .pop()
+        .unwrap()
+        .objects
+        .replace(vec![("1".to_owned(), Some(legacy_bytes))])
+        .unwrap();
+    assert_eq!(outbox.counts().pending, 1);
+
+    // Claim under a 60s lease and abandon (simulating worker crash); must not
+    // be re-claimed before T0 + 60, and must recover at T0 + 60.
+    let claimed = outbox.claim_due(T0, 10, 60);
+    assert_eq!(claimed.len(), 1);
+    assert!(outbox.claim_due(T0 + 59, 10, 60).is_empty());
+
+    let sink = Arc::new(ScriptedSink::new(vec![]));
+    let dispatcher = Arc::new(super::LiveActionDispatcher::new(
+        alerting,
+        Arc::clone(&outbox),
+        Arc::clone(&sink) as Arc<dyn super::ActionSink>,
+        super::OutboxWorkerConfig {
+            lease_secs: 60,
+            ..Default::default()
+        },
+    ));
+
+    // Spawn the background worker at T0 + 60 and verify it recovers the lease
+    // and exits cleanly when shutdown is signalled.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(super::run_outbox_worker(
+        Arc::clone(&dispatcher),
+        std::time::Duration::from_millis(10),
+        move || T0 + 60,
+        shutdown_rx,
+    ));
+
+    for _ in 0..50 {
+        if outbox.counts().dispatched == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(outbox.counts().dispatched, 1);
+    assert_eq!(sink.executed.lock().unwrap().len(), 1);
+
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .expect("worker must stop promptly on shutdown")
+        .expect("worker task must not panic");
 }
