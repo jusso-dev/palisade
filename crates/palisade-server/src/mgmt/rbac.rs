@@ -2596,8 +2596,8 @@ impl RbacStore {
     }
 
     /// Whether `principal_id`'s active bindings let them delegate `scope`
-    /// (the scope grant ceiling used for manual grants). A principal with no
-    /// bindings in the tenant (for example an API token) is not limited here.
+    /// (the scope grant ceiling used for manual grants). Fails closed (`false`)
+    /// when `principal_id` holds no covering bindings in the tenant.
     #[must_use]
     pub fn scope_within_principal_bindings(
         &self,
@@ -2616,9 +2616,8 @@ impl RbacStore {
     }
 
     /// The permissions `principal_id` may delegate at `scope`: the union over
-    /// their active bindings that cover it. `None` for a principal with no
-    /// bindings in the tenant (for example an API token), which is not
-    /// limited here.
+    /// their active bindings that cover it. Fails closed (`Some(PermSet::empty())`)
+    /// when `principal_id` holds no covering bindings in the tenant.
     #[must_use]
     pub fn delegable_permissions(
         &self,
@@ -2983,7 +2982,7 @@ fn scope_within_granter(
     now_secs: i64,
 ) -> bool {
     // Check scope ceiling against the granter's active bindings in this
-    // tenant (when the caller is a session user with RBAC bindings).
+    // tenant; fails closed when no active binding covers the requested scope.
     let caller_bindings = granter_bindings(
         inner,
         granter_id,
@@ -2991,10 +2990,9 @@ fn scope_within_granter(
         tenant_ancestors,
         now_secs,
     );
-    caller_bindings.is_empty()
-        || caller_bindings
-            .iter()
-            .any(|cb| binding_covers_scope(cb, scope))
+    caller_bindings
+        .iter()
+        .any(|cb| binding_covers_scope(cb, scope))
 }
 
 fn delegable_perms(
@@ -3012,7 +3010,7 @@ fn delegable_perms(
         now_secs,
     );
     if caller_bindings.is_empty() {
-        return None;
+        return Some(PermSet::empty());
     }
     let mut held = PermSet::empty();
     for cb in caller_bindings {
@@ -3040,12 +3038,22 @@ fn is_object_scoped(scope: &RoleScope) -> bool {
 /// object-restricted caller cannot grant unrestricted or out-of-scope object
 /// IDs).
 fn binding_covers_scope(cb: &RoleBinding, requested: &RoleScope) -> bool {
-    let kind_ok = matches!(
-        (cb.scope.scope_kind, requested.scope_kind),
-        (ScopeKind::TenantAndDescendants, _)
-            | (ScopeKind::DescendantsOnly, ScopeKind::DescendantsOnly)
-            | (ScopeKind::TenantOnly, ScopeKind::TenantOnly)
-    );
+    let kind_ok = if cb.scope.tenant_id == requested.tenant_id {
+        matches!(
+            (cb.scope.scope_kind, requested.scope_kind),
+            (ScopeKind::TenantAndDescendants, _)
+                | (ScopeKind::DescendantsOnly, ScopeKind::DescendantsOnly)
+                | (ScopeKind::TenantOnly, ScopeKind::TenantOnly)
+        )
+    } else {
+        // `cb` is anchored on a strict ancestor of `requested.tenant_id`, so a
+        // descendant-covering binding covers `requested.tenant_id` and every
+        // descendant beneath it.
+        matches!(
+            cb.scope.scope_kind,
+            ScopeKind::TenantAndDescendants | ScopeKind::DescendantsOnly
+        )
+    };
     let dim_ok = |caller_ids: &[String], req_ids: &[String]| -> bool {
         caller_ids.is_empty()
             || (!req_ids.is_empty() && req_ids.iter().all(|id| caller_ids.contains(id)))
@@ -3477,5 +3485,89 @@ mod tests {
         assert!(perms.contains("osquery.view"));
         assert!(perms.contains("alert.view"));
         assert!(perms.contains("alert_rule.manage"));
+    }
+
+    #[test]
+    fn scope_ceiling_and_delegable_permissions_fail_closed_without_covering_bindings() {
+        let store = RbacStore::default();
+        let sa = store.get_role("Super Admin").unwrap().perm_set();
+        let empty = BTreeSet::new();
+        let req_scope = RoleScope {
+            tenant_id: "tenant-a".to_owned(),
+            scope_kind: ScopeKind::TenantOnly,
+            group_ids: vec![],
+            policy_ids: vec![],
+            rule_group_ids: vec![],
+        };
+
+        // A principal with zero bindings must fail closed.
+        assert!(!store.scope_within_principal_bindings("unbound", &req_scope, &empty, 100));
+        assert_eq!(
+            store.delegable_permissions("unbound", &req_scope, &empty, 100),
+            Some(PermSet::empty())
+        );
+        let denied = store.grant_binding_in_scope(
+            RoleBinding {
+                id: test_uuid(20).to_string(),
+                principal_id: "target".to_owned(),
+                role_id: "Read Only".to_owned(),
+                scope: req_scope,
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: Some("unbound".to_owned()),
+            },
+            &empty,
+            Some(&sa),
+            Some("unbound"),
+            100,
+        );
+        assert!(matches!(
+            denied,
+            Err(RbacError::GrantCeilingViolated { .. })
+        ));
+
+        // A strict-ancestor DescendantsOnly binding covers child tenant grants.
+        store
+            .grant_binding(
+                RoleBinding {
+                    id: test_uuid(21).to_string(),
+                    principal_id: "parent-desc".to_owned(),
+                    role_id: "Tenant Admin".to_owned(),
+                    scope: RoleScope {
+                        tenant_id: "parent".to_owned(),
+                        scope_kind: ScopeKind::DescendantsOnly,
+                        group_ids: vec![],
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+        let child_ancestors = BTreeSet::from(["parent".to_owned()]);
+        let child_scope = RoleScope {
+            tenant_id: "child".to_owned(),
+            scope_kind: ScopeKind::TenantOnly,
+            group_ids: vec![],
+            policy_ids: vec![],
+            rule_group_ids: vec![],
+        };
+        assert!(store.scope_within_principal_bindings(
+            "parent-desc",
+            &child_scope,
+            &child_ancestors,
+            100
+        ));
+        assert!(
+            store
+                .delegable_permissions("parent-desc", &child_scope, &child_ancestors, 100)
+                .unwrap()
+                .contains("group.view")
+        );
     }
 }

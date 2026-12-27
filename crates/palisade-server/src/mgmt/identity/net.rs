@@ -114,13 +114,61 @@ fn parse_https(url: &str) -> Result<ParsedUrl, FetchError> {
     })
 }
 
+/// Returns `true` for link-local and cloud metadata addresses that are
+/// unconditionally blocked even when a host appears on `network_allowlist`:
+/// IPv4 link-local (`169.254.0.0/16`), IPv6 link-local (`fe80::/10`), IPv6
+/// cloud metadata (`fd00:ec2::254`), and IPv6 encodings carrying an IPv4
+/// link-local address (`::ffff:169.254.0.0/112`, `::169.254.0.0/112`, NAT64
+/// `64:ff9b::169.254.0.0/112` / `64:ff9b:1::/48`, and 6to4 `2002:a9fe::/32`).
+#[must_use]
+pub(crate) fn is_always_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
+            if (s0 & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_link_local();
+            }
+            if [s0, s1, s2, s3, s4, s5] == [0, 0, 0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::from((u32::from(s6) << 16) | u32::from(s7));
+                if v4.is_link_local() {
+                    return true;
+                }
+            }
+            if (s0 == 0x0064 && s1 == 0xff9b && [s2, s3, s4, s5] == [0, 0, 0, 0])
+                || (s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001)
+            {
+                let v4 = std::net::Ipv4Addr::from((u32::from(s6) << 16) | u32::from(s7));
+                if v4.is_link_local() {
+                    return true;
+                }
+            }
+            if s0 == 0x2002 {
+                let v4 = std::net::Ipv4Addr::from((u32::from(s1) << 16) | u32::from(s2));
+                if v4.is_link_local() {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 /// Resolves `host` and returns the first address allowed by SSRF policy.
 async fn resolve_checked(
     host: &str,
     port: u16,
     allowlist: &[String],
 ) -> Result<SocketAddr, FetchError> {
-    let allow_private = allowlist.iter().any(|a| a.eq_ignore_ascii_case(host));
+    let allow_private = allowlist
+        .iter()
+        .any(|a| a.trim().eq_ignore_ascii_case(host));
     if !allow_private
         && (host == "localhost"
             || host.ends_with(".localhost")
@@ -137,6 +185,13 @@ async fn resolve_checked(
             .collect();
     if addrs.is_empty() {
         return Err(fail(format!("'{host}' has no addresses")));
+    }
+    // Link-local and cloud metadata addresses are never allowed, even when
+    // allowlisted.
+    if addrs.iter().any(|a| is_always_blocked_ip(a.ip())) {
+        return Err(fail(format!(
+            "'{host}' resolves to a link-local or metadata address unconditionally blocked by SSRF policy"
+        )));
     }
     // Every address must pass, so a resolver cannot mix a public and a
     // private answer and have the private one picked.
@@ -389,5 +444,28 @@ mod tests {
             assert!(e.0.contains("SSRF"), "{host}: {}", e.0);
         }
         assert!(resolve_checked("8.8.8.8", 443, &[]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn link_local_and_metadata_addresses_stay_blocked_even_when_allowlisted() {
+        for host in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "fe80::1",
+            "febf::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "2002:a9fe:a9fe::",
+        ] {
+            let allow = vec![host.to_owned()];
+            let e = resolve_checked(host, 443, &allow).await.unwrap_err();
+            assert!(
+                e.0.contains("SSRF"),
+                "{host} must stay blocked even when allowlisted: {}",
+                e.0
+            );
+        }
     }
 }

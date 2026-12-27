@@ -2049,3 +2049,659 @@ async fn scim_enforces_tenant_ip_allowlist() {
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// Wave 2 security hardening regression tests (W2-1 & W2-2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn network_allowlist_requires_instance_operator_and_blocks_metadata() {
+    let h = harness();
+    let tenant_admin = limited_session(
+        &h,
+        "tenant-idp-admin",
+        &["idp.view", "idp.manage"],
+        ScopeKind::TenantOnly,
+    )
+    .await;
+
+    // Regular tenant admin cannot create a connection with a non-empty network_allowlist.
+    let mut with_allow = oidc_body("Tenant SSRF Attempt", "x");
+    with_allow["network_allowlist"] = json!(["10.0.0.5"]);
+    let (s, v) = as_session(
+        &h,
+        &tenant_admin,
+        "POST",
+        "/api/v1/identity/connections",
+        Some(with_allow),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // Regular tenant admin can create a connection with an empty allowlist...
+    let (s, v) = as_session(
+        &h,
+        &tenant_admin,
+        "POST",
+        "/api/v1/identity/connections",
+        Some(oidc_body("Tenant Clean", "x")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let cid = v["id"].as_str().unwrap().to_owned();
+
+    // ...but cannot add network_allowlist entries on PUT.
+    let mut add_allow = oidc_body("Tenant Clean", "x");
+    add_allow["network_allowlist"] = json!(["127.0.0.1"]);
+    let (s, v) = as_session(
+        &h,
+        &tenant_admin,
+        "PUT",
+        &format!("/api/v1/identity/connections/{cid}"),
+        Some(add_allow),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // Enable support access so an instance operator can manage the tenant.
+    let tid = h.tenant();
+    h.state
+        .tenants
+        .set_support_access(
+            &tid,
+            crate::mgmt::tenants::SupportAccessLevel::Full,
+            Some(NOW + 3600),
+            None,
+        )
+        .unwrap();
+
+    let op_user = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            h.tenant(),
+            "inst-op".into(),
+            "inst-op@example.test".into(),
+            "Instance Op".into(),
+            "palisade-super-strong-passphrase",
+            false,
+            true,
+        )
+        .unwrap();
+    let op_role = h
+        .state
+        .rbac
+        .create_role(
+            h.state.next_id(),
+            h.tenant(),
+            "Op IdP".into(),
+            String::new(),
+            vec!["idp.view".into(), "idp.manage".into()],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    h.state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: "b-inst-op".into(),
+                principal_id: op_user.id.clone(),
+                role_id: op_role.id,
+                scope: RoleScope {
+                    tenant_id: h.tenant(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let (s, hdrs, v) = h
+        .send(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "inst-op",
+                        "password": "palisade-super-strong-passphrase"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let op_cookie = cookie_value(&hdrs, "__Host-palisade_session").unwrap();
+    let op_csrf = v["csrf_token"].as_str().unwrap().to_owned();
+    let op_sess = (
+        format!("__Host-palisade_session={op_cookie}; __Host-palisade_csrf={op_csrf}"),
+        op_csrf,
+    );
+
+    // Even an instance operator cannot add link-local / cloud metadata IPs.
+    for meta in [
+        "169.254.169.254",
+        "fe80::1",
+        "[fe80::1]",
+        "::ffff:169.254.169.254",
+        "fd00:ec2::254",
+    ] {
+        let mut meta_spec = oidc_body(&format!("Meta {meta}"), "x");
+        meta_spec["network_allowlist"] = json!([meta]);
+        let (s, v) = as_session(
+            &h,
+            &op_sess,
+            "POST",
+            "/api/v1/identity/connections",
+            Some(meta_spec),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{meta}: {v}");
+    }
+
+    // Instance operator can configure an on-prem private allowlist entry.
+    let mut onprem = oidc_body("OnPrem IdP", "x");
+    onprem["network_allowlist"] = json!(["10.0.0.5"]);
+    let (s, v) = as_session(
+        &h,
+        &op_sess,
+        "POST",
+        "/api/v1/identity/connections",
+        Some(onprem),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let onprem_id = v["id"].as_str().unwrap().to_owned();
+
+    // Regular tenant admin can still update non-allowlist fields when preserving
+    // the existing allowlist, but cannot change or clear it.
+    let mut same_allow = oidc_body("OnPrem IdP Renamed", "x");
+    same_allow["network_allowlist"] = json!(["10.0.0.5"]);
+    let (s, v) = as_session(
+        &h,
+        &tenant_admin,
+        "PUT",
+        &format!("/api/v1/identity/connections/{onprem_id}"),
+        Some(same_allow),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let mut changed_allow = oidc_body("OnPrem IdP Hijacked", "x");
+    changed_allow["network_allowlist"] = json!(["10.0.0.6"]);
+    let (s, v) = as_session(
+        &h,
+        &tenant_admin,
+        "PUT",
+        &format!("/api/v1/identity/connections/{onprem_id}"),
+        Some(changed_allow),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+}
+
+#[tokio::test]
+async fn pat_api_client_and_static_token_cannot_bypass_scope_ceiling() {
+    let h = harness();
+    let root = h.tenant();
+    // Create a child tenant so descendant scopes are meaningful.
+    let _child = h
+        .state
+        .tenants
+        .create_tenant(
+            h.state.next_id(),
+            Some(root.clone()),
+            crate::mgmt::tenants::TenantKind::Organisation,
+            "child-org".to_owned(),
+            "Child Org".to_owned(),
+            crate::mgmt::tenants::TenantSettings::default(),
+            None,
+        )
+        .unwrap();
+
+    // Allow restricted permissions on API credentials so PATs/clients can hold
+    // both `role_binding.manage` and `idp.manage` to exercise both endpoints.
+    h.state
+        .api_auth
+        .set_tenant_settings(
+            &root,
+            crate::api_auth::TenantApiSettings {
+                allow_restricted_permissions: true,
+                ..crate::api_auth::TenantApiSettings::default()
+            },
+        )
+        .unwrap();
+
+    let small_role = h
+        .state
+        .rbac
+        .create_role(
+            h.state.next_id(),
+            root.clone(),
+            "Viewer Custom".to_owned(),
+            String::new(),
+            vec!["group.view".to_owned()],
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+
+    let bearer_call = |token: String, method: &'static str, uri: &'static str, body: Value| {
+        let app = h.app.clone();
+        async move {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, v)
+        }
+    };
+
+    // 1. TenantOnly user mints a PAT and tries to escalate to descendant scopes.
+    let pat_user = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            root.clone(),
+            "pat-admin".into(),
+            "pat-admin@example.test".into(),
+            "PAT Admin".into(),
+            "palisade-super-strong-passphrase",
+            false,
+            false,
+        )
+        .unwrap();
+    let pat_role = h
+        .state
+        .rbac
+        .create_role(
+            h.state.next_id(),
+            root.clone(),
+            "TenantOnly Delegator".into(),
+            String::new(),
+            vec![
+                "role_binding.manage".into(),
+                "idp.manage".into(),
+                "group.view".into(),
+            ],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    h.state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: "b-pat-user".into(),
+                principal_id: pat_user.id.clone(),
+                role_id: pat_role.id,
+                scope: RoleScope {
+                    tenant_id: root.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let (_, pat_secret) = h
+        .state
+        .api_auth
+        .create_pat(
+            &pat_user.id,
+            &root,
+            crate::api_auth::NewPersonalToken {
+                name: "escalate-pat".into(),
+                scopes: vec![
+                    "role_binding.manage".into(),
+                    "idp.manage".into(),
+                    "group.view".into(),
+                ],
+                expires_in_days: Some(30),
+                inactivity_expiry_days: None,
+                allowed_cidrs: vec![],
+            },
+            NOW,
+        )
+        .unwrap();
+    let pat = pat_secret.expose().to_owned();
+
+    for scope_kind in ["tenant_and_descendants", "descendants_only"] {
+        let (s, v) = bearer_call(
+            pat.clone(),
+            "POST",
+            "/api/v1/rbac/bindings",
+            json!({
+                "principal_id": "victim-user",
+                "role_id": small_role.id,
+                "scope_kind": scope_kind,
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "PAT rbac {scope_kind}: {v}");
+        assert_eq!(v["type"], "https://palisade.dev/problems/grant-ceiling");
+
+        let (s, v) = bearer_call(
+            pat.clone(),
+            "PUT",
+            "/api/v1/identity/role-mappings",
+            json!({
+                "rules": [{
+                    "source": "oidc_claim",
+                    "match": { "value": "x" },
+                    "roles": [small_role.id],
+                    "scope": { "scope_kind": scope_kind },
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "PAT mapping {scope_kind}: {v}");
+        assert_eq!(v["type"], "https://palisade.dev/problems/grant-ceiling");
+    }
+
+    // TenantOnly grants with the PAT remain allowed within the user's bindings.
+    let (s, v) = bearer_call(
+        pat.clone(),
+        "POST",
+        "/api/v1/rbac/bindings",
+        json!({
+            "principal_id": "ok-user",
+            "role_id": small_role.id,
+            "scope_kind": "tenant_only",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = bearer_call(
+        pat,
+        "PUT",
+        "/api/v1/identity/role-mappings",
+        json!({
+            "rules": [{
+                "source": "oidc_claim",
+                "match": { "value": "ok" },
+                "roles": [small_role.id],
+                "scope": { "scope_kind": "tenant_only" },
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // 2. TenantOnly API client (even carrying tenant.impersonate in scopes) cannot
+    //    delegate TenantAndDescendants or DescendantsOnly.
+    let (_, svc_secret, _) = h
+        .state
+        .api_auth
+        .create_client(
+            &root,
+            true,
+            crate::api_auth::NewApiClient {
+                name: "tenant-only-client".into(),
+                aup_accepted: true,
+                bindings: vec![crate::api_auth::CredentialBinding {
+                    tenant_id: root.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    role: None,
+                    scopes: vec![
+                        "role_binding.manage".into(),
+                        "idp.manage".into(),
+                        "group.view".into(),
+                        "tenant.impersonate".into(),
+                    ],
+                }],
+                expires_in_days: Some(30),
+                ..crate::api_auth::NewApiClient::default()
+            },
+            "tester",
+            NOW,
+        )
+        .unwrap();
+    let svc = svc_secret.expose().to_owned();
+    for scope_kind in ["tenant_and_descendants", "descendants_only"] {
+        let (s, v) = bearer_call(
+            svc.clone(),
+            "POST",
+            "/api/v1/rbac/bindings",
+            json!({
+                "principal_id": "victim-user",
+                "role_id": small_role.id,
+                "scope_kind": scope_kind,
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "Client rbac {scope_kind}: {v}");
+
+        let (s, v) = bearer_call(
+            svc.clone(),
+            "PUT",
+            "/api/v1/identity/role-mappings",
+            json!({
+                "rules": [{
+                    "source": "oidc_claim",
+                    "match": { "value": "x" },
+                    "roles": [small_role.id],
+                    "scope": { "scope_kind": scope_kind },
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "Client mapping {scope_kind}: {v}");
+    }
+    let (s, v) = bearer_call(
+        svc,
+        "POST",
+        "/api/v1/rbac/bindings",
+        json!({
+            "principal_id": "ok-client-target",
+            "role_id": small_role.id,
+            "scope_kind": "tenant_only",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+
+    // 3. API client with TenantAndDescendants binding IS allowed to delegate descendants.
+    let (_, desc_secret, _) = h
+        .state
+        .api_auth
+        .create_client(
+            &root,
+            true,
+            crate::api_auth::NewApiClient {
+                name: "desc-client".into(),
+                aup_accepted: true,
+                bindings: vec![crate::api_auth::CredentialBinding {
+                    tenant_id: root.clone(),
+                    scope_kind: ScopeKind::TenantAndDescendants,
+                    role: None,
+                    scopes: vec![
+                        "role_binding.manage".into(),
+                        "idp.manage".into(),
+                        "group.view".into(),
+                    ],
+                }],
+                expires_in_days: Some(30),
+                ..crate::api_auth::NewApiClient::default()
+            },
+            "tester",
+            NOW,
+        )
+        .unwrap();
+    let desc_tok = desc_secret.expose().to_owned();
+    let (s, v) = bearer_call(
+        desc_tok.clone(),
+        "POST",
+        "/api/v1/rbac/bindings",
+        json!({
+            "principal_id": "desc-target",
+            "role_id": small_role.id,
+            "scope_kind": "tenant_and_descendants",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = bearer_call(
+        desc_tok,
+        "PUT",
+        "/api/v1/identity/role-mappings",
+        json!({
+            "rules": [{
+                "source": "oidc_claim",
+                "match": { "value": "desc" },
+                "roles": [small_role.id],
+                "scope": { "scope_kind": "tenant_and_descendants" },
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // 4. Legacy static token without tenant.impersonate is capped at TenantOnly.
+    let limited_static = h
+        .state
+        .api_tokens
+        .issue(
+            CreateTokenRequest {
+                tenant: TenantId(h.state.root_tenant_id),
+                env: "test".to_owned(),
+                scopes: vec![
+                    "role_binding.manage".to_owned(),
+                    "idp.manage".to_owned(),
+                    "group.view".to_owned(),
+                ],
+                description: "scoped-static".to_owned(),
+                created_by: "tester".to_owned(),
+                expires_at: None,
+            },
+            h.state.clock.now(),
+        )
+        .unwrap();
+    let static_tok = limited_static.token.expose().to_owned();
+    let (s, v) = bearer_call(
+        static_tok.clone(),
+        "POST",
+        "/api/v1/rbac/bindings",
+        json!({
+            "principal_id": "static-victim",
+            "role_id": small_role.id,
+            "scope_kind": "tenant_and_descendants",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, v) = bearer_call(
+        static_tok.clone(),
+        "PUT",
+        "/api/v1/identity/role-mappings",
+        json!({
+            "rules": [{
+                "source": "oidc_claim",
+                "match": { "value": "static" },
+                "roles": [small_role.id],
+                "scope": { "scope_kind": "descendants_only" },
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, v) = bearer_call(
+        static_tok,
+        "POST",
+        "/api/v1/rbac/bindings",
+        json!({
+            "principal_id": "static-ok",
+            "role_id": small_role.id,
+            "scope_kind": "tenant_only",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+}
+
+#[tokio::test]
+async fn scim_patch_group_enforces_member_cap() {
+    let h = harness();
+    let (cid, token) = scim_setup(&h).await;
+    let (s, u) = h
+        .scim(
+            &token,
+            "POST",
+            "/scim/v2/Users",
+            Some(json!({ "userName": "overflow@example.test" })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{u}");
+    let extra_uid = u["id"].as_str().unwrap().to_owned();
+
+    // Seed a group already at the 10,000-member limit.
+    let members: BTreeSet<String> = (0..MAX_SCIM_GROUP_MEMBERS)
+        .map(|i| format!("existing-member-{i:05}"))
+        .collect();
+    let gid = h.state.next_id().to_string();
+    h.state.identity.put_scim_group(super::super::ScimGroup {
+        id: gid.clone(),
+        tenant_id: h.tenant(),
+        connection_id: cid.clone(),
+        display_name: "HugeGroup".to_owned(),
+        external_id: None,
+        members,
+        version: 1,
+    });
+
+    // Adding even one more member via PATCH must fail with 400 tooMany and leave
+    // the stored group untouched.
+    let (s, v) = h
+        .scim(
+            &token,
+            "PATCH",
+            &format!("/scim/v2/Groups/{gid}"),
+            Some(json!({
+                "schemas": [scim::PATCH_SCHEMA],
+                "Operations": [{
+                    "op": "add",
+                    "path": "members",
+                    "value": [{ "value": extra_uid }],
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["scimType"], "tooMany");
+    assert_eq!(
+        h.state
+            .identity
+            .scim_group(&cid, &gid)
+            .unwrap()
+            .members
+            .len(),
+        MAX_SCIM_GROUP_MEMBERS
+    );
+}

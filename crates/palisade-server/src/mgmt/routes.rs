@@ -5349,6 +5349,181 @@ const fn default_scope_kind() -> ScopeKind {
     ScopeKind::TenantOnly
 }
 
+/// Scope and permission delegation ceiling for `POST /api/v1/rbac/bindings`
+/// and `PUT /api/v1/identity/role-mappings`.
+pub(crate) struct DelegationCeiling {
+    /// RBAC principal ID whose active bindings must cover the requested scope
+    /// (cookie sessions, PAT owners, and RBAC-bound static tokens).
+    pub(crate) rbac_granter_id: Option<String>,
+    /// Effective permission ceiling allowed for the requested scope.
+    pub(crate) max_permissions: PermSet,
+}
+
+/// Returns the union of permissions granted by `client`'s bindings that cover
+/// `(scope.tenant_id, scope.scope_kind)`, or `None` if no binding covers it.
+fn api_client_delegation_perms(
+    state: &MgmtState,
+    client: &crate::api_auth::ApiClient,
+    scope: &RoleScope,
+    ancestors: &BTreeSet<String>,
+) -> Option<PermSet> {
+    let mut covered = false;
+    let mut binding_perms = PermSet::empty();
+    for b in &client.bindings {
+        let b_tid = state
+            .tenants
+            .get(&b.tenant_id)
+            .map_or_else(|| b.tenant_id.clone(), |t| t.id);
+        let covers = match b.scope_kind {
+            ScopeKind::TenantOnly => {
+                b_tid == scope.tenant_id && scope.scope_kind == ScopeKind::TenantOnly
+            }
+            ScopeKind::TenantAndDescendants => {
+                b_tid == scope.tenant_id || ancestors.contains(&b_tid)
+            }
+            ScopeKind::DescendantsOnly => {
+                (b_tid == scope.tenant_id && scope.scope_kind == ScopeKind::DescendantsOnly)
+                    || (b_tid != scope.tenant_id && ancestors.contains(&b_tid))
+            }
+        };
+        if !covers {
+            continue;
+        }
+        covered = true;
+        if let Some(role) = b.role.as_deref().and_then(|r| {
+            state
+                .rbac
+                .resolve_enabled_role(r, &scope.tenant_id, ancestors)
+        }) {
+            binding_perms = binding_perms.union(role.perm_set());
+        }
+        if let Ok(set) = crate::api_auth::expand_scopes(&b.scopes) {
+            binding_perms = binding_perms.union(set);
+        }
+    }
+    covered.then_some(binding_perms)
+}
+
+fn rbac_bound_delegation_ceiling(
+    state: &MgmtState,
+    rbac_principal_id: String,
+    principal_perms: PermSet,
+    scope: &RoleScope,
+    ancestors: &BTreeSet<String>,
+    now_secs: i64,
+    err_msg: &str,
+) -> Result<DelegationCeiling, String> {
+    if !state
+        .rbac
+        .scope_within_principal_bindings(&rbac_principal_id, scope, ancestors, now_secs)
+    {
+        return Err(err_msg.to_owned());
+    }
+    let held = state
+        .rbac
+        .delegable_permissions(&rbac_principal_id, scope, ancestors, now_secs)
+        .unwrap_or_else(PermSet::empty);
+    Ok(DelegationCeiling {
+        rbac_granter_id: Some(rbac_principal_id),
+        max_permissions: held.intersection(principal_perms),
+    })
+}
+
+/// Evaluates whether `principal` is permitted to delegate roles at `scope`
+/// within `principal.acting_tenant`, returning the effective permission
+/// ceiling (and RBAC granter ID when RBAC bindings govern the caller).
+pub(crate) fn evaluate_delegation_ceiling(
+    state: &MgmtState,
+    principal: &Principal,
+    scope: &RoleScope,
+    ancestors: &BTreeSet<String>,
+    now_secs: i64,
+) -> Result<DelegationCeiling, String> {
+    // 1. Personal access token (`token_id.is_some() && actor_kind == User`):
+    //    Resolve the owning user via `person_behind` so RBAC scope/delegation
+    //    ceilings apply to that user's bindings (failing closed if none cover).
+    if principal.token_id.is_some() && principal.actor_kind == ActorKind::User {
+        let owner_id = state.api_auth.person_behind(&principal.id);
+        return rbac_bound_delegation_ceiling(
+            state,
+            owner_id,
+            principal.permissions,
+            scope,
+            ancestors,
+            now_secs,
+            "requested scope exceeds your own role bindings",
+        );
+    }
+
+    // 2. Cookie-authenticated session (`token_id.is_none()`):
+    if principal.token_id.is_none() {
+        if principal.on_behalf_of_tenant.is_some() {
+            return Ok(DelegationCeiling {
+                rbac_granter_id: None,
+                max_permissions: principal.permissions,
+            });
+        }
+        return rbac_bound_delegation_ceiling(
+            state,
+            principal.id.clone(),
+            principal.permissions,
+            scope,
+            ancestors,
+            now_secs,
+            "requested scope exceeds your own role bindings",
+        );
+    }
+
+    // 3. API client (client secret or OAuth access token):
+    //    Cap allowed ScopeKind and delegable permissions by the client's own
+    //    bindings covering `(scope.tenant_id, scope.scope_kind)`.
+    if let Some(client) = state.api_auth.get_client(&principal.id) {
+        let Some(binding_perms) = api_client_delegation_perms(state, &client, scope, ancestors)
+        else {
+            return Err("requested scope exceeds the API client's tenant bindings".to_owned());
+        };
+        return Ok(DelegationCeiling {
+            rbac_granter_id: None,
+            max_permissions: binding_perms.intersection(principal.permissions),
+        });
+    }
+
+    // 4. Legacy static admin API token (`state.api_tokens`):
+    //    If RBAC bindings exist for this token ID in the tenant, enforce them;
+    //    otherwise cap at `TenantOnly` unless the token holds `tenant.impersonate`
+    //    (or is acting via child-tenant impersonation).
+    if principal.on_behalf_of_tenant.is_none()
+        && state.rbac.principal_has_binding_in_tenant(
+            &principal.id,
+            &scope.tenant_id,
+            ancestors,
+            now_secs,
+        )
+    {
+        return rbac_bound_delegation_ceiling(
+            state,
+            principal.id.clone(),
+            principal.permissions,
+            scope,
+            ancestors,
+            now_secs,
+            "requested scope exceeds the token's role bindings",
+        );
+    }
+    if scope.scope_kind != ScopeKind::TenantOnly
+        && !principal.permissions.contains("tenant.impersonate")
+        && principal.on_behalf_of_tenant.is_none()
+    {
+        return Err(
+            "descendant scope requires descendant token binding or tenant.impersonate".to_owned(),
+        );
+    }
+    Ok(DelegationCeiling {
+        rbac_granter_id: None,
+        max_permissions: principal.permissions,
+    })
+}
+
 async fn rbac_grant_binding(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -5392,17 +5567,19 @@ async fn rbac_grant_binding(
         source: BindingSource::Manual,
         granted_by: Some(principal.id.clone()),
     };
-    let caller_for_scope_ceiling =
-        if principal.on_behalf_of_tenant.is_none() && principal.token_id.is_none() {
-            Some(principal.id.as_str())
-        } else {
-            None
+    let ceiling =
+        match evaluate_delegation_ceiling(&state, &principal, &binding.scope, &ancestors, now_secs)
+        {
+            Ok(c) => c,
+            Err(detail) => {
+                return problem_resp(StatusCode::FORBIDDEN, "grant-ceiling", "Forbidden", detail);
+            }
         };
     match state.rbac.grant_binding_in_scope(
         binding,
         &ancestors,
-        Some(&principal.permissions),
-        caller_for_scope_ceiling,
+        Some(&ceiling.max_permissions),
+        ceiling.rbac_granter_id.as_deref(),
         now_secs,
     ) {
         Ok(granted) => {
