@@ -80,7 +80,8 @@ pub(crate) fn parse(
 /// Parses a bounded YAML configuration document (such as `.palisade-lint.yaml`)
 /// with the same strict limits and anchor/alias bans as [`parse`], while
 /// resolving YAML 1.2 plain scalars like `off` as strings rather than rejecting
-/// them as YAML 1.1 ambiguous scalars.
+/// them as YAML 1.1 ambiguous scalars. A file with no document, such as one that
+/// holds only comments, is valid and calls `on_document` zero times.
 pub(crate) fn parse_config(
     input: &str,
     limits: &Limits,
@@ -105,7 +106,7 @@ fn parse_with_options(
     limits: &Limits,
     single: bool,
     json_fast_path: bool,
-    allow_ambiguous_scalars: bool,
+    config: bool,
     mut on_document: impl FnMut(Node) -> Result<(), YamlError>,
 ) -> Result<(), YamlError> {
     if input.len() > limits.max_bytes {
@@ -126,7 +127,7 @@ fn parse_with_options(
         stack: Vec::new(),
         roots: Vec::new(),
         nodes: 0,
-        allow_ambiguous_scalars,
+        allow_ambiguous_scalars: config,
     };
     if json_fast_path && is_json(input, limits.max_depth) {
         json::read(input, &mut builder)?;
@@ -217,7 +218,7 @@ fn parse_with_options(
             on_document(root)?;
         }
     }
-    if finished == 0 {
+    if finished == 0 && !config {
         return Err(err(
             YamlErrorKind::Syntax,
             "the input holds no YAML document; expected a policy document",

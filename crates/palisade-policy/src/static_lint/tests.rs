@@ -872,6 +872,63 @@ fn security_all_user_writable_subfolders_and_fleet_acl_pal2001() {
     ];
     let hit = is_user_writable_path(r"C:\Program Files\CustomApp\run.exe", &fleet_entries);
     assert!(hit.unwrap().contains("Authenticated Users"));
+
+    // Repeated slashes and `.` / `..` path traversal must not bypass PAL2001.
+    for bypass in [
+        r"C:\Windows\\Temp\tool.exe",
+        r"C:\Program Files\..\Users\alice\run.exe",
+        r"C:\Users\.\alice\Downloads\app.exe",
+        r"%WinDir%//System32/./Tasks/job.exe",
+    ] {
+        assert!(
+            is_user_writable_path(bypass, &[]).is_some(),
+            "normalised path `{bypass}` must trigger PAL2001"
+        );
+    }
+
+    // Custom non-protected folder roots warn unless fleet ACLs verify admin-only.
+    assert!(matches!(
+        classify_folder_allow_risk(r"C:\Apps\*", &[]),
+        Some(FolderAllowRisk::CustomNonProtectedRoot(_))
+    ));
+    assert!(matches!(
+        classify_folder_allow_risk(r"\\fileserver\apps\*", &[]),
+        Some(FolderAllowRisk::CustomNonProtectedRoot(_))
+    ));
+    assert_eq!(
+        classify_folder_allow_risk(r"C:\Program Files\Vendor\*", &[]),
+        None
+    );
+    let verified_admin_only = vec![WritablePathEntry {
+        path: r"C:\Apps".to_owned(),
+        principal: "BUILTIN\\Administrators".to_owned(),
+        rights: "FullControl".to_owned(),
+        non_admin_writable: false,
+    }];
+    assert_eq!(
+        classify_folder_allow_risk(r"C:\Apps\*", &verified_admin_only),
+        None
+    );
+
+    // Linting a folder allow targeting C:\Apps\* produces a Warning-level PAL2001.
+    let custom_doc = make_doc(vec![make_set(
+        1,
+        "Custom",
+        RuleSetKind::Allowlist,
+        vec![make_rule(
+            99,
+            "custom-folder",
+            crit(Field::PathFull, Operator::Wildcard, &[r"C:\Apps\*"]),
+            Action::Allow {},
+        )],
+    )]);
+    let rep = lint_policy(&custom_doc, &LintConfig::default(), &LintContext::at(now()));
+    let pal2001 = rep
+        .diagnostics
+        .iter()
+        .find(|d| d.id == "PAL2001")
+        .expect("custom non-protected folder allow should warn with PAL2001");
+    assert_eq!(pal2001.severity, LintSeverity::Warning);
 }
 
 #[test]
@@ -2459,6 +2516,31 @@ rule_sets:
     // format_human with span=Some and raw_source=None covers the missing source line branch.
     let human_no_raw = format_human(&rep_final, None, false);
     assert!(human_no_raw.contains("--> <policy>:1:1"));
+}
+
+#[test]
+fn a_comment_only_lint_config_is_the_default_and_bad_syntax_is_not() {
+    for input in [
+        "# Keep the default profile\n",
+        "\n# one\n\n# two\n",
+        "---\n",
+    ] {
+        assert_eq!(
+            LintConfig::from_yaml(input).unwrap(),
+            LintConfig::default(),
+            "{input:?}"
+        );
+    }
+    assert!(LintConfig::from_yaml("# comment\nrules: [").is_err());
+    // A policy still needs a document.
+    assert!(
+        lint_yaml(
+            "# nothing\n",
+            &LintConfig::default(),
+            &LintContext::at(now())
+        )
+        .is_err()
+    );
 }
 
 #[test]

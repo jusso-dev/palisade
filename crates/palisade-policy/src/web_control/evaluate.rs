@@ -47,7 +47,7 @@ use super::model::{
     MAX_RULES, MAX_TAG_ENTRIES, MAX_VALUE_BYTES, MatchKind, WebAction, WebDefault, WebMode,
     WebPolicy, WebPolicyError, WebRule,
 };
-use super::url::{Host, ParsedUrl, domain_matches, names_port};
+use super::url::{Host, ParsedUrl, domain_matches, merge_slashes, names_port};
 
 /// The compiled-size limit of one `url_regex`, in bytes.
 pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -269,7 +269,10 @@ impl HostPattern {
         })
     }
 
-    fn matches(&self, url: &ParsedUrl, host_only: bool) -> Option<Specificity> {
+    /// How specifically this pattern matches `url`, if it does. `restricts` is
+    /// for a rule that denies or redirects: it also matches the paths a server
+    /// that merges repeated slashes may resolve the address to.
+    fn matches(&self, url: &ParsedUrl, host_only: bool, restricts: bool) -> Option<Specificity> {
         if let Some(scheme) = &self.scheme {
             let same = scheme == url.scheme()
                 || matches!(
@@ -309,7 +312,12 @@ impl HostPattern {
             // host-only layers it is left to the extension.
             Some(_) if host_only => return None,
             Some(prefix) => {
-                if !path_has_prefix(url.path(), prefix) {
+                let hit = path_has_prefix(url.path(), prefix)
+                    || (restricts && {
+                        let prefix = merge_slashes(prefix);
+                        url.merged_paths().any(|p| path_has_prefix(&p, &prefix))
+                    });
+                if !hit {
                     return None;
                 }
                 u32::try_from(prefix.len())
@@ -612,14 +620,20 @@ impl CompiledWebPolicy {
     }
 
     /// The custom categories `url` is in, through their tag lists.
-    fn custom_categories_of(&self, url: &ParsedUrl, host_only: bool) -> BTreeSet<&str> {
+    fn custom_categories_of(
+        &self,
+        url: &ParsedUrl,
+        host_only: bool,
+        restricts: bool,
+    ) -> BTreeSet<&str> {
         self.custom_categories
             .iter()
             .filter(|(_, lists)| {
                 lists.iter().any(|list| {
-                    self.tag_lists
-                        .get(list)
-                        .is_some_and(|ps| ps.iter().any(|p| p.matches(url, host_only).is_some()))
+                    self.tag_lists.get(list).is_some_and(|ps| {
+                        ps.iter()
+                            .any(|p| p.matches(url, host_only, restricts).is_some())
+                    })
                 })
             })
             .map(|(name, _)| name.as_str())
@@ -652,7 +666,8 @@ impl CompiledWebPolicy {
         }
         let host_only = request.layer.host_only();
         let mut provided: Option<CategoryLookup> = None;
-        let custom = self.custom_categories_of(url, host_only);
+        let custom = self.custom_categories_of(url, host_only, false);
+        let custom_restricting = self.custom_categories_of(url, host_only, true);
 
         let mut best: Option<(i32, Specificity, u8, &CompiledRule, Option<String>)> = None;
         for compiled in &self.rules {
@@ -663,9 +678,10 @@ impl CompiledWebPolicy {
             if !self.applies(compiled, request) {
                 continue;
             }
+            let restricts = rule.action.restricts();
             let mut matched_category = None;
             let specificity = match &compiled.matcher {
-                Matcher::Host(p) => p.matches(url, host_only),
+                Matcher::Host(p) => p.matches(url, host_only, restricts),
                 Matcher::Regex(re) => (!host_only && re.is_match(url.to_string().as_str()))
                     .then_some(Specificity {
                         class: CLASS_REGEX,
@@ -684,11 +700,17 @@ impl CompiledWebPolicy {
                         host: u32::from(*bits),
                         path: 0,
                     }),
-                Matcher::Tag(name) => self
-                    .tag_lists
-                    .get(name)
-                    .and_then(|ps| ps.iter().filter_map(|p| p.matches(url, host_only)).max()),
+                Matcher::Tag(name) => self.tag_lists.get(name).and_then(|ps| {
+                    ps.iter()
+                        .filter_map(|p| p.matches(url, host_only, restricts))
+                        .max()
+                }),
                 Matcher::Category(name) => {
+                    let custom = if restricts {
+                        &custom_restricting
+                    } else {
+                        &custom
+                    };
                     let hit = custom.contains(name.as_str())
                         || matches!(
                             provided.get_or_insert_with(|| categories.categorise(url)),

@@ -1443,9 +1443,12 @@ fn read_signer_set_bin(
     })
 }
 
-/// Expands `$(MacroId)` references in a single left-to-right pass so macro
-/// values are never re-expanded recursively (preventing exponential macro
-/// amplification) and caps each expanded AppID at [`MAX_FIELD_BYTES`].
+/// Expands `$(MacroId)` references in a single left-to-right pass and caps
+/// each expanded AppID at [`MAX_FIELD_BYTES`].
+///
+/// A macro whose value refers to another macro is an error: expanding it again
+/// allows exponential growth, and leaving it would write an AppID that matches
+/// nothing into a policy that looks valid.
 fn expand_app_ids(
     app_ids: Option<&str>,
     macros: &BTreeMap<&str, &str>,
@@ -1467,6 +1470,11 @@ fn expand_app_ids(
             if let Some(close) = after_open.find(')') {
                 let key = &after_open[..close];
                 if let Some(&val) = macros.get(key) {
+                    if val.contains("$(") {
+                        return Err(BinaryError::InvalidValue(format!(
+                            "macro `{key}` refers to another macro"
+                        )));
+                    }
                     if expanded.len().saturating_add(val.len()) > MAX_FIELD_BYTES {
                         return Err(BinaryError::LimitExceeded("AppIDs"));
                     }
@@ -2154,15 +2162,23 @@ mod tests {
     }
 
     #[test]
-    fn expand_app_ids_is_single_pass_and_blocks_exponential_chains() {
+    fn expand_app_ids_rejects_nested_macros_and_oversized_values() {
         let mut macros = BTreeMap::new();
         macros.insert("A", "$(B)$(B)");
         macros.insert("B", "$(C)$(C)");
         macros.insert("C", "$(D)$(D)");
         macros.insert("D", "XXXX");
-        let expanded = expand_app_ids(Some("$(A)"), &macros).unwrap();
-        // Single-pass: `$(A)` expands to `$(B)$(B)` and stops instead of re-expanding.
-        assert_eq!(expanded, vec!["$(B)$(B)"]);
+        assert_eq!(
+            expand_app_ids(Some("$(A)"), &macros),
+            Err(BinaryError::InvalidValue(
+                "macro `A` refers to another macro".to_owned()
+            ))
+        );
+        // One level expands, next to literal text and an undefined macro.
+        assert_eq!(
+            expand_app_ids(Some("x$(D)y, $(NOPE)z, $(open"), &macros).unwrap(),
+            vec!["xXXXXy", "$(NOPE)z", "$(open"]
+        );
 
         // An oversized single-pass expansion is also rejected cleanly.
         let huge = "X".repeat(MAX_FIELD_BYTES / 2 + 10);

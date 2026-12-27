@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use palisade_core::ObjectType;
 use regex_syntax::hir::{Hir, HirKind};
 
 use crate::analysis::subsume::covers;
@@ -464,18 +465,22 @@ fn check_indexed_conflicts(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
         // Group indices within each match bucket by `(scope, object_types)` so
         // duplicates and contradictions among later rules are never hidden when
         // `bucket[0]` has a different scope or object-type filter.
+        // The index keeps this linear when every rule has its own scope.
         let mut sub_buckets: Vec<Vec<usize>> = Vec::new();
+        let mut group_of: HashMap<(Option<String>, &[ObjectType]), usize> = HashMap::new();
         for &idx in bucket {
-            let entry = entries[idx];
-            if let Some(group) = sub_buckets.iter_mut().find(|g| {
-                let rep = entries[g[0]];
-                rep.rule.scope == entry.rule.scope
-                    && rep.rule.object_types == entry.rule.object_types
-            }) {
-                group.push(idx);
-            } else {
-                sub_buckets.push(vec![idx]);
-            }
+            let rule = entries[idx].rule;
+            let scope = rule
+                .scope
+                .as_ref()
+                .map(|s| serde_json::to_string(s).unwrap_or_default());
+            let group = *group_of
+                .entry((scope, rule.object_types.as_slice()))
+                .or_insert_with(|| {
+                    sub_buckets.push(Vec::new());
+                    sub_buckets.len() - 1
+                });
+            sub_buckets[group].push(idx);
         }
         for group in sub_buckets {
             if group.len() < 2 {

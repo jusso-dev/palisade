@@ -116,9 +116,12 @@ impl LaunchCommandLine {
         let image_source = image_hint
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                base.args
-                    .first()
-                    .map(|a| strip_compact_cmd_switch(a.as_str()))
+                let argv0 = base.args.first()?.as_str();
+                Some(if argv0_is_quoted(&line) {
+                    argv0
+                } else {
+                    strip_compact_cmd_switch(argv0)
+                })
             })
             .unwrap_or("");
         let image_name = file_name_of(image_source);
@@ -483,20 +486,10 @@ fn run_switch_end(line: &str) -> Option<usize> {
         // the switch loop sees `/`. Otherwise finish any remaining unquoted
         // suffix of argv[0] until whitespace.
         if i < len && bytes[i] != b'/' {
-            while i < len && !matches!(bytes[i], b' ' | b'\t') {
-                if bytes[i] == b'/' && ends_with_cmd_image(&line[argv0_start..i]) {
-                    break;
-                }
-                i += 1;
-            }
+            i = argv0_end(line, argv0_start, i);
         }
     } else {
-        while i < len && !matches!(bytes[i], b' ' | b'\t') {
-            if bytes[i] == b'/' && ends_with_cmd_image(&line[argv0_start..i]) {
-                break;
-            }
-            i += 1;
-        }
+        i = argv0_end(line, argv0_start, i);
     }
 
     // Scan `cmd.exe` switch tokens until `/c`, `/k`, or `/r`.
@@ -533,17 +526,64 @@ fn run_switch_end(line: &str) -> Option<usize> {
     None
 }
 
+/// The end of the unquoted `argv[0]` of a `cmd` command line that starts at
+/// `start`: the `/` of a switch attached to the image name, or the next
+/// whitespace. Bytes before `from` are inside quotes and are skipped.
+fn argv0_end(line: &str, start: usize, from: usize) -> usize {
+    let end = line[from..]
+        .find([' ', '\t'])
+        .map_or(line.len(), |at| from + at);
+    // The last match, so a folder called `cmd` before the image
+    // (`C:/cmd/cmd.exe/c`) is not taken for it.
+    line[from..end]
+        .rmatch_indices('/')
+        .map(|(at, _)| from + at)
+        .find(|&at| ends_with_cmd_image(&line[start..at]))
+        .unwrap_or(end)
+}
+
+/// Whether `argv[0]` of `line` is one quoted string, so that every `/` in it
+/// belongs to the path.
+fn argv0_is_quoted(line: &str) -> bool {
+    line.trim_start_matches([' ', '\t'])
+        .strip_prefix('"')
+        .and_then(|rest| rest.split_once('"'))
+        .is_some_and(|(_, after)| after.is_empty() || after.starts_with([' ', '\t']))
+}
+
 /// Strips a compact `cmd.exe` switch attached directly to `argv[0]` without
 /// whitespace (for example `cmd.exe/c` or `C:\Windows\System32\cmd.exe/c`) so
 /// `file_name_of` still identifies `cmd.exe` when no external `image_hint` is
 /// supplied (including inside nested `cmd /c` segments).
 fn strip_compact_cmd_switch(argv0: &str) -> &str {
-    for (idx, b) in argv0.bytes().enumerate() {
-        if b == b'/' && ends_with_cmd_image(&argv0[..idx]) {
-            return &argv0[..idx];
-        }
-    }
     argv0
+        .rmatch_indices('/')
+        .map(|(at, _)| (&argv0[..at], &argv0[at + 1..]))
+        .find(|(image, rest)| ends_with_cmd_image(image) && is_attached_switch(image, rest))
+        .map_or(argv0, |(image, _)| image)
+}
+
+/// Whether `rest`, the text after a `/` that follows the `cmd` image name
+/// `image`, is a switch rather than the next component of a path such as
+/// `C:/tools/cmd/tool.exe`.
+fn is_attached_switch(image: &str, rest: &str) -> bool {
+    let mut bytes = rest.bytes();
+    let letter = bytes.next().map(|b| b.to_ascii_lowercase());
+    let ends = bytes
+        .next()
+        .is_none_or(|b| matches!(b, b' ' | b'\t' | b'/' | b':' | b'"'));
+    let runs = matches!(letter, Some(b'c' | b'k' | b'r'));
+    if image.contains('/') {
+        // `/` separates folders here, so only an unmistakable form counts.
+        let has_extension = image.to_ascii_lowercase().ends_with(".exe");
+        return has_extension && ends && runs;
+    }
+    // `/c` and its aliases may run straight into the command (`cmd/cwhoami`).
+    runs || (ends
+        && matches!(
+            letter,
+            Some(b'a' | b'd' | b'e' | b'f' | b'q' | b's' | b't' | b'u' | b'v' | b'x' | b'y')
+        ))
 }
 
 /// Whether `prefix` ends in an image name of `cmd` or `cmd.exe` (ignoring

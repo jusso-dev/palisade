@@ -324,7 +324,46 @@ fn cmd_compact_and_chained_switches_are_parsed() {
     assert_eq!(nested.segments()[0].segments().len(), 1);
     assert_eq!(nested.segments()[0].segments()[0].image(), "whoami");
 
+    // A chained first switch and a command that runs into `/c` still count.
+    for line in ["cmd /c cmd/q/c whoami", "cmd /c cmd/cwhoami"] {
+        let nested = parse(line);
+        assert_eq!(nested.segments()[0].image(), "cmd", "line: `{line}`");
+        assert_eq!(
+            nested.segments()[0].segments()[0].image(),
+            "whoami",
+            "line: `{line}`"
+        );
+    }
+
+    // A folder called `cmd` before the image is not the image.
+    let folder = parse("C:/cmd/cmd.exe/c whoami");
+    assert_eq!(folder.image(), "cmd");
+    assert_eq!(folder.segments().len(), 1);
+    assert_eq!(folder.segments()[0].image(), "whoami");
+    let hinted = LaunchCommandLine::parse(
+        r#""C:/cmd"/cmd.exe /c whoami"#,
+        Some(r"C:\Windows\System32\cmd.exe"),
+    );
+    assert_eq!(hinted.image(), "cmd");
+
     // Non-switch paths containing `/c` after argv[0] are not misread as `/c`.
     let non_switch = parse("cmd some/path/cool.bat");
     assert!(non_switch.segments().is_empty());
+}
+
+#[test]
+fn a_folder_called_cmd_does_not_hide_the_program_in_it() {
+    for (line, image) in [
+        (r#"cmd /c "C:/tools/cmd/tool.exe" --x"#, "tool"),
+        ("cmd /c C:/tools/cmd/tool.exe --x", "tool"),
+        (r#"cmd /c "C:/tools/cmd/crack.exe" --x"#, "crack"),
+        ("cmd /c C:/tools/cmd/crack.exe --x", "crack"),
+        (r#"cmd /c "C:/tools/cmd.exe/tool.exe" --x"#, "tool"),
+        ("cmd /c C:/tools/cmd.exe/crack.exe --x", "crack"),
+        ("cmd /c cmd/tool.exe", "tool"),
+    ] {
+        let parsed = parse(line);
+        assert_eq!(parsed.segments().len(), 1, "line: `{line}`");
+        assert_eq!(parsed.segments()[0].image(), image, "line: `{line}`");
+    }
 }

@@ -1943,6 +1943,47 @@ fn translate_single_rule(
         }
     };
 
+    let is_path_rule = positive
+        .iter()
+        .any(|c| matches!(c.field, Field::PathFull | Field::PathDirectory));
+    let is_plain_path_rule = is_path_rule && positive.len() == 1;
+    // Check negated conditions BEFORE consulting the FileIdentityStore fast
+    // path so a rule with `not (...)` or `!=` never silently drops its
+    // exclusion when concrete file records exist for the rule.
+    if !negated.is_empty() {
+        if !is_plain_path_rule {
+            record_untranslatable(
+                rule.id,
+                "native code integrity rules cannot express a negated condition".to_owned(),
+                "write the exception as its own deny or allow rule, or enforce via the Palisade agent",
+                opts.on_untranslatable,
+                report,
+            );
+            return Ok(());
+        }
+        match opts.on_unsupported_exclusion {
+            OnUnsupportedExclusion::Reject => {
+                return Err(TranslateError::UnsupportedExclusion {
+                    rule_id: rule.id,
+                    detail: "native code integrity FilePath rules do not support exclusions"
+                        .to_owned(),
+                });
+            }
+            OnUnsupportedExclusion::ExpandToHashes => {
+                expand_path_rule_to_hashes(
+                    policy, ids, doc, rule, &positive, store, opts, is_deny, &backref, report,
+                );
+                return Ok(());
+            }
+            OnUnsupportedExclusion::DropExclusionAndWarn => {
+                report.warnings.push(format!(
+                    "rule {}: dropped unsupported path exclusion on FilePath rule (scope widened)",
+                    rule.id
+                ));
+            }
+        }
+    }
+
     // Check if the identity store has concrete file records for this rule. A
     // record's rules cannot carry a hosting application, so a per-app rule is
     // translated from its own criteria.
@@ -1977,9 +2018,6 @@ fn translate_single_rule(
         return Ok(());
     }
 
-    let is_path_rule = positive
-        .iter()
-        .any(|c| matches!(c.field, Field::PathFull | Field::PathDirectory));
     if is_path_rule && rule.object_types == [ObjectType::Driver] {
         record_untranslatable(
             rule.id,
@@ -1989,40 +2027,6 @@ fn translate_single_rule(
             report,
         );
         return Ok(());
-    }
-    let is_plain_path_rule = is_path_rule && positive.len() == 1;
-    if !negated.is_empty() {
-        if !is_plain_path_rule {
-            record_untranslatable(
-                rule.id,
-                "native code integrity rules cannot express a negated condition".to_owned(),
-                "write the exception as its own deny or allow rule, or enforce via the Palisade agent",
-                opts.on_untranslatable,
-                report,
-            );
-            return Ok(());
-        }
-        match opts.on_unsupported_exclusion {
-            OnUnsupportedExclusion::Reject => {
-                return Err(TranslateError::UnsupportedExclusion {
-                    rule_id: rule.id,
-                    detail: "native code integrity FilePath rules do not support exclusions"
-                        .to_owned(),
-                });
-            }
-            OnUnsupportedExclusion::ExpandToHashes => {
-                expand_path_rule_to_hashes(
-                    policy, ids, doc, rule, &positive, store, opts, is_deny, &backref, report,
-                );
-                return Ok(());
-            }
-            OnUnsupportedExclusion::DropExclusionAndWarn => {
-                report.warnings.push(format!(
-                    "rule {}: dropped unsupported path exclusion on FilePath rule (scope widened)",
-                    rule.id
-                ));
-            }
-        }
     }
 
     // Every remaining condition must have a native form. One that was left
@@ -4658,6 +4662,47 @@ mod tests {
         assert_eq!(hashes, ["B1".repeat(32)]);
         let (ci, report) = translate_policy(&doc("C:\\Tools\\**"), &store, &opts).unwrap();
         assert!(is_empty(&ci));
+        assert_eq!(report.untranslatable.len(), 1);
+    }
+
+    #[test]
+    fn negated_condition_not_dropped_when_identity_store_has_records() {
+        let rule = make_rule(
+            0xE1,
+            Action::Allow {},
+            Match::All(vec![
+                crit(Field::SignerPublisher, Operator::Equals, &["Contoso"]),
+                Match::Not(Box::new(crit(
+                    Field::MetaOriginalFilename,
+                    Operator::Equals,
+                    &["bad.exe"],
+                ))),
+            ]),
+            vec![ObjectType::Executable],
+        );
+        let rule_id = rule.id;
+        let doc = base_doc(vec![rule]);
+        let mut store = InMemoryFileIdentityStore::default();
+        store.insert_for_rule(
+            rule_id,
+            FileIdentityRecord {
+                path: Some("%OSDRIVE%\\Tools\\good.exe".into()),
+                authenticode_sha256: Some("42".repeat(32)),
+                is_user_mode: true,
+                original_filename: Some("good.exe".into()),
+                ..Default::default()
+            },
+        );
+        let opts = TranslateOptions {
+            on_untranslatable: OnUntranslatable::SkipAndWarn,
+            ..TranslateOptions::default()
+        };
+        let (ci, report) = translate_policy(&doc, &store, &opts).unwrap();
+        assert!(
+            is_empty(&ci),
+            "rule with negated condition must not silently emit identity store records"
+        );
+        assert_eq!(report.translated_rules, 0);
         assert_eq!(report.untranslatable.len(), 1);
     }
 

@@ -798,3 +798,80 @@ fn ipv4_mapped_ipv6_and_double_slash_paths_cannot_bypass_url_prefix_denies() {
         WebVerdict::Deny
     );
 }
+
+#[test]
+fn repeated_slashes_widen_only_rules_that_restrict() {
+    let verdict = |action, prefix: &str, default, url: &str| {
+        let mut p = policy(vec![rule("r", action, MatchKind::UrlPrefix, prefix)]);
+        p.default = default;
+        decide(&CompiledWebPolicy::compile(&p).unwrap(), url).verdict
+    };
+    // A server may keep something else at `/public//docs`.
+    let allow = |url| {
+        verdict(
+            WebAction::Allow,
+            "https://example.com/public/docs",
+            WebDefault::Deny,
+            url,
+        )
+    };
+    assert_eq!(
+        allow("https://example.com/public/docs/a"),
+        WebVerdict::Allow
+    );
+    assert_eq!(
+        allow("https://example.com/public//docs/a"),
+        WebVerdict::Deny
+    );
+    // The browser asks for `/support/request`; other spellings that a server
+    // may resolve to the denied path are denied too.
+    for url in [
+        "https://example.com/support//../request",
+        "https://example.com/support///../request",
+        "https://example.com/support//request/1",
+        "https://example.com/x/..//support/request",
+    ] {
+        assert_eq!(
+            verdict(
+                WebAction::Deny,
+                "https://example.com/support/request",
+                WebDefault::Allow,
+                url
+            ),
+            WebVerdict::Deny,
+            "{url}"
+        );
+    }
+    // A prefix written with a repeated slash still denies the merged path.
+    assert_eq!(
+        verdict(
+            WebAction::Deny,
+            "https://example.com/a//b",
+            WebDefault::Allow,
+            "https://example.com/a/b"
+        ),
+        WebVerdict::Deny
+    );
+}
+
+#[test]
+fn a_custom_category_matches_repeated_slashes_only_for_a_rule_that_restricts() {
+    let verdict = |action, default| {
+        let mut p = policy(vec![rule("r", action, MatchKind::Category, "internal")]);
+        p.default = default;
+        p.tag_lists
+            .insert("list".to_owned(), vec!["example.com/admin/x".to_owned()]);
+        p.custom_categories
+            .insert("internal".to_owned(), vec!["list".to_owned()]);
+        let compiled = CompiledWebPolicy::compile(&p).unwrap();
+        decide(&compiled, "https://example.com/admin//x").verdict
+    };
+    assert_eq!(
+        verdict(WebAction::Deny, WebDefault::Allow),
+        WebVerdict::Deny
+    );
+    assert_eq!(
+        verdict(WebAction::Allow, WebDefault::Deny),
+        WebVerdict::Deny
+    );
+}

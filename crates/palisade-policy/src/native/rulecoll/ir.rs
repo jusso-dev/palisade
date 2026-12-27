@@ -818,7 +818,10 @@ fn translate_rule_into_collections(
 
     let mut pos: Vec<&Criterion> = Vec::new();
     let mut neg: Vec<&Criterion> = Vec::new();
-    flatten_match(&rule.match_, false, &mut pos, &mut neg);
+    if let Err(reason) = flatten_match(&rule.match_, false, &mut pos, &mut neg) {
+        report.untranslatable.push((rule.id, reason));
+        return Ok(());
+    }
 
     // Resolve user/group SID (default S-1-1-0).
     let sid = resolve_rule_sid(&pos, opts)?;
@@ -826,30 +829,85 @@ fn translate_rule_into_collections(
     // Determine target collection types.
     let collections = target_collections(&rule.object_types);
 
-    // Build condition (Hash > Publisher > Path).
-    let (condition, is_hash) = if let Some(hc) = pos.iter().find(|c| {
+    let is_principal_field =
+        |f: Field| matches!(f, Field::UserSid | Field::UserGroups | Field::UserName);
+    let is_hash_field = |f: Field| {
         matches!(
-            c.field,
+            f,
             Field::HashAuthenticodeSha256 | Field::HashSha256 | Field::HashSha1
         )
-    }) {
-        let alg = match hc.field {
-            Field::HashAuthenticodeSha256 => HashAlgorithm::Sha256,
-            Field::HashSha256 => HashAlgorithm::Sha256Flat,
-            _ => HashAlgorithm::Sha1,
-        };
-        let hashes = hc
-            .values
+    };
+
+    // Build condition (Hash > Publisher > Path), failing closed if extra
+    // positive criteria would be silently dropped or multi-value fields cannot
+    // be represented without widening/narrowing the rule.
+    let (condition, is_hash) = if pos.iter().any(|c| is_hash_field(c.field)) {
+        if let Some(extra) = pos
             .iter()
-            .map(|h| FileHashEntry {
-                algorithm: alg,
-                data: format!("0x{}", h.to_ascii_uppercase()),
-                source_file_name: None,
-                source_file_length: None,
-            })
-            .collect();
+            .find(|c| !is_hash_field(c.field) && !is_principal_field(c.field))
+        {
+            report.untranslatable.push((
+                rule.id,
+                format!(
+                    "legacy hash rule cannot combine additional criterion `{:?}`",
+                    extra.field
+                ),
+            ));
+            return Ok(());
+        }
+        let mut hashes = Vec::new();
+        for hc in pos.iter().filter(|c| is_hash_field(c.field)) {
+            let alg = match hc.field {
+                Field::HashAuthenticodeSha256 => HashAlgorithm::Sha256,
+                Field::HashSha256 => HashAlgorithm::Sha256Flat,
+                _ => HashAlgorithm::Sha1,
+            };
+            for h in &hc.values {
+                hashes.push(FileHashEntry {
+                    algorithm: alg,
+                    data: format!("0x{}", h.to_ascii_uppercase()),
+                    source_file_name: None,
+                    source_file_length: None,
+                });
+            }
+        }
+        if hashes.is_empty() {
+            report
+                .untranslatable
+                .push((rule.id, "hash rule has no hash values".into()));
+            return Ok(());
+        }
         (RuleCondition::Hash { hashes }, true)
     } else if let Some(pub_c) = pos.iter().find(|c| c.field == Field::SignerPublisher) {
+        if let Some(extra) = pos.iter().find(|c| {
+            !matches!(
+                c.field,
+                Field::SignerPublisher | Field::MetaProductName | Field::MetaOriginalFilename
+            ) && !is_principal_field(c.field)
+        }) {
+            report.untranslatable.push((
+                rule.id,
+                format!(
+                    "legacy publisher rule cannot combine additional criterion `{:?}`",
+                    extra.field
+                ),
+            ));
+            return Ok(());
+        }
+        for field in [
+            Field::SignerPublisher,
+            Field::MetaProductName,
+            Field::MetaOriginalFilename,
+        ] {
+            let matching: Vec<&&Criterion> = pos.iter().filter(|c| c.field == field).collect();
+            if matching.len() > 1 || matching.iter().any(|c| c.values.len() > 1) {
+                report.untranslatable.push((
+                    rule.id,
+                    format!("legacy publisher rule supports at most one value for `{field:?}`"),
+                ));
+                return Ok(());
+            }
+        }
         let publisher = pub_c
             .values
             .first()
@@ -879,20 +937,36 @@ fn translate_rule_into_collections(
         .iter()
         .find(|c| matches!(c.field, Field::PathFull | Field::PathDirectory))
     {
-        let raw = path_c.values.first().cloned().unwrap_or_default();
+        if let Some(extra) = pos.iter().find(|c| {
+            !matches!(c.field, Field::PathFull | Field::PathDirectory)
+                && !is_principal_field(c.field)
+        }) {
+            report.untranslatable.push((
+                rule.id,
+                format!(
+                    "legacy path rule cannot combine additional criterion `{:?}`",
+                    extra.field
+                ),
+            ));
+            return Ok(());
+        }
+        let path_crits: Vec<&&Criterion> = pos
+            .iter()
+            .filter(|c| matches!(c.field, Field::PathFull | Field::PathDirectory))
+            .collect();
+        if path_crits.len() > 1 || path_c.values.len() != 1 {
+            report.untranslatable.push((
+                rule.id,
+                "legacy path rule supports exactly one path value".into(),
+            ));
+            return Ok(());
+        }
+        let raw = path_c.values[0].clone();
         if let Err(reason) = check_rulecoll_path_vars(&raw) {
             report.untranslatable.push((rule.id, reason));
             return Ok(());
         }
-        let p = if path_c.field == Field::PathDirectory && !raw.ends_with('*') {
-            if raw.ends_with('\\') {
-                format!("{raw}*")
-            } else {
-                format!("{raw}\\*")
-            }
-        } else {
-            raw
-        };
+        let p = format_rulecoll_path(path_c.field, &raw);
         (RuleCondition::Path { path: p }, false)
     } else {
         report.untranslatable.push((
@@ -903,28 +977,58 @@ fn translate_rule_into_collections(
         return Ok(());
     };
 
-    // Build exceptions from negated criteria.
+    // Build exceptions from ALL negated criteria; fail closed if any negated
+    // criterion cannot be expressed instead of silently dropping it.
     let mut exceptions = Vec::new();
     for nc in &neg {
-        if matches!(nc.field, Field::PathFull | Field::PathDirectory)
-            && let Some(p) = nc.values.first()
-        {
-            exceptions.push(RuleCondition::Path { path: p.clone() });
-        } else if matches!(nc.field, Field::HashAuthenticodeSha256 | Field::HashSha256)
-            && let Some(h) = nc.values.first()
-        {
-            exceptions.push(RuleCondition::Hash {
-                hashes: vec![FileHashEntry {
-                    algorithm: if nc.field == Field::HashAuthenticodeSha256 {
-                        HashAlgorithm::Sha256
-                    } else {
-                        HashAlgorithm::Sha256Flat
-                    },
+        if matches!(nc.field, Field::PathFull | Field::PathDirectory) {
+            if nc.values.is_empty() {
+                report
+                    .untranslatable
+                    .push((rule.id, "negated path exception has no values".into()));
+                return Ok(());
+            }
+            for raw in &nc.values {
+                if let Err(reason) = check_rulecoll_path_vars(raw) {
+                    report.untranslatable.push((rule.id, reason));
+                    return Ok(());
+                }
+                exceptions.push(RuleCondition::Path {
+                    path: format_rulecoll_path(nc.field, raw),
+                });
+            }
+        } else if is_hash_field(nc.field) {
+            if nc.values.is_empty() {
+                report
+                    .untranslatable
+                    .push((rule.id, "negated hash exception has no values".into()));
+                return Ok(());
+            }
+            let alg = match nc.field {
+                Field::HashAuthenticodeSha256 => HashAlgorithm::Sha256,
+                Field::HashSha256 => HashAlgorithm::Sha256Flat,
+                _ => HashAlgorithm::Sha1,
+            };
+            let hashes = nc
+                .values
+                .iter()
+                .map(|h| FileHashEntry {
+                    algorithm: alg,
                     data: format!("0x{}", h.to_ascii_uppercase()),
                     source_file_name: None,
                     source_file_length: None,
-                }],
-            });
+                })
+                .collect();
+            exceptions.push(RuleCondition::Hash { hashes });
+        } else {
+            report.untranslatable.push((
+                rule.id,
+                format!(
+                    "negated criterion `{:?}` cannot be expressed as a legacy rule-collection exception",
+                    nc.field
+                ),
+            ));
+            return Ok(());
         }
     }
 
@@ -1009,17 +1113,75 @@ fn target_collections(types: &[ObjectType]) -> Vec<CollectionType> {
     out.into_iter().collect()
 }
 
+fn format_rulecoll_path(field: Field, raw: &str) -> String {
+    if field == Field::PathDirectory && !raw.ends_with('*') {
+        if raw.ends_with('\\') {
+            format!("{raw}*")
+        } else {
+            format!("{raw}\\*")
+        }
+    } else {
+        raw.to_owned()
+    }
+}
+
 fn flatten_match<'a>(
     node: &'a Match,
     negated: bool,
     pos: &mut Vec<&'a Criterion>,
     neg: &mut Vec<&'a Criterion>,
-) {
+) -> Result<(), String> {
     match node {
-        Match::All(children) | Match::Any(children) => {
-            for ch in children {
-                flatten_match(ch, negated, pos, neg);
+        Match::All(children) => {
+            if negated && children.len() > 1 {
+                return Err(
+                    "negated `all` conjunction cannot be represented as independent legacy exceptions"
+                        .to_owned(),
+                );
             }
+            for ch in children {
+                flatten_match(ch, negated, pos, neg)?;
+            }
+            Ok(())
+        }
+        Match::Any(children) => {
+            // Under negation (`NOT (a OR b)` == `NOT a AND NOT b`), each branch
+            // becomes an independent exception. In positive position, only
+            // homogeneous principal (`UserSid | UserGroups`) or hash-list
+            // disjunctions map faithfully into a single legacy rule.
+            if !negated && children.len() > 1 {
+                let all_principals = children.iter().all(|ch| {
+                    matches!(
+                        ch,
+                        Match::Criterion(c)
+                            if c.operator.is_positive()
+                                && matches!(c.field, Field::UserSid | Field::UserGroups)
+                    )
+                });
+                let all_hashes = children.iter().all(|ch| {
+                    matches!(
+                        ch,
+                        Match::Criterion(c)
+                            if c.operator.is_positive()
+                                && matches!(
+                                    c.field,
+                                    Field::HashAuthenticodeSha256
+                                        | Field::HashSha256
+                                        | Field::HashSha1
+                                )
+                    )
+                });
+                if !all_principals && !all_hashes {
+                    return Err(
+                        "positive `any` disjunction cannot be flattened into a single legacy rule"
+                            .to_owned(),
+                    );
+                }
+            }
+            for ch in children {
+                flatten_match(ch, negated, pos, neg)?;
+            }
+            Ok(())
         }
         Match::Not(inner) => flatten_match(inner, !negated, pos, neg),
         Match::Criterion(c) => {
@@ -1028,8 +1190,12 @@ fn flatten_match<'a>(
             } else {
                 pos.push(c);
             }
+            Ok(())
         }
-        Match::Ref(_) => {}
+        Match::Ref(_) => Err(
+            "named match references (`ref`) must be resolved before legacy rule-collection translation"
+                .to_owned(),
+        ),
     }
 }
 

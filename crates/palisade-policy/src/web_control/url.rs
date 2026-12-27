@@ -14,6 +14,10 @@
 //! - In the path, percent-escapes of unreserved characters are decoded
 //!   (`/%62locked` is `/blocked`), other escapes are upper-cased, and `.`
 //!   and `..` segments are resolved. The fragment is dropped.
+//! - Repeated slashes are kept, as browsers keep them: `/a//b` can be a
+//!   different resource from `/a/b`. Many servers merge them, so a rule that
+//!   restricts also matches the merged spellings
+//!   ([`ParsedUrl::merged_paths`]); an allow does not.
 //!
 //! Hosts must be ASCII: browsers send internationalised names in their
 //! `xn--` form, and any other byte is refused rather than guessed at.
@@ -146,6 +150,9 @@ pub struct ParsedUrl {
     host: Host,
     port: Option<u16>,
     path: String,
+    /// The path with repeated slashes merged before `..` is resolved, if it
+    /// had any.
+    merged_first: Option<String>,
     query: Option<String>,
 }
 
@@ -190,12 +197,13 @@ impl ParsedUrl {
             Some((p, q)) => (p, Some(q.to_owned())),
             None => (tail, None),
         };
-        let path = normalise_path(path_raw)?;
+        let (path, merged_first) = normalise_path(path_raw)?;
         Ok(Self {
             scheme,
             host,
             port,
             path,
+            merged_first,
             query,
         })
     }
@@ -228,6 +236,13 @@ impl ParsedUrl {
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The paths a server that merges repeated slashes may resolve this
+    /// address to. Only rules that restrict may match on these: the browser
+    /// asks for [`Self::path`].
+    pub(super) fn merged_paths(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::once(merge_slashes(&self.path)).chain(self.merged_first.clone())
     }
 
     /// The query, without the `?`.
@@ -339,9 +354,22 @@ const fn is_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
+/// Replaces each run of `/` in `path` with one.
+pub(super) fn merge_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch != '/' || !out.ends_with('/') {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Normalises a path: unreserved escapes decoded, other escapes upper-case,
-/// dot segments resolved, and an empty path as `/`.
-fn normalise_path(raw: &str) -> Result<String, UrlError> {
+/// dot segments resolved, and an empty path as `/`. If the path repeats a
+/// slash, the second value is the path a server that merges slashes before it
+/// resolves dot segments would see.
+fn normalise_path(raw: &str) -> Result<(String, Option<String>), UrlError> {
     let bytes = raw.as_bytes();
     let mut decoded = String::with_capacity(raw.len());
     let mut i = 0;
@@ -366,11 +394,19 @@ fn normalise_path(raw: &str) -> Result<String, UrlError> {
             i = i.saturating_add(ch.len_utf8());
         }
     }
+    let merged = merge_slashes(&decoded);
+    let path = resolve_dot_segments(&decoded);
+    let merged_first = (merged != decoded).then(|| resolve_dot_segments(&merged));
+    Ok((path, merged_first))
+}
+
+/// Resolves the `.` and `..` segments of a path. Leading slashes become one.
+fn resolve_dot_segments(decoded: &str) -> String {
     let mut segments: Vec<&str> = Vec::new();
     let trailing = decoded.ends_with('/') || decoded.ends_with("/.") || decoded.ends_with("/..");
     for segment in decoded.split('/').skip_while(|s| s.is_empty()) {
         match segment {
-            "" | "." => {}
+            "." => {}
             ".." => {
                 segments.pop();
             }
@@ -385,7 +421,7 @@ fn normalise_path(raw: &str) -> Result<String, UrlError> {
     if path.is_empty() || (trailing && !path.ends_with('/')) {
         path.push('/');
     }
-    Ok(path)
+    path
 }
 
 fn ends_in_number(name: &str) -> bool {
@@ -620,19 +656,35 @@ mod tests {
             ParsedUrl::parse("http://h/caf\u{e9}").unwrap().path(),
             "/caf\u{e9}"
         );
-        // Double slashes collapse before dot-segment resolution so prefix rules
-        // cannot be bypassed with `//admin` or `/public//../admin`.
         assert_eq!(
             ParsedUrl::parse("https://example.com//admin")
                 .unwrap()
                 .path(),
             "/admin"
         );
+        // Repeated slashes stay in the address, and `..` removes the empty
+        // segment, as in a browser. The merged spellings are separate.
+        let spellings = |raw: &str| {
+            let u = ParsedUrl::parse(raw).unwrap();
+            (u.to_string(), u.merged_paths().collect::<Vec<_>>())
+        };
         assert_eq!(
-            ParsedUrl::parse("https://example.com/public//../admin")
-                .unwrap()
-                .path(),
-            "/admin"
+            spellings("https://h/support//../request"),
+            (
+                "https://h/support/request".to_owned(),
+                vec!["/support/request".to_owned(), "/request".to_owned()]
+            )
+        );
+        assert_eq!(
+            spellings("https://h/a///b//?q"),
+            (
+                "https://h/a///b//?q".to_owned(),
+                vec!["/a/b/".to_owned(), "/a/b/".to_owned()]
+            )
+        );
+        assert_eq!(
+            spellings("https://h/a/b"),
+            ("https://h/a/b".to_owned(), vec!["/a/b".to_owned()])
         );
         // IPv4-mapped IPv6 hosts canonicalise to IPv4 so IP prefix rules match.
         assert_eq!(

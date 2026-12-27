@@ -1119,4 +1119,177 @@ mod tests {
             assert!(codes.contains(expected), "missing lint code `{expected}`");
         }
     }
+
+    #[test]
+    fn rulecoll_translator_fails_closed_on_unsupported_negations_refs_and_extra_criteria() {
+        use palisade_core::{Mode, ObjectType, PolicyId, RuleId, RuleSetId, SchemaVersion, Uuid7};
+
+        use crate::library::{LibraryId, LibraryRef, Pin};
+        use crate::model::{
+            Action, Criterion, Field, Match, Operator, Os, Policy, PolicyDocument, Rule, RuleSet,
+            RuleSetKind,
+        };
+
+        let make_uuid = |n: u8| {
+            let mut b = [0u8; 16];
+            b[6] = 0x70;
+            b[8] = 0x80;
+            b[15] = n;
+            Uuid7::from_bytes(b).unwrap()
+        };
+        let crit = |field: Field, op: Operator, vals: &[&str]| {
+            Match::Criterion(Criterion::new(
+                field,
+                op,
+                vals.iter().map(|s| (*s).to_owned()),
+            ))
+        };
+        let make_rule =
+            |id_n: u8, action: Action, object_types: Vec<ObjectType>, match_: Match| -> Rule {
+                Rule {
+                    id: RuleId(make_uuid(id_n)),
+                    display_id: None,
+                    name: format!("Rule {id_n}"),
+                    description: Some(format!("Desc {id_n}")),
+                    enabled: true,
+                    activates_at: None,
+                    expires_at: None,
+                    on_expire: Default::default(),
+                    object_types,
+                    match_,
+                    catch_all: false,
+                    attribute: false,
+                    enforcement_override: Default::default(),
+                    action,
+                    order: None,
+                    priority: None,
+                    scope: None,
+                    effects: Default::default(),
+                    metadata: Default::default(),
+                }
+            };
+
+        let rs_id = RuleSetId(make_uuid(91));
+        let doc = PolicyDocument {
+            schema_version: SchemaVersion::new(1, 0, 0),
+            policy: Policy {
+                id: PolicyId(make_uuid(90)),
+                name: "FailClosed".into(),
+                description: None,
+                revision: 1,
+                precedence_model: Default::default(),
+                precedence_options: Default::default(),
+                mode: Mode::Enforce,
+                mode_options: Default::default(),
+                settings: Default::default(),
+                unknown: Default::default(),
+                governance: Default::default(),
+                perf: Default::default(),
+                exclusions: Default::default(),
+                rule_sets: vec![rs_id],
+                scope: None,
+                rule_set_scopes: Vec::new(),
+                location_profiles: Vec::new(),
+                confirm_permit_all: None,
+                metadata: Default::default(),
+            },
+            rule_sets: vec![RuleSet {
+                id: rs_id,
+                name: "Main".into(),
+                description: None,
+                version: None,
+                kind: RuleSetKind::Allowlist,
+                mandatory: false,
+                os: Os::Windows,
+                read_only: false,
+                hidden: false,
+                mode_override: None,
+                allow_child_suppress: None,
+                category_path: None,
+                band: 0,
+                metadata: Default::default(),
+                rules: vec![
+                    // 1. Unsupported negated publisher criterion must NOT be silently dropped.
+                    make_rule(
+                        30,
+                        Action::Allow {},
+                        vec![ObjectType::Executable],
+                        Match::All(vec![
+                            crit(
+                                Field::PathDirectory,
+                                Operator::Equals,
+                                &["%PROGRAMFILES%\\App"],
+                            ),
+                            Match::Not(Box::new(crit(
+                                Field::SignerPublisher,
+                                Operator::Equals,
+                                &["Untrusted"],
+                            ))),
+                        ]),
+                    ),
+                    // 2. Combining Publisher + Path must NOT drop Path and widen the allow.
+                    make_rule(
+                        31,
+                        Action::Allow {},
+                        vec![ObjectType::Executable],
+                        Match::All(vec![
+                            crit(Field::SignerPublisher, Operator::Equals, &["Contoso"]),
+                            crit(
+                                Field::PathDirectory,
+                                Operator::Equals,
+                                &["%PROGRAMFILES%\\Contoso"],
+                            ),
+                        ]),
+                    ),
+                    // 3. Unresolved Match::Ref must fail closed.
+                    make_rule(
+                        32,
+                        Action::Allow {},
+                        vec![ObjectType::Executable],
+                        Match::Ref(LibraryRef {
+                            id: LibraryId(make_uuid(92)),
+                            pin: Pin::Latest,
+                        }),
+                    ),
+                    // 4. Multi-value path exception must emit ALL exceptions (not only first).
+                    make_rule(
+                        33,
+                        Action::Allow {},
+                        vec![ObjectType::Executable],
+                        Match::All(vec![
+                            crit(Field::PathDirectory, Operator::Equals, &["%WINDIR%"]),
+                            Match::Not(Box::new(crit(
+                                Field::PathDirectory,
+                                Operator::Equals,
+                                &["%WINDIR%\\Temp", "%WINDIR%\\Tasks"],
+                            ))),
+                        ]),
+                    ),
+                ],
+            }],
+        };
+        let opts = RuleCollTranslateOptions {
+            include_hardened_baseline: false,
+            ..RuleCollTranslateOptions::default()
+        };
+        let (translated, report) = translate_to_rulecoll(&doc, &opts).unwrap();
+        assert_eq!(report.translated_rules, 1);
+        assert_eq!(
+            report.untranslatable.len(),
+            3,
+            "{:?}",
+            report.untranslatable
+        );
+        let exe = translated
+            .collections
+            .iter()
+            .find(|c| c.collection_type == CollectionType::Exe)
+            .expect("expected rule 33 in Exe collection");
+        assert_eq!(exe.rules.len(), 1);
+        assert_eq!(
+            exe.rules[0].exceptions.len(),
+            2,
+            "both negated directories must be preserved as exceptions"
+        );
+    }
 }

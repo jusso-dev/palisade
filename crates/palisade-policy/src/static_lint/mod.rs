@@ -38,6 +38,9 @@ pub use registry::{
     lookup_lint_by_name, resolve_lint_spec,
 };
 pub use sarif::{format_human, format_json, format_junit, format_sarif};
+pub use security::{
+    FolderAllowRisk, classify_folder_allow_risk, is_user_writable_path, normalize_windows_lint_path,
+};
 
 /// Process exit code when no active diagnostic meets the `--fail-on` threshold.
 pub const EXIT_OK: u8 = 0;
