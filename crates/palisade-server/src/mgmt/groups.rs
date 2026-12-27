@@ -12,8 +12,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::fleet::retention::RetentionHoldSet;
 use super::pql::{self, PqlDomain};
 use super::rbac::PermSet;
+
+/// Seconds in one calendar day for inventory retention cutoff arithmetic.
+const SECS_PER_DAY: i64 = 86_400;
 
 /// Starts the assignment reason of a computer that an assignment rule placed.
 pub const PLACED_BY_RULE: &str = "rule: ";
@@ -1125,6 +1129,49 @@ impl GroupStore {
             .filter(|c| c.tenant_id == tenant_id)
     }
 
+    /// Prunes stale, offline, or disabled managed-computer inventory entries in
+    /// `tenant_id` whose freshness timestamp (`last_checkin`, falling back to
+    /// `enrolled_at` when never checked in) is strictly older than
+    /// `retention_days` at `now_secs`.
+    ///
+    /// - `retention_days == 0` is treated as disabled and prunes nothing.
+    /// - Active devices (`!disabled` with `connectivity` in `"online"` /
+    ///   `"polling"`), entries without a [`DeviceStatus`] timestamp, and
+    ///   entries with unparseable timestamps are NEVER pruned.
+    /// - Any device covered by `holds` (tenant hold, active user hold, direct
+    ///   device ID/hostname hold, or direct/ancestor group hold on primary or
+    ///   additional groups) is NEVER pruned.
+    pub(crate) fn prune_stale_computers(
+        &self,
+        tenant_id: &str,
+        retention_days: u32,
+        now_secs: i64,
+        holds: &RetentionHoldSet,
+    ) -> usize {
+        if retention_days == 0 || holds.hold_all || holds.has_user_hold {
+            return 0;
+        }
+        let cutoff_secs =
+            now_secs.saturating_sub(i64::from(retention_days).saturating_mul(SECS_PER_DAY));
+        let mut guard = self.lock();
+        // Immutable scan first so `Tracked` does not mark the store dirty on no-op sweeps.
+        let to_remove: Vec<String> = guard
+            .computers
+            .iter()
+            .filter(|(_, c)| {
+                c.tenant_id == tenant_id && is_prunable_computer(c, cutoff_secs, holds)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if to_remove.is_empty() {
+            return 0;
+        }
+        for id in &to_remove {
+            guard.computers.remove(id);
+        }
+        to_remove.len()
+    }
+
     /// Sets every non-disabled group and computer in `tenant_id` to `Enforce`
     /// (for emergency lockdown), returning a snapshot of their exact previous
     /// modes so restore can revert cleanly (#135).
@@ -1482,6 +1529,44 @@ impl GroupStore {
             applied_revisions: computer.applied_revisions.clone(),
         })
     }
+}
+
+fn is_prunable_computer(c: &ManagedComputer, cutoff_secs: i64, holds: &RetentionHoldSet) -> bool {
+    if holds.holds_device_or_groups(
+        &c.id,
+        Some(&c.hostname),
+        Some(&c.primary_group_id),
+        &c.additional_group_ids,
+    ) {
+        return false;
+    }
+    let Some(status) = c.device.as_ref() else {
+        return false;
+    };
+    if !c.disabled && matches!(status.connectivity.as_str(), "online" | "polling") {
+        return false;
+    }
+    if !c.disabled && !matches!(status.connectivity.as_str(), "stale" | "offline") {
+        return false;
+    }
+    let freshness_secs = match status.last_checkin.as_deref() {
+        Some(ts) => match parse_rfc3339_secs(ts) {
+            Some(secs) => secs,
+            None => return false,
+        },
+        None => match parse_rfc3339_secs(&status.enrolled_at) {
+            Some(secs) => secs,
+            None => return false,
+        },
+    };
+    freshness_secs < cutoff_secs
+}
+
+fn parse_rfc3339_secs(raw: &str) -> Option<i64> {
+    raw.trim()
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .map(jiff::Timestamp::as_second)
 }
 
 fn group_depth(groups: &BTreeMap<String, ComputerGroup>, start_id: &str) -> usize {
