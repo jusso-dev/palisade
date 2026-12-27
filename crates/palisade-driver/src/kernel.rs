@@ -966,7 +966,9 @@ unsafe extern "system" fn registry_pre(
             // SAFETY: each of these pre-operation structures begins with `Object: PVOID`,
             // and value operations have `ValueName: *const UnicodeString` as their second field.
             let pre = unsafe { &*argument.cast::<RegPreInfo>() };
-            let Some(key) = (unsafe { key_name_of(&cookie, pre.object) }) else {
+            // SAFETY: `pre.object` is the registry key object of this callback, or null.
+            let key = unsafe { key_name_of(&cookie, pre.object) };
+            let Some(key) = key else {
                 return STATUS_SUCCESS;
             };
             let (operation, has_value_name) = match class as usize {
