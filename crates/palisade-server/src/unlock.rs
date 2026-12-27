@@ -37,7 +37,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use palisade_proto::events::{HostId, TenantId, Timestamp, Uuid7};
-use palisade_proto::pki::daily_code::{DailyCode, DeviceSecret, UtcDay};
+use palisade_proto::pki::daily_code::{DailyCode, DeviceSecret, MAX_TOLERANCE_DAYS, UtcDay};
 use palisade_proto::pki::qr::QrCode;
 use palisade_proto::pki::secret_code::{
     Argon2Params, HASH_LEN, HashAlgorithm, REDACTED_CODE, SALT_LEN, SCHEME_ARGON2ID,
@@ -76,6 +76,11 @@ pub const PERM_DAILYCODE_VIEW: &str = "agent.unlock.dailycode.view";
 
 const TABLE_DEVICE_DAILY_SECRET: &str = "device_daily_secret";
 const COL_DEVICE_DAILY_SECRET: &str = "secret";
+/// Maximum concurrent 64 MiB Argon2id stop-code hash/verify tasks per
+/// [`UnlockService`], matching [`crate::mgmt::auth`].
+const MAX_CONCURRENT_STOP_CODE_HASHES: usize = 8;
+/// Maximum pending dual-approval device release requests retained per tenant.
+const MAX_PENDING_RELEASE_REQUESTS_PER_TENANT: usize = 1024;
 
 /// Tenant policy governing break-glass unlock issuance (#222).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +120,13 @@ impl UnlockPolicy {
     pub const fn requires_dual_approval(&self, ops: Operations) -> bool {
         match self.dual_approval_ops {
             Some(required) => (ops.bits() & required.bits()) != 0,
+            None => false,
+        }
+    }
+
+    const fn requires_uninstall_dual_approval(&self) -> bool {
+        match self.dual_approval_ops {
+            Some(required) => required.contains(Operation::Uninstall),
             None => false,
         }
     }
@@ -431,6 +443,43 @@ pub struct IssuedReleaseCommand {
     pub command_text: String,
     /// Canonical binary bytes queued for check-in delivery.
     pub command_bytes: Vec<u8>,
+}
+
+/// Stored metadata for a device release request awaiting four-eyes approval (#222).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReleaseRecord {
+    /// Unique release request identifier.
+    pub id: Uuid7,
+    /// Owning tenant.
+    pub tenant: TenantId,
+    /// Target device.
+    pub device: HostId,
+    /// Requesting administrator ID.
+    pub issuer: Uuid7,
+    /// Second administrator who approved the release, if approved.
+    pub approver: Option<Uuid7>,
+    /// Mandatory justification.
+    pub reason: String,
+    /// Optional change or incident ticket.
+    pub ticket: Option<String>,
+    /// Requested release command validity duration in seconds.
+    pub lifetime_secs: u64,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Approval timestamp, if dual-approved.
+    pub approved_at: Option<Timestamp>,
+    /// Current lifecycle status (`pending_approval` or `active`).
+    pub status: TokenStatus,
+}
+
+/// Outcome of [`UnlockService::request_release_command`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    /// Signed immediately and queued for check-in delivery.
+    Issued(IssuedReleaseCommand),
+    /// Held pending second-admin approval (four-eyes). No signed release
+    /// command exists or is queued yet.
+    PendingApproval(PendingReleaseRecord),
 }
 
 /// One immutable audit entry for break-glass unlock operations (#222).
@@ -863,6 +912,8 @@ pub struct UnlockService {
     store: Arc<dyn UnlockStore>,
     clock: Arc<dyn Clock + Send + Sync>,
     policy: UnlockPolicy,
+    hash_semaphore: Arc<tokio::sync::Semaphore>,
+    pending_release_requests: Mutex<BTreeMap<Uuid7, PendingReleaseRecord>>,
 }
 
 impl fmt::Debug for UnlockService {
@@ -892,6 +943,8 @@ impl UnlockService {
             store,
             clock,
             policy,
+            hash_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STOP_CODE_HASHES)),
+            pending_release_requests: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1440,8 +1493,21 @@ impl UnlockService {
         let now = self.clock.now();
         validate_secret(plaintext)
             .map_err(|e: SecretCodeError| UnlockError::InvalidRequest(e.to_string()))?;
-        let hash = SecretCodeHash::hash_argon2id(plaintext, self.policy.stop_code_argon2)
-            .map_err(|e| UnlockError::Crypto(e.to_string()))?;
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| UnlockError::Crypto("stop-code hashing pool closed".to_owned()))?;
+        let secret = Secret::new(plaintext.to_owned());
+        let params = self.policy.stop_code_argon2;
+        let hash = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            SecretCodeHash::hash_argon2id(secret.expose(), params)
+        })
+        .await
+        .map_err(|_| UnlockError::Crypto("stop-code hashing worker failed".to_owned()))?
+        .map_err(|e| UnlockError::Crypto(e.to_string()))?;
         let entry = UnlockAuditEntry {
             at: now.to_string(),
             tenant: tenant.0.to_string(),
@@ -1492,11 +1558,23 @@ impl UnlockService {
             self.store.get_group_stop_code(tenant, group_id)
         }
         .ok_or(UnlockError::NotFound("group stop code"))?;
-        match rec
-            .hash
-            .verify_and_upgrade(candidate, self.policy.stop_code_argon2)
-            .map_err(|e| UnlockError::Crypto(e.to_string()))?
-        {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| UnlockError::Crypto("stop-code verification pool closed".to_owned()))?;
+        let stored_hash = rec.hash.clone();
+        let candidate_secret = Secret::new(candidate.to_owned());
+        let params = self.policy.stop_code_argon2;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            stored_hash.verify_and_upgrade(candidate_secret.expose(), params)
+        })
+        .await
+        .map_err(|_| UnlockError::Crypto("stop-code verification worker failed".to_owned()))?
+        .map_err(|e| UnlockError::Crypto(e.to_string()))?;
+        match outcome {
             VerifyOutcome::Invalid => Ok(false),
             VerifyOutcome::Valid => Ok(true),
             VerifyOutcome::ValidRehashed(upgraded) => {
@@ -1720,6 +1798,13 @@ impl UnlockService {
                 "daily code must specify exactly one operation".to_owned(),
             ));
         }
+        let today = UtcDay::from_timestamp(now);
+        let day = day.unwrap_or(today);
+        if day.to_unix_days().abs_diff(today.to_unix_days()) > u64::from(MAX_TOLERANCE_DAYS) {
+            return Err(UnlockError::InvalidRequest(format!(
+                "day must be within {MAX_TOLERANCE_DAYS} UTC day of today"
+            )));
+        }
         validate_reason_and_ticket(&reason, ticket.as_deref(), self.policy.require_ticket)?;
         let sealed = if let Some(db) = self.recovery_store.database() {
             persistence::get_device_secret(db, tenant, device).await?
@@ -1742,7 +1827,6 @@ impl UnlockService {
             .try_into()
             .map_err(|_| UnlockError::Crypto("invalid escrowed secret length".to_owned()))?;
         let secret = DeviceSecret::from_bytes(key_bytes);
-        let day = day.unwrap_or_else(|| UtcDay::from_timestamp(now));
         let code = DailyCode::derive(&secret, day, ops);
 
         let entry = UnlockAuditEntry {
@@ -1854,24 +1938,31 @@ impl UnlockService {
         Ok(confirmed)
     }
 
-    /// Issues and queues a signed [`ReleaseCommand`] for `(tenant, device)`
-    /// allowing clean uninstallation once explicitly released from management
-    /// when `uninstall.allow_without_token_when_unmanaged` is enabled (#222).
+    /// Requests a signed [`ReleaseCommand`] for `(tenant, device)` allowing
+    /// clean uninstallation once explicitly released from management when
+    /// `uninstall.allow_without_token_when_unmanaged` is enabled (#222).
+    ///
+    /// Enforces [`UnlockPolicy::require_ticket`] and
+    /// [`UnlockPolicy::requires_dual_approval`] for [`Operation::Uninstall`],
+    /// returning [`ReleaseOutcome::PendingApproval`] until a second distinct
+    /// administrator approves via [`Self::approve_release_command`].
     ///
     /// # Errors
     ///
-    /// [`UnlockError::InvalidRequest`], [`UnlockError::Crypto`], or
+    /// [`UnlockError::InvalidRequest`], [`UnlockError::TicketRequired`],
+    /// [`UnlockError::InvalidState`], [`UnlockError::Crypto`], or
     /// [`UnlockError::Storage`].
-    pub async fn issue_release_command(
+    pub async fn request_release_command(
         &self,
         tenant: TenantId,
         device: HostId,
         actor: Uuid7,
         reason: String,
+        ticket: Option<String>,
         lifetime_secs: Option<u64>,
-    ) -> Result<IssuedReleaseCommand, UnlockError> {
+    ) -> Result<ReleaseOutcome, UnlockError> {
         let now = self.clock.now();
-        validate_reason_and_ticket(&reason, None, false)?;
+        validate_reason_and_ticket(&reason, ticket.as_deref(), self.policy.require_ticket)?;
         let lifetime = lifetime_secs.unwrap_or(self.policy.default_lifetime_secs);
         let max_secs = self.policy.max_lifetime_secs.min(MAX_LIFETIME.as_secs());
         if lifetime == 0 || lifetime > max_secs {
@@ -1879,6 +1970,195 @@ impl UnlockService {
                 "lifetime_secs must be between 1 and {max_secs}"
             )));
         }
+        let lifetime_micros = i64::try_from(lifetime)
+            .ok()
+            .and_then(|s| s.checked_mul(1_000_000))
+            .ok_or_else(|| UnlockError::InvalidRequest("lifetime overflow".to_owned()))?;
+        let _expires_check = Timestamp::from_unix_micros(
+            now.unix_micros()
+                .checked_add(lifetime_micros)
+                .ok_or_else(|| UnlockError::InvalidRequest("expiry out of range".to_owned()))?,
+        )
+        .ok_or_else(|| UnlockError::InvalidRequest("expiry out of range".to_owned()))?;
+
+        if self.policy.requires_uninstall_dual_approval() {
+            let id = new_uuid7(now)?;
+            let record = PendingReleaseRecord {
+                id,
+                tenant,
+                device,
+                issuer: actor,
+                approver: None,
+                reason: reason.clone(),
+                ticket: ticket.clone(),
+                lifetime_secs: lifetime,
+                created_at: now,
+                approved_at: None,
+                status: TokenStatus::PendingApproval,
+            };
+            {
+                let mut guard = self
+                    .pending_release_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let tenant_count = guard.values().filter(|r| r.tenant == tenant).count();
+                if tenant_count >= MAX_PENDING_RELEASE_REQUESTS_PER_TENANT {
+                    guard.retain(|_, r| {
+                        r.tenant != tenant || r.status == TokenStatus::PendingApproval
+                    });
+                }
+                let pending_count = guard.values().filter(|r| r.tenant == tenant).count();
+                if pending_count >= MAX_PENDING_RELEASE_REQUESTS_PER_TENANT {
+                    return Err(UnlockError::InvalidState(
+                        "too many pending device release requests for tenant",
+                    ));
+                }
+                guard.insert(id, record.clone());
+            }
+            let entry = UnlockAuditEntry {
+                at: now.to_string(),
+                tenant: tenant.0.to_string(),
+                actor: actor.to_string(),
+                action: UnlockAuditAction::TokenApprovalRequested,
+                device: Some(device.0.to_string()),
+                group_id: None,
+                token_id: Some(id.to_string()),
+                recovery: None,
+                ops: vec![Operation::Uninstall.label().to_owned()],
+                reason: Some(reason),
+                ticket,
+            };
+            if let Some(db) = self.recovery_store.database() {
+                if let Err(err) = persistence::append_standard_audit(db, tenant, &entry).await {
+                    self.pending_release_requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&id);
+                    return Err(err);
+                }
+            } else {
+                self.store.append_audit(entry);
+            }
+            return Ok(ReleaseOutcome::PendingApproval(record));
+        }
+
+        let issued = self
+            .sign_and_queue_release(tenant, device, actor, reason, ticket, lifetime, now)
+            .await?;
+        Ok(ReleaseOutcome::Issued(issued))
+    }
+
+    /// Second-admin approval for a pending four-eyes device release request (#222).
+    ///
+    /// Signs and queues the [`ReleaseCommand`] once. Refuses self-approval.
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::NotFound`], [`UnlockError::InvalidState`],
+    /// [`UnlockError::SelfApprovalForbidden`], [`UnlockError::Crypto`], or
+    /// [`UnlockError::Storage`].
+    pub async fn approve_release_command(
+        &self,
+        tenant: TenantId,
+        release_id: Uuid7,
+        approver: Uuid7,
+    ) -> Result<IssuedReleaseCommand, UnlockError> {
+        enum ClaimResult {
+            Claimed(PendingReleaseRecord),
+            SelfApproval(PendingReleaseRecord),
+        }
+
+        let now = self.clock.now();
+        let outcome = {
+            let mut guard = self
+                .pending_release_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let record = guard
+                .get_mut(&release_id)
+                .filter(|r| r.tenant == tenant)
+                .ok_or(UnlockError::NotFound("device release request"))?;
+            if record.status != TokenStatus::PendingApproval {
+                return Err(UnlockError::InvalidState(
+                    "device release request is not pending approval",
+                ));
+            }
+            if approver == record.issuer {
+                ClaimResult::SelfApproval(record.clone())
+            } else {
+                record.status = TokenStatus::Active;
+                record.approver = Some(approver);
+                record.approved_at = Some(now);
+                ClaimResult::Claimed(record.clone())
+            }
+        };
+
+        let claimed = match outcome {
+            ClaimResult::Claimed(rec) => rec,
+            ClaimResult::SelfApproval(snapshot) => {
+                let denial = UnlockAuditEntry {
+                    at: now.to_string(),
+                    tenant: tenant.0.to_string(),
+                    actor: approver.to_string(),
+                    action: UnlockAuditAction::TokenSelfApprovalDenied,
+                    device: Some(snapshot.device.0.to_string()),
+                    group_id: None,
+                    token_id: Some(snapshot.id.to_string()),
+                    recovery: None,
+                    ops: vec![Operation::Uninstall.label().to_owned()],
+                    reason: Some(snapshot.reason),
+                    ticket: snapshot.ticket,
+                };
+                if let Some(db) = self.recovery_store.database() {
+                    persistence::append_standard_audit(db, tenant, &denial).await?;
+                } else {
+                    self.store.append_audit(denial);
+                }
+                return Err(UnlockError::SelfApprovalForbidden);
+            }
+        };
+
+        match self
+            .sign_and_queue_release(
+                tenant,
+                claimed.device,
+                approver,
+                claimed.reason,
+                claimed.ticket,
+                claimed.lifetime_secs,
+                now,
+            )
+            .await
+        {
+            Ok(issued) => Ok(issued),
+            Err(err) => {
+                let mut guard = self
+                    .pending_release_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(rec) = guard.get_mut(&release_id)
+                    && rec.tenant == tenant
+                {
+                    rec.status = TokenStatus::PendingApproval;
+                    rec.approver = None;
+                    rec.approved_at = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sign_and_queue_release(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        actor: Uuid7,
+        reason: String,
+        ticket: Option<String>,
+        lifetime: u64,
+        now: Timestamp,
+    ) -> Result<IssuedReleaseCommand, UnlockError> {
         let lifetime_micros = i64::try_from(lifetime)
             .ok()
             .and_then(|s| s.checked_mul(1_000_000))
@@ -1915,7 +2195,7 @@ impl UnlockService {
             recovery: None,
             ops: vec![Operation::Uninstall.label().to_owned()],
             reason: Some(reason),
-            ticket: None,
+            ticket,
         };
         if let Some(db) = self.recovery_store.database() {
             persistence::set_pending_release(db, tenant, device, nonce, &encoded, &entry).await?;
@@ -1931,6 +2211,41 @@ impl UnlockService {
             command_text,
             command_bytes: encoded,
         })
+    }
+
+    /// Issues and queues a signed [`ReleaseCommand`] immediately when tenant
+    /// policy does not require a ticket or dual approval for
+    /// [`Operation::Uninstall`] (#222). Callers supporting tickets or
+    /// four-eyes approval should use [`Self::request_release_command`].
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::InvalidRequest`], [`UnlockError::TicketRequired`],
+    /// [`UnlockError::InvalidState`], [`UnlockError::Crypto`], or
+    /// [`UnlockError::Storage`].
+    pub async fn issue_release_command(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        actor: Uuid7,
+        reason: String,
+        lifetime_secs: Option<u64>,
+    ) -> Result<IssuedReleaseCommand, UnlockError> {
+        validate_reason_and_ticket(&reason, None, self.policy.require_ticket)?;
+        if self.policy.requires_uninstall_dual_approval() {
+            return Err(UnlockError::InvalidState(
+                "device release requires dual approval; use request_release_command",
+            ));
+        }
+        match self
+            .request_release_command(tenant, device, actor, reason, None, lifetime_secs)
+            .await?
+        {
+            ReleaseOutcome::Issued(issued) => Ok(issued),
+            ReleaseOutcome::PendingApproval(_) => Err(UnlockError::InvalidState(
+                "device release requires dual approval; use request_release_command",
+            )),
+        }
     }
 
     /// Returns the pending signed release command bytes for `(tenant, device)`.
@@ -2086,6 +2401,7 @@ impl UnlockRoutes {
                 post(http_request_cli_lockout_reset),
             )
             .route("/api/v1/devices/{id}/release", post(http_issue_release))
+            .route("/api/v1/releases/{id}/approve", post(http_approve_release))
             .with_state(self)
     }
 
@@ -2698,7 +3014,24 @@ async fn http_request_cli_lockout_reset(
 struct ReleaseDeviceBody {
     reason: String,
     #[serde(default)]
+    ticket: Option<String>,
+    #[serde(default)]
     lifetime_secs: Option<u64>,
+}
+
+fn release_record_json(r: &PendingReleaseRecord) -> serde_json::Value {
+    json!({
+        "id": r.id.to_string(),
+        "device_id": r.device.0.to_string(),
+        "issuer": r.issuer.to_string(),
+        "approver": r.approver.map(|u| u.to_string()),
+        "reason": r.reason,
+        "ticket": r.ticket,
+        "lifetime_secs": r.lifetime_secs,
+        "created_at": r.created_at.to_string(),
+        "approved_at": r.approved_at.map(|t| t.to_string()),
+        "status": r.status,
+    })
 }
 
 async fn http_issue_release(
@@ -2717,13 +3050,58 @@ async fn http_issue_release(
     };
     match state
         .service
-        .issue_release_command(tok.tenant, device, actor, body.reason, body.lifetime_secs)
+        .request_release_command(
+            tok.tenant,
+            device,
+            actor,
+            body.reason,
+            body.ticket,
+            body.lifetime_secs,
+        )
         .await
     {
-        Ok(issued) => no_store_json(
+        Ok(ReleaseOutcome::Issued(issued)) => no_store_json(
             StatusCode::CREATED,
             json!({
                 "device_id": device.0.to_string(),
+                "issued_at": issued.issued_at.to_string(),
+                "expires": issued.expires.to_string(),
+                "command": issued.command_text,
+                "status": "pending_checkin",
+            }),
+        ),
+        Ok(ReleaseOutcome::PendingApproval(record)) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "record": release_record_json(&record),
+            })),
+        )
+            .into_response(),
+        Err(err) => unlock_err_response(err),
+    }
+}
+
+async fn http_approve_release(
+    State(state): State<UnlockRoutes>,
+    headers: HeaderMap,
+    Path(release_id): Path<String>,
+) -> Response {
+    let (tok, actor) = match state.authenticate(&headers, PERM_UNLOCK_APPROVE) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let id = match parse_uuid7(&release_id, "release id") {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    match state
+        .service
+        .approve_release_command(tok.tenant, id, actor)
+        .await
+    {
+        Ok(issued) => no_store_json(
+            StatusCode::OK,
+            json!({
                 "issued_at": issued.issued_at.to_string(),
                 "expires": issued.expires.to_string(),
                 "command": issued.command_text,
@@ -3668,5 +4046,425 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn release_command_enforces_ticket_and_dual_approval_and_blocks_self_approval() {
+        let h = harness(UnlockPolicy {
+            require_ticket: true,
+            dual_approval_ops: Operations::new(&[Operation::Uninstall]),
+            stop_code_argon2: TEST_ARGON2,
+            ..UnlockPolicy::default()
+        });
+        let issue_tok = h
+            .tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: h.tenant,
+                    env: "test".to_owned(),
+                    scopes: vec![PERM_UNLOCK_ISSUE.to_owned(), PERM_UNLOCK_APPROVE.to_owned()],
+                    description: "issuer-admin".to_owned(),
+                    created_by: uuid(10).to_string(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+            .token;
+        let approve_tok = h
+            .tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: h.tenant,
+                    env: "test".to_owned(),
+                    scopes: vec![PERM_UNLOCK_APPROVE.to_owned()],
+                    description: "approver-admin".to_owned(),
+                    created_by: uuid(11).to_string(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+            .token;
+        let other_tenant_tok = h
+            .tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: TenantId(uuid(99)),
+                    env: "test".to_owned(),
+                    scopes: vec![PERM_UNLOCK_APPROVE.to_owned()],
+                    description: "other-tenant-approver".to_owned(),
+                    created_by: uuid(12).to_string(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+            .token;
+
+        // 1. Legacy 5-arg `issue_release_command` never bypasses ticket/dual-approval.
+        assert_eq!(
+            h.service
+                .issue_release_command(
+                    h.tenant,
+                    h.device,
+                    uuid(10),
+                    "bypass attempt".to_owned(),
+                    Some(3600),
+                )
+                .await
+                .unwrap_err(),
+            UnlockError::TicketRequired
+        );
+        let h_dual_only = harness(UnlockPolicy {
+            require_ticket: false,
+            dual_approval_ops: Operations::new(&[Operation::Uninstall]),
+            stop_code_argon2: TEST_ARGON2,
+            ..UnlockPolicy::default()
+        });
+        assert!(matches!(
+            h_dual_only
+                .service
+                .issue_release_command(
+                    h_dual_only.tenant,
+                    h_dual_only.device,
+                    uuid(10),
+                    "bypass attempt".to_owned(),
+                    Some(3600),
+                )
+                .await,
+            Err(UnlockError::InvalidState(_))
+        ));
+
+        // 2. HTTP release without required ticket -> 400 Bad Request, nothing queued.
+        let missing_ticket = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{}/release", h.device.0))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", issue_tok.expose()),
+                    )
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "reason": "laptop retired",
+                            "lifetime_secs": 3600,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_ticket.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            h.service
+                .pending_release_command(h.tenant, h.device)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. HTTP release with ticket under dual approval -> 202 PendingApproval, nothing signed yet.
+        let pending_resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{}/release", h.device.0))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", issue_tok.expose()),
+                    )
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "reason": "laptop retired",
+                            "ticket": "CHG-9001",
+                            "lifetime_secs": 3600,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending_resp.status(), StatusCode::ACCEPTED);
+        let pending_json = json_body(pending_resp).await;
+        assert_eq!(pending_json["record"]["status"], "pending_approval");
+        assert_eq!(pending_json["record"]["ticket"], "CHG-9001");
+        let release_id = pending_json["record"]["id"].as_str().unwrap().to_owned();
+        assert!(
+            h.service
+                .pending_release_command(h.tenant, h.device)
+                .await
+                .unwrap()
+                .is_none(),
+            "no release command may be signed or queued before second-admin approval"
+        );
+
+        // 4. Self-approval by the same admin -> 403 Forbidden + audit denial.
+        let self_approve = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/releases/{release_id}/approve"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", issue_tok.expose()),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(self_approve.status(), StatusCode::FORBIDDEN);
+        assert!(
+            h.service
+                .pending_release_command(h.tenant, h.device)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. Cross-tenant approval -> 404 Not Found.
+        let cross_tenant = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/releases/{release_id}/approve"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", other_tenant_tok.expose()),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_tenant.status(), StatusCode::NOT_FOUND);
+
+        // 6. Distinct second admin approves -> 200 OK, no-store, valid signed ReleaseCommand queued.
+        let approved_resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/releases/{release_id}/approve"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", approve_tok.expose()),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approved_resp.status(), StatusCode::OK);
+        assert_eq!(
+            approved_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let approved_json = json_body(approved_resp).await;
+        let parsed = ReleaseCommand::from_text(approved_json["command"].as_str().unwrap()).unwrap();
+        let claims = parsed
+            .verify(&h.trust, h.device, h.tenant, now(), SkewTolerance::DEFAULT)
+            .unwrap();
+        assert_eq!(claims.reason, "laptop retired");
+        let queued = h
+            .service
+            .pending_release_command(h.tenant, h.device)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued, parsed.encode());
+
+        // 7. Re-approving the already-approved release -> 409 Conflict.
+        let replay = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/releases/{release_id}/approve"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", approve_tok.expose()),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+
+        // Audit trail records request, self-approval denial, and issuance with ticket.
+        let report = h.service.usage_report(h.tenant).await.unwrap();
+        assert!(report.audit_log.iter().any(|e| {
+            e.action == UnlockAuditAction::TokenSelfApprovalDenied
+                && e.ticket.as_deref() == Some("CHG-9001")
+        }));
+        assert!(report.audit_log.iter().any(|e| {
+            e.action == UnlockAuditAction::DeviceReleaseIssued
+                && e.ticket.as_deref() == Some("CHG-9001")
+        }));
+    }
+
+    #[tokio::test]
+    async fn daily_code_rejects_days_outside_today_plus_minus_one_utc_day() {
+        let h = harness(UnlockPolicy {
+            stop_code_argon2: TEST_ARGON2,
+            ..UnlockPolicy::default()
+        });
+        let daily_tok = h
+            .tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: h.tenant,
+                    env: "test".to_owned(),
+                    scopes: vec![PERM_DAILYCODE_VIEW.to_owned()],
+                    description: "daily-viewer".to_owned(),
+                    created_by: uuid(10).to_string(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+            .token;
+        let _secret = h
+            .service
+            .enroll_device_daily_secret(h.tenant, h.device, uuid(10))
+            .await
+            .unwrap();
+
+        // Clock is 2026-11-30T12:00:00Z -> yesterday, today, tomorrow all succeed.
+        for allowed_day in ["2026-11-29", "2026-11-30", "2026-12-01"] {
+            let resp = h
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/devices/{}/daily-code", h.device.0))
+                        .header(
+                            header::AUTHORIZATION,
+                            format!("Bearer {}", daily_tok.expose()),
+                        )
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "ops": ["stop"],
+                                "reason": "Offline recovery",
+                                "day": allowed_day,
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "day {allowed_day}");
+        }
+
+        let views_before = h
+            .service
+            .usage_report(h.tenant)
+            .await
+            .unwrap()
+            .daily_code_views;
+        assert_eq!(views_before, 3);
+
+        // Outside today +/- 1 UTC day -> 400 Bad Request, no audit view logged.
+        for blocked_day in ["2026-11-28", "2026-12-02", "2030-01-01", "2020-01-01"] {
+            let resp = h
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/devices/{}/daily-code", h.device.0))
+                        .header(
+                            header::AUTHORIZATION,
+                            format!("Bearer {}", daily_tok.expose()),
+                        )
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "ops": ["stop"],
+                                "reason": "Harvesting future daily codes",
+                                "day": blocked_day,
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "day {blocked_day}");
+        }
+        assert_eq!(
+            h.service
+                .usage_report(h.tenant)
+                .await
+                .unwrap()
+                .daily_code_views,
+            views_before
+        );
+    }
+
+    #[tokio::test]
+    async fn group_stop_code_argon2_offloads_to_blocking_pool_concurrently() {
+        let h = harness(UnlockPolicy {
+            stop_code_argon2: TEST_ARGON2,
+            ..UnlockPolicy::default()
+        });
+        let mut set_handles = Vec::new();
+        for idx in 1u8..=4 {
+            let svc = Arc::clone(&h.service);
+            let tenant = h.tenant;
+            let group_id = uuid(40 + idx);
+            set_handles.push(tokio::spawn(async move {
+                svc.set_group_stop_code(tenant, group_id, uuid(10), &format!("StopCode#{idx:02}!!"))
+                    .await
+            }));
+        }
+        for handle in set_handles {
+            handle.await.unwrap().unwrap();
+        }
+        let mut verify_handles = Vec::new();
+        for idx in 1u8..=4 {
+            let svc = Arc::clone(&h.service);
+            let tenant = h.tenant;
+            let group_id = uuid(40 + idx);
+            verify_handles.push(tokio::spawn(async move {
+                let good = svc
+                    .verify_group_stop_code(tenant, group_id, &format!("StopCode#{idx:02}!!"))
+                    .await
+                    .unwrap();
+                let bad = svc
+                    .verify_group_stop_code(tenant, group_id, "WrongStopCode#99!!")
+                    .await
+                    .unwrap();
+                (good, bad)
+            }));
+        }
+        for handle in verify_handles {
+            let (good, bad) = handle.await.unwrap();
+            assert!(good);
+            assert!(!bad);
+        }
     }
 }
