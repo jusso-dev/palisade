@@ -103,7 +103,7 @@ impl From<DbError> for SearchError {
 /// The earliest second that can satisfy `expr`, if it sets one.
 fn earliest(expr: &Expr, now: i64) -> Option<i64> {
     let secs = |field: &str, value: &Literal| {
-        matches!(field, "time" | "occurred_at")
+        (field.eq_ignore_ascii_case("time") || field.eq_ignore_ascii_case("occurred_at"))
             .then(|| pql::resolve_timestamp_literal(value, now))
             .flatten()
     };
@@ -118,6 +118,13 @@ fn earliest(expr: &Expr, now: i64) -> Option<i64> {
         | Expr::Between {
             field, low: value, ..
         } => secs(field, value),
+        Expr::In { field, values } if !values.is_empty() => {
+            let mut min_ts = i64::MAX;
+            for value in values {
+                min_ts = min_ts.min(secs(field, value)?);
+            }
+            Some(min_ts)
+        }
         _ => None,
     }
 }
@@ -614,6 +621,9 @@ mod tests {
             since("time >= -2h AND time >= -1h AND NOT decision = allow"),
             Some(now - 3600)
         );
+        assert_eq!(since("TIME >= -1h"), Some(now - 3600));
+        assert_eq!(since("OCCURRED_AT >= -2h"), Some(now - 7200));
+        assert_eq!(since("time IN [-2h, -1h]"), Some(now - 7200));
     }
 
     #[test]

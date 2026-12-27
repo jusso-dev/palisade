@@ -82,15 +82,46 @@ pub fn reachable_on(bound: &SocketAddr, host: &[HostAddr]) -> Vec<IpAddr> {
 
 /// Whether `ip` is a publicly routable address: not loopback, private
 /// (RFC 1918), shared/overlay (RFC 6598 `100.64.0.0/10`), link-local, unique
-/// local (`fc00::/7`), documentation, benchmarking or otherwise reserved.
+/// local (`fc00::/7`), documentation, benchmarking, IPv4-embedded transition
+/// ranges pointing to non-public IPv4 (IPv4-mapped, IPv4-compatible,
+/// IPv4-translated, NAT64 `64:ff9b::/96` / `64:ff9b:1::/48`, 6to4 `2002::/16`),
+/// or otherwise reserved.
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_public_v4(v4),
-            None => is_public_v6(v6),
-        },
+        IpAddr::V6(v6) => {
+            if let Some(v4) = embedded_v4_in_v6(v6) {
+                return is_public_v4(v4);
+            }
+            is_public_v6(v6)
+        }
     }
+}
+
+fn embedded_v4_in_v6(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = ip.segments();
+    let o = ip.octets();
+    let tail = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    // Deprecated IPv4-compatible `::a.b.c.d` (`::` and `::1` are handled by is_public_v6).
+    if s[..6].iter().all(|x| *x == 0) && (s[6] != 0 || s[7] > 1) {
+        return Some(tail);
+    }
+    // IPv4-translated `::ffff:0:a.b.c.d/96` (RFC 2765 SIIT).
+    if s[..4].iter().all(|x| *x == 0) && s[4] == 0xFFFF && s[5] == 0 {
+        return Some(tail);
+    }
+    // NAT64 well-known prefix `64:ff9b::/96` and local-use `64:ff9b:1::/48`.
+    if s[0] == 0x0064 && s[1] == 0xFF9B && (s[2..6].iter().all(|x| *x == 0) || s[2] == 1) {
+        return Some(tail);
+    }
+    // 6to4 `2002:aabb:ccdd::/48`.
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    None
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -128,6 +159,8 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || is_v6_link_local(ip)
         // Deprecated site-local, fec0::/10.
         || (s0 & 0xFFC0) == 0xFEC0
+        // Teredo tunneling, 2001:0000::/32 (RFC 4380).
+        || (s0 == 0x2001 && s1 == 0x0000)
         // Benchmarking, 2001:2::/48 (RFC 5180).
         || (s0 == 0x2001 && s1 == 0x0002 && ip.segments()[2] == 0)
         // Documentation, 2001:db8::/32 and 3fff::/20.
@@ -205,6 +238,15 @@ mod tests {
             "2001:db8::1",
             "2001:2::1",
             "::ffff:10.0.0.1",
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::10.0.0.1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2001::1",
             "ff02::1",
         ] {
             assert!(!is_public(ip(private)), "{private} should not be public");
@@ -216,6 +258,7 @@ mod tests {
             "1.1.1.1",
             "2600::1",
             "::ffff:8.8.8.8",
+            "64:ff9b::5db8:d822",
         ] {
             assert!(is_public(ip(public)), "{public} should be public");
         }

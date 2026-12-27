@@ -510,9 +510,8 @@ impl GitRepoFetcher for InMemoryGitFetcher {
     }
 }
 
-/// Default commit signature verifier supporting Ed25519 raw public keys (via
-/// `ring::signature::ED25519`) as well as deterministic SHA-256 keyed proofs
-/// for test and OpenPGP/SSH fixtures.
+/// Default commit signature verifier supporting Ed25519 public keys
+/// (`ed25519-hex:<64 hex chars>`, verified via `ring::signature::ED25519`).
 #[derive(Default)]
 pub struct DefaultSignatureVerifier;
 
@@ -535,41 +534,23 @@ impl CommitSignatureVerifier for DefaultSignatureVerifier {
             ));
         };
 
-        // Support real Ed25519 verification when public_key starts with `ed25519-hex:`.
-        if let Some(pk_hex) = signer.public_key.strip_prefix("ed25519-hex:") {
-            let pk_bytes = decode_hex(pk_hex).ok_or("invalid ed25519 public key hex")?;
-            let sig_bytes = decode_hex(&sig.signature_blob).ok_or("invalid signature hex")?;
-            let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pk_bytes);
-            key.verify(sig.payload.as_bytes(), &sig_bytes)
-                .map_err(|_| "ed25519 commit signature verification failed".to_owned())?;
-            return Ok(VerifiedSignature {
-                key_id: signer.id.clone(),
-                kind: signer.kind,
-                label: signer.label.clone(),
-            });
-        }
-
-        // Otherwise verify deterministic keyed HMAC-SHA256 signature blob
-        // (`sig-hmac:<hex>`) over `commit.sha + ":" + payload`.
-        if let Some(tag_hex) = sig.signature_blob.strip_prefix("sig-hmac:") {
-            let expected_msg = format!("{}:{}", commit.sha, sig.payload);
-            if verify_hmac_hex(
-                signer.public_key.as_bytes(),
-                expected_msg.as_bytes(),
-                tag_hex,
-            ) {
-                return Ok(VerifiedSignature {
-                    key_id: signer.id.clone(),
-                    kind: signer.kind,
-                    label: signer.label.clone(),
-                });
-            }
-        }
-
-        Err(format!(
-            "commit signature for signer `{}` failed verification",
-            sig.key_id
-        ))
+        // Only verify asymmetric Ed25519 signatures over public key material.
+        let Some(pk_hex) = signer.public_key.strip_prefix("ed25519-hex:") else {
+            return Err(format!(
+                "commit signer `{}` uses an unsupported public_key format (expected `ed25519-hex:`)",
+                sig.key_id
+            ));
+        };
+        let pk_bytes = decode_hex(pk_hex).ok_or("invalid ed25519 public key hex")?;
+        let sig_bytes = decode_hex(&sig.signature_blob).ok_or("invalid signature hex")?;
+        let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pk_bytes);
+        key.verify(sig.payload.as_bytes(), &sig_bytes)
+            .map_err(|_| "ed25519 commit signature verification failed".to_owned())?;
+        Ok(VerifiedSignature {
+            key_id: signer.id.clone(),
+            kind: signer.kind,
+            label: signer.label.clone(),
+        })
     }
 }
 
@@ -687,8 +668,8 @@ struct GitOpsInner {
     locks: BTreeMap<String, BTreeMap<String, ManagedObjectLock>>,
     /// `tenant_id -> Vec<PolicyVersionRecord>` version provenance history.
     version_history: BTreeMap<String, Vec<PolicyVersionRecord>>,
-    /// `source_id -> Vec<SuggestedRulePatch>` console-approval patch queue.
-    suggested_patches: BTreeMap<String, Vec<SuggestedRulePatch>>,
+    /// `tenant_id -> source_id -> Vec<SuggestedRulePatch>` console-approval patch queue.
+    suggested_patches: BTreeMap<String, BTreeMap<String, Vec<SuggestedRulePatch>>>,
 }
 
 /// Server-side GitOps service wired into [`crate::mgmt::MgmtState`].
@@ -728,7 +709,10 @@ impl GitOpsService {
                 k.clone()
             ))
             .readable(),
-            part!(self.inner, "gitops_patch", suggested_patches, |_, _| None).readable(),
+            part!(self.inner, "gitops_patch", suggested_patches, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
         ]
     }
 
@@ -857,6 +841,11 @@ impl GitOpsService {
         };
 
         let mut guard = lock_tracked(&self.inner);
+        if guard.source_tenant_index.contains_key(&id) {
+            return Err(GitOpsError::Conflict(format!(
+                "gitops source `{id}` already exists"
+            )));
+        }
         let tenant_sources = guard.sources.entry(tenant_id.to_owned()).or_default();
         if tenant_sources.contains_key(&id) {
             return Err(GitOpsError::Conflict(format!(
@@ -1017,8 +1006,16 @@ impl GitOpsService {
             .get_mut(tenant_id)
             .and_then(|m| m.remove(source_id))
             .ok_or_else(|| GitOpsError::NotFound(format!("gitops source `{source_id}`")))?;
-        guard.source_tenant_index.remove(source_id);
-        guard.suggested_patches.remove(source_id);
+        if guard
+            .source_tenant_index
+            .get(source_id)
+            .is_some_and(|owner| owner == tenant_id)
+        {
+            guard.source_tenant_index.remove(source_id);
+        }
+        if let Some(tenant_patches) = guard.suggested_patches.get_mut(tenant_id) {
+            tenant_patches.remove(source_id);
+        }
         if let Some(locks) = guard.locks.get_mut(tenant_id) {
             locks.retain(|_, l| l.source_id != source_id);
         }
@@ -1684,6 +1681,8 @@ impl GitOpsService {
                 };
                 guard
                     .suggested_patches
+                    .entry(tenant_id.to_owned())
+                    .or_default()
                     .entry(source_id.to_owned())
                     .or_default()
                     .push(patch.clone());
@@ -1714,7 +1713,8 @@ impl GitOpsService {
         }
         let items = guard
             .suggested_patches
-            .get(source_id)
+            .get(tenant_id)
+            .and_then(|m| m.get(source_id))
             .cloned()
             .unwrap_or_default();
         let patch_yaml = export_suggested_patch(&items);

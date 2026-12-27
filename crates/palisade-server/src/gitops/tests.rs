@@ -94,15 +94,33 @@ fn sample_commit(sha: &str, files: BTreeMap<String, String>) -> FetchedCommit {
     }
 }
 
-fn sign_commit_hmac(commit: &mut FetchedCommit, key_id: &str, signer_key: &str) {
+fn make_ed25519_signer() -> (ring::signature::Ed25519KeyPair, String) {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let pub_hex: String = kp
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    (kp, format!("ed25519-hex:{pub_hex}"))
+}
+
+fn sign_commit_ed25519(
+    commit: &mut FetchedCommit,
+    key_id: &str,
+    kp: &ring::signature::Ed25519KeyPair,
+) {
     let payload = format!("tree {} parent 0000", commit.sha);
-    let msg = format!("{}:{payload}", commit.sha);
-    let tag = compute_github_hmac_hex(signer_key.as_bytes(), msg.as_bytes());
+    let sig = kp.sign(payload.as_bytes());
+    let sig_hex: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     commit.signature = Some(CommitSignature {
         kind: SignerKeyKind::Ssh,
         key_id: key_id.to_owned(),
         payload,
-        signature_blob: format!("sig-hmac:{tag}"),
+        signature_blob: sig_hex,
     });
 }
 
@@ -250,7 +268,7 @@ async fn pull_sync_signed_commits_break_glass_drift_and_auto_revert() {
     let bearer = issue_admin_bearer(&state, vec![]);
     let mut live_rx = state.subscribe_live_events();
 
-    let signer_key = "TEST-ONLY-ssh-ed25519-key-material";
+    let (signer_kp, signer_pub) = make_ed25519_signer();
     let (st, src) = send_req(
         &app,
         Method::POST,
@@ -268,7 +286,7 @@ async fn pull_sync_signed_commits_break_glass_drift_and_auto_revert() {
             "allowed_signers": [{
                 "id": "SHA256:alice-key",
                 "kind": "ssh",
-                "public_key": signer_key,
+                "public_key": signer_pub,
                 "label": "Alice"
             }]
         })),
@@ -306,7 +324,7 @@ async fn pull_sync_signed_commits_break_glass_drift_and_auto_revert() {
 
     // 2. Signed commit succeeds, locks objects, records PolicyVersionSource, emits gitops.sync_succeeded.
     let mut signed = sample_commit("2222222222222222222222222222222222222222", files.clone());
-    sign_commit_hmac(&mut signed, "SHA256:alice-key", signer_key);
+    sign_commit_ed25519(&mut signed, "SHA256:alice-key", &signer_kp);
     fetcher.set_commit("ssh://git.example.internal/org/policy.git", "main", signed);
 
     let (st, ok_sync) = send_req(
@@ -808,6 +826,128 @@ fn ed25519_commit_signature_and_test_failure_gating() {
     let outcome = svc.sync_source("t1", &src.id, 1_700_000_005).unwrap();
     assert_eq!(outcome.status, SyncStatus::Failed);
     assert!(outcome.error.unwrap().contains("policy tests failed"));
+
+    // Public-key HMAC forgery (`sig-hmac:`) must NEVER be accepted by DefaultSignatureVerifier.
+    let pub_key_text = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINotASecretPublicKey alice@example";
+    let forged_payload = "tree deadbeef parent 0000";
+    let forged_sha = "9999999999999999999999999999999999999999";
+    let forged_msg = format!("{forged_sha}:{forged_payload}");
+    let forged_tag = compute_github_hmac_hex(pub_key_text.as_bytes(), forged_msg.as_bytes());
+    let forged_commit = FetchedCommit {
+        sha: forged_sha.to_owned(),
+        author: "Attacker".to_owned(),
+        message: "Forged with public key HMAC".to_owned(),
+        pr_url: None,
+        signature: Some(CommitSignature {
+            kind: SignerKeyKind::Ssh,
+            key_id: "alice-ssh".to_owned(),
+            payload: forged_payload.to_owned(),
+            signature_blob: format!("sig-hmac:{forged_tag}"),
+        }),
+        files: BTreeMap::new(),
+    };
+    let ssh_allowed = vec![AllowedSigner {
+        id: "alice-ssh".to_owned(),
+        kind: SignerKeyKind::Ssh,
+        public_key: pub_key_text.to_owned(),
+        label: Some("Alice".to_owned()),
+    }];
+    assert!(
+        verifier.verify(&forged_commit, &ssh_allowed).is_err(),
+        "public-key HMAC forgery must be rejected"
+    );
+
+    // Cross-tenant source_id collisions must be rejected so another tenant cannot
+    // hijack webhook routing or read/delete suggested patches.
+    let iso_svc = GitOpsService::default();
+    let iso_fetcher = Arc::new(InMemoryGitFetcher::default());
+    iso_svc.set_fetcher(Arc::clone(&iso_fetcher) as Arc<_>);
+    iso_fetcher.set_commit(
+        "https://git.example.internal/org/tenant-a.git",
+        "main",
+        sample_commit(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            scaffold_repo(&ScaffoldOptions::default()),
+        ),
+    );
+    let make_input = |id: &str, name: &str, url: &str| super::store::CreateSourceInput {
+        id: Some(id.to_owned()),
+        name: name.to_owned(),
+        repo_url: url.to_owned(),
+        git_ref: "main".to_owned(),
+        path: String::new(),
+        env: "prod".to_owned(),
+        credential_ref: None,
+        credential_secret: None,
+        interval_secs: None,
+        webhook_secret: None,
+        prune: false,
+        auto_deploy: false,
+        require_signed_commits: false,
+        allowed_signers: Vec::new(),
+        console_approval_mode: ConsoleApprovalMode::SuggestedPatchQueue,
+        drift_resolution: DriftResolutionMode::RevertOnNextSync,
+    };
+    iso_svc
+        .create_source(
+            "tenant-a",
+            "shared-id".to_owned(),
+            make_input(
+                "shared-id",
+                "tenant-a-src",
+                "https://git.example.internal/org/tenant-a.git",
+            ),
+            1_700_000_000,
+        )
+        .unwrap();
+    iso_svc
+        .sync_source("tenant-a", "shared-id", 1_700_000_001)
+        .unwrap();
+    iso_svc
+        .record_console_approval_rule(
+            "tenant-a",
+            "shared-id",
+            "sugg-1".to_owned(),
+            "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
+            "rule-1",
+            json!({"id": "rule-1", "action": "allow"}),
+            "alice",
+            "approved",
+            1_700_000_002,
+        )
+        .unwrap();
+
+    // Tenant B cannot create a colliding source_id.
+    let collision = iso_svc.create_source(
+        "tenant-b",
+        "shared-id".to_owned(),
+        make_input(
+            "shared-id",
+            "tenant-b-src",
+            "https://git.example.internal/org/tenant-b.git",
+        ),
+        1_700_000_003,
+    );
+    assert!(matches!(
+        collision,
+        Err(super::store::GitOpsError::Conflict(_))
+    ));
+    assert_eq!(
+        iso_svc.tenant_for_source("shared-id").as_deref(),
+        Some("tenant-a")
+    );
+    assert!(matches!(
+        iso_svc.list_suggested_patches("tenant-b", "shared-id"),
+        Err(super::store::GitOpsError::NotFound(_))
+    ));
+    assert_eq!(
+        iso_svc
+            .list_suggested_patches("tenant-a", "shared-id")
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]

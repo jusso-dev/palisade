@@ -59,13 +59,17 @@ impl MgmtState {
             return Ok(0);
         };
         let mut total = 0;
+        let mut first_err: Option<DbError> = None;
         for tenant in self.tenants.list_all() {
             let Ok(id) = tenant.id.parse::<Uuid>() else {
                 continue;
             };
             let mut deleted = 0;
             let ended = loop {
-                match self.change(self.delete_expired_batch(&db, id)).await {
+                if let Err(e) = self.catch_up().await {
+                    break Err(e);
+                }
+                match self.delete_expired_batch(&db, id).await {
                     Ok(0) => break Ok(()),
                     Ok(n) => deleted += n,
                     Err(e) => break Err(e),
@@ -74,11 +78,24 @@ impl MgmtState {
             };
             if deleted > 0 {
                 tracing::info!(tenant = %id, deleted, "deleted events past their retention");
-                self.record_audit(self.event_retention_record(&tenant.id, deleted))
-                    .await?;
+                let record = self.event_retention_record(&tenant.id, deleted);
+                if let Err(e) = self.change(async { self.record_audit(record).await }).await {
+                    tracing::warn!(tenant = %id, error = %e, "event retention audit record failed");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
             total += deleted;
-            ended?;
+            if let Err(e) = ended {
+                tracing::warn!(tenant = %id, error = %e, "expired event deletion failed for tenant; continuing");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         Ok(total)
     }
@@ -162,8 +179,15 @@ impl MgmtState {
                     &mut devices,
                 ),
                 LegalHoldTargetKind::Group => (
-                    "SELECT id FROM palisade.computer_group
-                     WHERE tenant_id = $1 AND lower($2) IN (id::text, lower(name))",
+                    "WITH RECURSIVE tree AS (
+                         SELECT id FROM palisade.computer_group
+                         WHERE tenant_id = $1 AND lower($2) IN (id::text, lower(name))
+                         UNION ALL
+                         SELECT c.id FROM palisade.computer_group c
+                         JOIN tree t ON c.parent_id = t.id
+                         WHERE c.tenant_id = $1
+                     )
+                     SELECT id FROM tree",
                     &mut groups,
                 ),
                 // Events can name a user by a pseudonym only, so which ones

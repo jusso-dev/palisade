@@ -168,16 +168,24 @@ impl RestConfig {
                 "the URL template's host must be a fixed name, without user information".into(),
             );
         }
-        let host = host_of(authority);
-        if host.eq_ignore_ascii_case("localhost")
-            || host.to_ascii_lowercase().ends_with(".localhost")
+        let host = host_of(authority)?.trim_end_matches('.');
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower.is_empty()
+            || host_lower == "localhost"
+            || host_lower.ends_with(".localhost")
+            || host_lower.ends_with(".local")
+            || host_lower.ends_with(".internal")
         {
             return Err("the URL template's host must not be local".into());
         }
-        if let Ok(ip) = host.parse::<IpAddr>()
-            && !crate::net::is_public(ip)
-        {
-            return Err("the URL template's host must be a public address".into());
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if !crate::net::is_public(ip) {
+                return Err("the URL template's host must be a public address".into());
+            }
+        } else if is_non_standard_numeric_host(&host_lower) {
+            return Err(
+                "the URL template's host must use standard dotted IPv4 or a DNS name".into(),
+            );
         }
         let placeholder = if self.max_batch > 1 {
             "{hashes}"
@@ -221,11 +229,46 @@ impl RestConfig {
     }
 }
 
-fn host_of(authority: &str) -> &str {
-    if let Some(v6) = authority.strip_prefix('[') {
-        return v6.split(']').next().unwrap_or_default();
+fn host_of(authority: &str) -> Result<&str, String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return Err("malformed IPv6 host in URL template".into());
+        };
+        if !after.is_empty() {
+            let port = after
+                .strip_prefix(':')
+                .ok_or("malformed port after IPv6 host in URL template")?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("malformed port after IPv6 host in URL template".into());
+            }
+        }
+        return Ok(v6);
     }
-    authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("malformed port in URL template".into());
+        }
+        return Ok(h);
+    }
+    Ok(authority)
+}
+
+/// Rejects alternative numeric IPv4 representations (`2130706433`, `0x7f000001`,
+/// `0177.0.0.1`, `127.1`) that bypass `IpAddr::from_str` but are parsed as IPv4
+/// addresses by system resolvers.
+fn is_non_standard_numeric_host(host_lower: &str) -> bool {
+    let labels: Vec<&str> = host_lower.split('.').collect();
+    if labels.is_empty() || labels.len() > 4 {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && if let Some(hex) = label.strip_prefix("0x") {
+                !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                label.bytes().all(|b| b.is_ascii_digit())
+            }
+    })
 }
 
 /// Whether a resolved address may be connected to: only public addresses.

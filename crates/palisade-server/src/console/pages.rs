@@ -322,8 +322,9 @@ pub(super) async fn console_live_summary(
     State(state): State<MgmtState>,
     headers: HeaderMap,
 ) -> Response {
+    let scoped = super::with_selected_tenant(&headers);
     let principal =
-        match authorize_request(&state, &headers, &Method::GET, perm("tenant.view"), None).await {
+        match authorize_request(&state, &scoped, &Method::GET, perm("tenant.view"), None).await {
             Ok(p) => p,
             Err(r) => return *r,
         };
@@ -1146,9 +1147,10 @@ pub(super) async fn console_policy_add_rule(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let scoped = super::with_selected_tenant(&headers);
     let principal = match authorize_object_request(
         &state,
-        &headers,
+        &scoped,
         &Method::POST,
         perm("policy.edit_draft"),
         |tenant_id| ResourceRef {
@@ -1222,7 +1224,7 @@ pub(super) async fn console_policy_add_rule(
         tags: Vec::new(),
     });
     let payload = json!({ "document": document }).to_string();
-    policies_save_draft(State(state), headers, Path(id), Bytes::from(payload)).await
+    policies_save_draft(State(state), scoped, Path(id), Bytes::from(payload)).await
 }
 
 fn rule_group_row(g: RuleGroup, used_by: Vec<String>) -> RuleGroupRow {

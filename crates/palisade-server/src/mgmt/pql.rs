@@ -1476,13 +1476,20 @@ pub fn parse_and_validate(
     if let Some(expr) = &query.filter {
         validate_expr(expr, domain, caller_perms)?;
     }
+    let mut grouped_by: Option<String> = None;
     for stage in &query.pipes {
         match stage {
-            PipeStage::StatsCountBy { field }
-            | PipeStage::Top { field, .. }
-            | PipeStage::Sort { field, .. } => {
+            PipeStage::StatsCountBy { field } | PipeStage::Top { field, .. } => {
                 let spec = resolve_field(field, domain, caller_perms)?;
-                let _ = spec;
+                grouped_by = Some(spec.name.to_owned());
+            }
+            PipeStage::Sort { field, .. } => {
+                let allowed_bucket_sort = grouped_by.as_deref().is_some_and(|group_field| {
+                    field.eq_ignore_ascii_case("count") || field.eq_ignore_ascii_case(group_field)
+                });
+                if !allowed_bucket_sort {
+                    let _ = resolve_field(field, domain, caller_perms)?;
+                }
             }
             PipeStage::Limit(_) => {}
         }
@@ -1697,7 +1704,9 @@ pub fn compile_sql(
                 limit = Some(*n);
             }
             PipeStage::Sort { field, desc } => {
-                if let Some(spec) = domain.lookup_field(field) {
+                if group_by_column.is_some() && field.eq_ignore_ascii_case("count") {
+                    order_by = Some(("COUNT(*)", *desc));
+                } else if let Some(spec) = domain.lookup_field(field) {
                     order_by = Some((spec.sql_column, *desc));
                 }
             }
@@ -2600,6 +2609,33 @@ mod tests {
                 key: "b".to_owned(),
                 count: 1
             }]
+        );
+
+        // 7. `| stats count by <field> | sort -count` validates, compiles SQL, and sorts buckets.
+        let q_stats_sort = parse_and_validate(
+            "| stats count by action | sort -count",
+            PqlDomain::Audit,
+            &all_perms(),
+        )
+        .unwrap();
+        let sql_stats = compile_sql(&q_stats_sort, PqlDomain::Audit, now, 1).unwrap();
+        assert_eq!(sql_stats.order_by, Some(("COUNT(*)", true)));
+        let PqlExecResult::Stats { buckets, .. } = execute_in_memory(&q_stats_sort, &recs, now)
+        else {
+            panic!("expected stats");
+        };
+        assert_eq!(
+            buckets,
+            vec![
+                StatsBucket {
+                    key: "a".to_owned(),
+                    count: 2
+                },
+                StatsBucket {
+                    key: "b".to_owned(),
+                    count: 1
+                },
+            ]
         );
     }
 }

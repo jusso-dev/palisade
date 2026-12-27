@@ -1031,7 +1031,10 @@ async fn escrow_key(
             .unwrap_or_else(PoisonError::into_inner);
         guard.retain(|_, entry| entry.expires_at > now);
         if guard.len() >= MAX_ESCROW_SESSIONS
-            && let Some(&oldest) = guard.keys().next()
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key_id, _)| *key_id)
         {
             guard.remove(&oldest);
         }
