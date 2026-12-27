@@ -223,6 +223,12 @@ pub fn render_file_detail_page(ctx: &ConsoleContext, view: &FileDetailView) -> H
             el("div").class("btn-group").opt_child(
                 (view.file.global_state != "blocked")
                     .then(|| {
+                        let block_body = serde_json::json!({
+                            "action": "add",
+                            "list": "block",
+                            "hashes": [&view.file.sha256],
+                        })
+                        .to_string();
                         render_api_button(
                             ctx,
                             "rule.manage_hash",
@@ -231,10 +237,7 @@ pub fn render_file_detail_page(ctx: &ConsoleContext, view: &FileDetailView) -> H
                                 class: "btn btn-danger",
                                 method: "POST",
                                 path: "/api/v1/hashes/batch",
-                                body: &format!(
-                                    "{{\"action\":\"add\",\"list\":\"block\",\"hashes\":[\"{}\"]}}",
-                                    view.file.sha256
-                                ),
+                                body: &block_body,
                                 reason_field: Some("reason"),
                                 consequence: "",
                                 done: "File added to the block list",

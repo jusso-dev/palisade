@@ -193,14 +193,14 @@ pub fn sanitize_markdown_url(url: &str) -> Option<&str> {
 /// Validates a static asset source (`src` for stylesheets, scripts, or images).
 ///
 /// Permits relative `/assets/...` paths and `https://` URLs. Rejects `javascript:`,
-/// `file:`, and `data:text/html`.
+/// `file:`, `data:text/html`, and protocol-relative `//` or `/\` URLs.
 #[must_use]
 pub fn sanitize_asset_src(url: &str) -> Option<&str> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    if trimmed.starts_with("//") {
+    if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
         return None;
     }
     if trimmed.starts_with('/') {
@@ -211,6 +211,21 @@ pub fn sanitize_asset_src(url: &str) -> Option<&str> {
         return Some(trimmed);
     }
     None
+}
+
+/// Validates an HTML `srcset` attribute so every candidate URL satisfies
+/// [`sanitize_asset_src`].
+#[must_use]
+pub fn sanitize_srcset(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    for candidate in trimmed.split(',') {
+        let url = candidate.split_whitespace().next()?;
+        sanitize_asset_src(url)?;
+    }
+    Some(trimmed)
 }
 
 /// HTML5 void elements that never have a closing tag.
@@ -267,8 +282,9 @@ impl Element {
         }
         let lower = name.to_ascii_lowercase();
         let checked = match lower.as_str() {
-            "href" | "action" => sanitize_href(value),
-            "src" => sanitize_asset_src(value),
+            "href" | "action" | "formaction" => sanitize_href(value),
+            "src" | "poster" => sanitize_asset_src(value),
+            "srcset" => sanitize_srcset(value),
             _ => Some(value),
         };
         if let Some(v) = checked {
@@ -454,6 +470,16 @@ pub fn render_svg_matrix(
 /// - Input is bounded to [`MAX_MARKDOWN_CHARS`] Unicode scalar values.
 #[must_use]
 pub fn render_restricted_markdown(input: &str) -> Html {
+    render_restricted_markdown_with_vars(input, None)
+}
+
+/// Renders restricted Markdown while substituting `{var}` placeholders AFTER
+/// Markdown syntax parsing, so untrusted variable values (file names, paths,
+/// command lines) can never inject links, code breakouts, or block elements.
+pub(crate) fn render_restricted_markdown_with_vars(
+    input: &str,
+    resolve_var: Option<&dyn Fn(&str) -> String>,
+) -> Html {
     let bounded: String = input.chars().take(MAX_MARKDOWN_CHARS).collect();
     let mut blocks: Vec<Html> = Vec::new();
     let mut para_lines: Vec<String> = Vec::new();
@@ -468,7 +494,7 @@ pub fn render_restricted_markdown(input: &str) -> Html {
             if idx > 0 {
                 p = p.elem(el("br"));
             }
-            p = p.child(render_inline_markdown(line));
+            p = p.child(render_inline_markdown(line, resolve_var));
         }
         out.push(p.build());
         lines.clear();
@@ -494,7 +520,11 @@ pub fn render_restricted_markdown(input: &str) -> Html {
             .or_else(|| trimmed.strip_prefix("* "))
         {
             flush_para(&mut para_lines, &mut blocks);
-            list_items.push(el("li").child(render_inline_markdown(item_text)).build());
+            list_items.push(
+                el("li")
+                    .child(render_inline_markdown(item_text, resolve_var))
+                    .build(),
+            );
         } else {
             flush_list(&mut list_items, &mut blocks);
             para_lines.push(trimmed.to_owned());
@@ -507,7 +537,45 @@ pub fn render_restricted_markdown(input: &str) -> Html {
     Html::join(&blocks)
 }
 
-fn render_inline_markdown(line: &str) -> Html {
+fn expand_inline_vars(
+    input: &str,
+    resolve_var: Option<&dyn Fn(&str) -> String>,
+    url_mode: bool,
+) -> String {
+    let Some(resolver) = resolve_var else {
+        return input.to_owned();
+    };
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let rest = &input[i..];
+        if let Some(after) = rest.strip_prefix('{')
+            && !after.starts_with('{')
+            && let Some(end) = after.find('}')
+        {
+            let key = after[..end].trim();
+            if !key.is_empty() && !key.contains(char::is_whitespace) {
+                let val = resolver(key);
+                if url_mode && (out.contains('?') || out.contains('#')) {
+                    out.push_str(&url_encode(&val));
+                } else {
+                    out.push_str(&val);
+                }
+                i += 1 + end + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn render_inline_markdown(line: &str, resolve_var: Option<&dyn Fn(&str) -> String>) -> Html {
     let mut out = Html::empty();
     let bytes = line.as_bytes();
     let mut i = 0usize;
@@ -519,8 +587,8 @@ fn render_inline_markdown(line: &str) -> Html {
         if let Some(after) = rest.strip_prefix('`')
             && let Some(end) = after.find('`')
         {
-            let code_text = &after[..end];
-            out.push(&el("code").class("mono bidi-ltr").text(code_text).build());
+            let code_text = expand_inline_vars(&after[..end], resolve_var, false);
+            out.push(&el("code").class("mono bidi-ltr").text(&code_text).build());
             i += 1 + end + 1;
             continue;
         }
@@ -531,7 +599,11 @@ fn render_inline_markdown(line: &str) -> Html {
             && end > 0
         {
             let inner = &after[..end];
-            out.push(&el("strong").child(render_inline_markdown(inner)).build());
+            out.push(
+                &el("strong")
+                    .child(render_inline_markdown(inner, resolve_var))
+                    .build(),
+            );
             i += 2 + end + 2;
             continue;
         }
@@ -542,28 +614,44 @@ fn render_inline_markdown(line: &str) -> Html {
             && let Some(end) = after.find('*')
             && end > 0
         {
-            let inner = &after[..end];
-            out.push(&el("em").text(inner).build());
+            let inner = expand_inline_vars(&after[..end], resolve_var, false);
+            out.push(&el("em").text(&inner).build());
             i += 1 + end + 1;
             continue;
         }
 
         // Link: [label](url) — strictly https: or mailto:
         if rest.starts_with('[')
-            && let Some((label, url, consumed)) = parse_markdown_link(rest)
+            && let Some((raw_label, raw_url, consumed)) = parse_markdown_link(rest)
         {
-            if let Some(safe_url) = sanitize_markdown_url(url) {
-                let mut anchor = el("a").attr("href", safe_url).text(label);
+            let label = expand_inline_vars(raw_label, resolve_var, false);
+            let url = expand_inline_vars(raw_url, resolve_var, true);
+            if let Some(safe_url) = sanitize_markdown_url(&url) {
+                let mut anchor = el("a").attr("href", safe_url).text(&label);
                 if safe_url.to_ascii_lowercase().starts_with("https://") {
                     anchor = anchor.attr("rel", "noopener noreferrer");
                 }
                 out.push(&anchor.build());
             } else {
                 // Disallowed scheme: render label as plain text, drop URL.
-                out.push_text(label);
+                out.push_text(&label);
             }
             i += consumed;
             continue;
+        }
+
+        // Template variable placeholder in plain text: emit strictly as escaped text.
+        if let Some(resolver) = resolve_var
+            && let Some(after) = rest.strip_prefix('{')
+            && !after.starts_with('{')
+            && let Some(end) = after.find('}')
+        {
+            let key = after[..end].trim();
+            if !key.is_empty() && !key.contains(char::is_whitespace) {
+                out.push_text(&resolver(key));
+                i += 1 + end + 1;
+                continue;
+            }
         }
 
         // Emit next UTF-8 character safely escaped.

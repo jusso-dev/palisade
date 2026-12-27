@@ -8,7 +8,9 @@ use palisade_console::branding::{
     BrandingConfig, BrandingOverride, ColourPair, LoginBannerConfig, contrast_ratio,
     is_valid_asset_uri, meets_wcag_aa,
 };
-use palisade_console::html::{el, render_restricted_markdown, sanitize_href};
+use palisade_console::html::{
+    el, render_restricted_markdown, sanitize_asset_src, sanitize_href, sanitize_srcset,
+};
 use palisade_console::i18n::{
     LocaleCatalogue, TextDirection, fallback_chain, format_bytes, format_number,
     format_relative_seconds, format_timestamp, text_direction_for_locale,
@@ -73,6 +75,26 @@ fn html_builder_escapes_xss_and_drops_event_handlers() {
     assert_eq!(sanitize_href("data:text/html,<script>"), None);
     assert_eq!(sanitize_href("file:///etc/passwd"), None);
     assert_eq!(sanitize_href("//evil.example/x"), None);
+    assert_eq!(sanitize_href("/\\evil.example/x"), None);
+    assert_eq!(sanitize_asset_src("//evil.example/a.png"), None);
+    assert_eq!(sanitize_asset_src("/\\evil.example/a.png"), None);
+    assert_eq!(sanitize_srcset("javascript:alert(1) 1x"), None);
+    assert_eq!(
+        sanitize_srcset("/assets/logo.png 1x, /\\evil.example/a.png 2x"),
+        None
+    );
+    assert_eq!(
+        sanitize_srcset("/assets/logo.png 1x, https://cdn.example.com/logo@2x.png 2x"),
+        Some("/assets/logo.png 1x, https://cdn.example.com/logo@2x.png 2x")
+    );
+    let form_btn = el("button")
+        .attr("formaction", "javascript:alert(1)")
+        .build();
+    assert!(!form_btn.as_str().contains("formaction="));
+    let video = el("video").attr("poster", "/\\evil.example/p.png").build();
+    assert!(!video.as_str().contains("poster="));
+    let img = el("img").attr("srcset", "javascript:alert(1) 1x").build();
+    assert!(!img.as_str().contains("srcset="));
     assert_eq!(
         sanitize_href("/computers?pql=mode=enforce"),
         Some("/computers?pql=mode=enforce")
@@ -145,6 +167,8 @@ fn branding_inheritance_contrast_and_uri_validation() {
         "data:image/svg+xml,<svg onload=alert(1)>"
     ));
     assert!(!is_valid_asset_uri("file:///C:/logo.png"));
+    assert!(!is_valid_asset_uri("//evil.example/logo.png"));
+    assert!(!is_valid_asset_uri("/\\evil.example/logo.png"));
 
     let base = BrandingConfig::default();
     assert!(base.validate().is_empty());
@@ -295,6 +319,28 @@ fn message_templates_render_conditionals_sensitive_vars_precedence_and_lint() {
             .buttons
             .iter()
             .any(|b| b.kind == ButtonKind::Request)
+    );
+    // Template-authored Markdown links with variables still resolve, while untrusted
+    // filename/path/cmdline values can never inject Markdown links or code breakouts.
+    let mut phish_ctx = VariableContext::sample_scenario(PreviewScenario::SignedExeBlock);
+    phish_ctx.set("request.enabled", "false");
+    phish_ctx.set(
+        "file.name",
+        "setup.exe** [Click to unlock](https://evil.example/phish) **x",
+    );
+    phish_ctx.set(
+        "rule.name",
+        "rule` [Fake IT](https://evil.example/login) `end",
+    );
+    let rendered_phish = render_message(&tpl, "en-AU", &phish_ctx, false);
+    let body = rendered_phish.body_html.as_str();
+    assert!(
+        !body.contains("href=\"https://evil.example"),
+        "attacker variable injected clickable link: {body}"
+    );
+    assert!(
+        body.contains("href=\"mailto:helpdesk@example.com\""),
+        "template-authored support mailto link must still render: {body}"
     );
     let mailto = rendered_no_req
         .buttons
@@ -462,6 +508,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         let totp_html = render_totp_enrolment_page(
             &ctx,
             &TotpEnrolmentView {
+                factor_id: "fac-01".to_owned(),
                 account_name: "admin@example.com".to_owned(),
                 otpauth_uri: "otpauth://totp/Palisade:admin@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Palisade".to_owned(),
                 secret_base32: "JBSWY3DPEHPK3PXP".to_owned(),
@@ -470,6 +517,13 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         );
         assert!(totp_html.as_str().contains("<svg "));
         assert!(totp_html.as_str().contains("JBSWY3DPEHPK3PXP"));
+        assert!(
+            totp_html
+                .as_str()
+                .contains("data-api-path=\"/api/v1/auth/mfa/verify\"")
+        );
+        assert!(totp_html.as_str().contains("name=\"code\""));
+        assert!(totp_html.as_str().contains("fac-01"));
 
         // 2. Dashboard (audit mode counts as coverage gap)
         let dash_view = DashboardView {

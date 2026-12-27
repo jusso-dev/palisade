@@ -597,7 +597,7 @@ pub fn visible_nav_groups(ctx: &ConsoleContext) -> Vec<NavGroup> {
         pol_items.push(NavItem {
             href: "/policies/deployments",
             label: ctx.t("nav-deployments"),
-            badge: (ctx.pending_deploys > 0).then_some((
+            badge: Some((
                 ctx.pending_deploys,
                 "nav-badge-deploys",
                 "badge badge-danger",
@@ -682,7 +682,7 @@ pub fn visible_nav_groups(ctx: &ConsoleContext) -> Vec<NavGroup> {
         appr_items.push(NavItem {
             href: "/approvals",
             label: ctx.t("nav-requests"),
-            badge: (ctx.pending_approvals > 0).then_some((
+            badge: Some((
                 ctx.pending_approvals,
                 "nav-badge-approvals",
                 "badge badge-warn",
@@ -1027,7 +1027,13 @@ fn render_sidebar(ctx: &ConsoleContext) -> Html {
                 link = link.attr("aria-current", "page");
             }
             if let Some((count, badge_id, cls)) = item.badge {
-                link = link.elem(el("span").id(badge_id).class(cls).text(&count.to_string()));
+                link = link.elem(
+                    el("span")
+                        .id(badge_id)
+                        .class(cls)
+                        .bool_attr("hidden", count == 0)
+                        .text(&count.to_string()),
+                );
             }
             list = list.elem(el("li").elem(link));
         }

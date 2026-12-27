@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::branding::{WCAG_AA_NORMAL_RATIO, contrast_ratio, is_valid_asset_uri};
 use crate::html::{
-    Html, MAX_MARKDOWN_CHARS, render_restricted_markdown, sanitize_markdown_url, url_encode,
+    Html, MAX_MARKDOWN_CHARS, render_restricted_markdown_with_vars, sanitize_markdown_url,
+    url_encode,
 };
 
 /// Maximum number of action buttons allowed on a single message dialog (#147).
@@ -1562,8 +1563,14 @@ pub fn render_message(
     };
 
     let title = render_template(raw_title, ctx, EscapeContext::PlainText);
-    let expanded_body = render_template(raw_body, ctx, EscapeContext::PlainText);
-    let body_html = render_restricted_markdown(&expanded_body);
+    // Evaluate conditional template blocks first, then parse Markdown structure
+    // BEFORE substituting untrusted variables ({file.name}, {file.path},
+    // {process.cmdline}) so endpoint-controlled values can never inject
+    // phishing links or break out of code/emphasis spans.
+    let bounded_body: String = raw_body.chars().take(MAX_MARKDOWN_CHARS * 2).collect();
+    let evaluated_body = eval_blocks(&bounded_body, ctx, 0);
+    let resolver = |key: &str| ctx.get(key);
+    let body_html = render_restricted_markdown_with_vars(&evaluated_body, Some(&resolver));
 
     let mut buttons = Vec::new();
     for btn in tpl.buttons.iter().take(MAX_ACTION_BUTTONS) {

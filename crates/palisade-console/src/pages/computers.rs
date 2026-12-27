@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Element, Html, bidi_ltr_code, el};
+use crate::html::{Element, Html, bidi_ltr_code, el, url_encode};
 use crate::i18n::format_timestamp;
 use crate::shell::{
     ApiAction, Choice, ConsoleContext, action_tone, api_form, form_field, form_select,
@@ -458,7 +458,8 @@ fn unlock_section(id: &str) -> Html {
 }
 
 fn device_section(ctx: &ConsoleContext, id: &str, d: &DeviceFacts) -> Html {
-    let api = |action: &str| format!("/api/v1/computers/{id}/{action}");
+    let encoded_id = url_encode(id);
+    let api = |action: &str| format!("/api/v1/computers/{encoded_id}/{action}");
     let (checkin, quarantine, retire) = (api("check-in"), api("quarantine"), api("retire"));
     let locked = format!(
         "{} will block every program that its rules allow, except Windows itself. It stays on the \
@@ -535,8 +536,9 @@ fn device_section(ctx: &ConsoleContext, id: &str, d: &DeviceFacts) -> Html {
             "/computers",
         ));
     let move_form = ctx.can("computer.move_group").then(|| {
+        let move_body = serde_json::json!({ "computer_ids": [id] }).to_string();
         api_form("POST", "/api/v1/computers/move", "Computer moved")
-            .attr("data-api-body", &format!("{{\"computer_ids\":[\"{id}\"]}}"))
+            .attr("data-api-body", &move_body)
             .child(group_select(
                 "Move to group",
                 &d.groups,

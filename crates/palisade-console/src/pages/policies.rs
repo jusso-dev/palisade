@@ -807,11 +807,17 @@ fn deploy_button(
     item: &PendingDeployRow,
     label: &str,
     class: &str,
-    strategy: &str,
+    strategy: serde_json::Value,
 ) -> Option<Html> {
-    let previous = item
-        .active_revision
-        .map_or_else(|| "null".to_owned(), |r| r.to_string());
+    let body = serde_json::json!({
+        "items": [{
+            "policy_id": item.policy_id,
+            "revision_no": item.revision_no,
+            "previous_revision_no": item.active_revision,
+        }],
+        "strategy": strategy,
+    })
+    .to_string();
     render_api_button(
         ctx,
         "deploy.execute",
@@ -820,11 +826,7 @@ fn deploy_button(
             class,
             method: "POST",
             path: "/api/v1/deployments",
-            body: &format!(
-                "{{\"items\":[{{\"policy_id\":\"{}\",\"revision_no\":{},\
-                 \"previous_revision_no\":{previous}}}],\"strategy\":{strategy}}}",
-                item.policy_id, item.revision_no
-            ),
+            body: &body,
             reason_field: Some("reason"),
             consequence: "",
             done: "Deployment started",
@@ -1009,14 +1011,18 @@ pub fn render_deployments_and_feeds_page(
                                 item,
                                 "Deploy now",
                                 "btn btn-primary",
-                                "{\"type\":\"immediate\"}",
+                                serde_json::json!({"type": "immediate"}),
                             ))
                             .opt_child(deploy_button(
                                 ctx,
                                 item,
                                 "Deploy to 10% first",
                                 "btn",
-                                "{\"type\":\"canary_percent\",\"percentages\":[10,50,100],\"soak_secs\":3600}",
+                                serde_json::json!({
+                                    "type": "canary_percent",
+                                    "percentages": [10, 50, 100],
+                                    "soak_secs": 3600,
+                                }),
                             )),
                     ),
                 ),

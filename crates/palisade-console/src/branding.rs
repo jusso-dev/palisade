@@ -81,7 +81,7 @@ pub fn meets_wcag_aa_large(fg_hex: &str, bg_hex: &str) -> bool {
 /// Validates a branding asset URI (logo, tray icon, favicon).
 ///
 /// Permits `/assets/...` paths and `https://` URLs. Rejects `javascript:`,
-/// `data:`, `file:`, `vbscript:`, protocol-relative `//`, and control chars.
+/// `data:`, `file:`, `vbscript:`, protocol-relative `//` or `/\`, and control chars.
 #[must_use]
 pub fn is_valid_asset_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
@@ -91,7 +91,7 @@ pub fn is_valid_asset_uri(uri: &str) -> bool {
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
-    if trimmed.starts_with("//") {
+    if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
         return false;
     }
     if trimmed.starts_with('/') {

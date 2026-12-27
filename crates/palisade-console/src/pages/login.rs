@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::html::{Html, bidi_ltr_code, el, render_restricted_markdown};
-use crate::shell::{ConsoleContext, render_auth_shell, render_badge, render_qr_svg};
+use crate::shell::{ConsoleContext, api_form, render_auth_shell, render_badge, render_qr_svg};
 
 /// View model for the console sign-in page.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +187,9 @@ pub fn render_login_page(ctx: &ConsoleContext, view: &LoginView) -> Html {
 /// View model for RFC 6238 TOTP MFA enrolment (#130, #229).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TotpEnrolmentView {
+    /// Server-assigned pending MFA factor identifier returned by `/api/v1/auth/mfa/enrol`.
+    #[serde(default)]
+    pub factor_id: String,
     /// Account UPN or username being enrolled.
     pub account_name: String,
     /// Complete `otpauth://totp/...` URI encoded into an inline SVG QR code.
@@ -242,16 +245,11 @@ pub fn render_totp_enrolment_page(ctx: &ConsoleContext, view: &TotpEnrolmentView
         );
     }
 
+    let verify_body = serde_json::json!({ "factor_id": view.factor_id }).to_string();
     card = card.elem(
-        el("form")
-            .attr("method", "post")
-            .attr("action", "/api/v1/auth/mfa/totp/verify")
-            .elem(
-                el("input")
-                    .attr("type", "hidden")
-                    .attr("name", "csrf_token")
-                    .attr("value", &ctx.csrf_token),
-            )
+        api_form("POST", "/api/v1/auth/mfa/verify", "MFA enabled")
+            .attr("data-api-body", &verify_body)
+            .attr("data-api-next", "/dashboard")
             .elem(
                 el("label")
                     .attr("for", "enrol-totp-code")
@@ -262,8 +260,9 @@ pub fn render_totp_enrolment_page(ctx: &ConsoleContext, view: &TotpEnrolmentView
                     .id("enrol-totp-code")
                     .class("input")
                     .attr("type", "text")
-                    .attr("name", "totp_code")
+                    .attr("name", "code")
                     .attr("inputmode", "numeric")
+                    .attr("autocomplete", "one-time-code")
                     .attr("pattern", "[0-9]{6}")
                     .bool_attr("required", true),
             )
