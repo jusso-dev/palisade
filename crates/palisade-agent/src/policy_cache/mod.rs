@@ -714,6 +714,21 @@ impl PolicyCache {
             .store
             .transaction()
             .map_err(|e| format!("policy store lock failed: {e}"))?;
+        let copies = Self::records(setup);
+        if copies.any_corrupt() || copies.disagree() {
+            return Err("anti-rollback record is corrupt or inconsistent".to_owned());
+        }
+        let Some(known_record) = locked.record else {
+            return Err("policy cache has not completed startup".to_owned());
+        };
+        if known_record.floor() > 0 && copies.floor() == 0 {
+            return Err("anti-rollback record is missing".to_owned());
+        }
+        let (floor, fallback) = if copies.floor() >= known_record.floor() {
+            (copies.floor(), copies.fallback())
+        } else {
+            (known_record.floor(), known_record.fallback())
+        };
         let bytes = setup
             .store
             .read(CacheFile::Previous)
@@ -732,6 +747,12 @@ impl PolicyCache {
         if !signature_valid || !agent_supported || !schema_supported || meta.target != setup.target
         {
             return Err("previous policy bundle failed verification".to_owned());
+        }
+        if !(meta.version >= floor || Some(meta.version) == fallback) {
+            return Err(format!(
+                "previous policy bundle version {} violates anti-rollback floor {floor}",
+                meta.version
+            ));
         }
         let compiled = candidate
             .compile(self.engine, setup.facts.baseline.as_ref())
@@ -1552,4 +1573,176 @@ fn clamp_timestamp(micros: i64) -> Timestamp {
     } else {
         Timestamp::MAX
     })
+}
+
+#[cfg(test)]
+mod rollback_floor_tests {
+    use super::*;
+    use palisade_core::Uuid7;
+    use palisade_policy::{
+        bundle::{Body, Header, PolicyBundle, SourceRevisions, TargetScope},
+        engine::EngineConfig,
+        test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder, hash},
+    };
+    use palisade_proto::{
+        events::{HostId, TenantId, Timestamp},
+        pki::{
+            KeyPurpose, KeyStatus, SignatureAlgorithm, Signer as _, SoftwareSigner, TrustSet,
+            TrustedKey, Validity,
+        },
+        policy_bundle::{
+            EffectiveMode, Scope, Target,
+            envelope::Envelope,
+            record::{Record, RecordKey},
+            select::CacheFile,
+            stale::StaleAfter,
+        },
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct TwoCopyRecords(Arc<Mutex<[Option<Vec<u8>>; 2]>>);
+
+    impl RecordStore for TwoCopyRecords {
+        fn read(&self) -> Vec<Option<Vec<u8>>> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .to_vec()
+        }
+
+        fn write(&self, sealed: &[u8]) -> io::Result<()> {
+            let mut guard = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard[0] = Some(sealed.to_vec());
+            guard[1] = Some(sealed.to_vec());
+            Ok(())
+        }
+    }
+
+    fn uuid(n: u8) -> Uuid7 {
+        let mut b = [n; 16];
+        b[6] = 0x70 | (n & 0x0f);
+        b[8] = 0x80 | (n & 0x3f);
+        Uuid7::from_bytes(b).unwrap()
+    }
+
+    #[test]
+    fn rollback_to_previous_enforces_anti_rollback_floor_and_record_integrity() {
+        let t0 = Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap();
+        let day = 86_400 * 1_000_000;
+        let validity = Validity::new(
+            Timestamp::from_unix_micros(t0.unix_micros() - day).unwrap(),
+            Timestamp::from_unix_micros(t0.unix_micros() + 30 * day).unwrap(),
+        )
+        .unwrap();
+        let mut signer = SoftwareSigner::new();
+        let policy_kid = signer
+            .generate(KeyPurpose::PolicySigning, SignatureAlgorithm::Ed25519)
+            .unwrap();
+        let mut trust_set = TrustSet::new(1, t0, &[SignatureAlgorithm::Ed25519]).unwrap();
+        trust_set
+            .add_policy_key(
+                TrustedKey::new(
+                    signer.public_key(&policy_kid).unwrap(),
+                    KeyPurpose::PolicySigning,
+                    SignatureAlgorithm::Ed25519,
+                    KeyStatus::Active,
+                    validity,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let target = Target {
+            tenant: TenantId(uuid(1)),
+            scope: Scope::Device(HostId(uuid(2))),
+        };
+        let make_signed = |version: u64| -> Vec<u8> {
+            let doc = PolicyBuilder::new()
+                .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(1, hash('a'))))
+                .build();
+            let header = Header::new(
+                palisade_policy::bundle::Target {
+                    tenant: target.tenant.0,
+                    scope: TargetScope::Device(uuid(2)),
+                },
+                version,
+                t0.unix_micros(),
+            );
+            let bundle = PolicyBundle::new(
+                header,
+                Body::new(doc, Vec::new(), SourceRevisions::default()).unwrap(),
+            );
+            Envelope::sign_bundle(&bundle.to_bytes().unwrap(), &signer, &[policy_kid])
+                .unwrap()
+                .encode()
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-rollback-floor-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let policy_dir = dir.join("policy");
+        let key_bytes = [0x5a; 32];
+        let copies = Arc::new(Mutex::new([None, None]));
+        let cache = PolicyCache::new(CacheSetup {
+            target,
+            store: PolicyStore::open(&policy_dir).unwrap(),
+            records: Box::new(TwoCopyRecords(Arc::clone(&copies))),
+            key: RecordKey::from_bytes(&key_bytes),
+            verifier: Box::new(SignedEnvelopes::new(Arc::new(
+                arc_swap::ArcSwap::from_pointee(trust_set),
+            ))),
+            facts: AgentFacts::default(),
+            events: Arc::new(BoundedSink::default()),
+            mode: EffectiveMode::ENFORCE,
+            stale_after: StaleAfter::DEFAULT,
+            engine: EngineConfig::default(),
+        });
+        cache.load_startup(t0);
+
+        let b1 = make_signed(1);
+        let b2 = make_signed(2);
+        let b3 = make_signed(3);
+        cache.activate(&b1, t0).unwrap();
+        cache.activate(&b2, t0).unwrap();
+        cache.activate(&b3, t0).unwrap();
+        assert_eq!(cache.current().policy_version(), 3);
+
+        // 1. Replacing `previous` with historical signed v1 (below floor=3 and != fallback=Some(2)) MUST fail closed.
+        let bundle_store = PolicyStore::open(&policy_dir).unwrap();
+        bundle_store.write(CacheFile::Previous, &b1).unwrap();
+        assert!(cache.rollback_to_previous(t0).is_err());
+        assert_eq!(cache.current().policy_version(), 3);
+
+        // 2. Restore legitimate `previous` (v2), then corrupt one anti-rollback record copy -> MUST fail closed.
+        bundle_store.write(CacheFile::Previous, &b2).unwrap();
+        let saved = copies.lock().unwrap().clone();
+        copies.lock().unwrap()[1] = Some(b"corrupt-record".to_vec());
+        assert!(cache.rollback_to_previous(t0).is_err());
+        assert_eq!(cache.current().policy_version(), 3);
+
+        // 3. Make record copies disagree (copy 0 has floor 3, copy 1 has older sealed floor 2) -> MUST fail closed.
+        let older_sealed = Record::new(target, 2, Some(1))
+            .unwrap()
+            .seal(&RecordKey::from_bytes(&key_bytes));
+        copies.lock().unwrap()[1] = Some(older_sealed);
+        assert!(cache.rollback_to_previous(t0).is_err());
+        assert_eq!(cache.current().policy_version(), 3);
+
+        // 4. Delete both record copies -> MUST fail closed.
+        *copies.lock().unwrap() = [None, None];
+        assert!(cache.rollback_to_previous(t0).is_err());
+
+        // 5. Restore intact agreeing record copies -> rollback to authorized fallback v2 succeeds.
+        *copies.lock().unwrap() = saved;
+        assert_eq!(cache.rollback_to_previous(t0).unwrap(), 2);
+        assert_eq!(cache.current().policy_version(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

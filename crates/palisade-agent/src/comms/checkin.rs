@@ -37,15 +37,17 @@ use palisade_proto::comms::commands::{
 };
 use palisade_proto::comms::{
     self, Base64, CheckIn, CheckInResponse, DEFAULT_CHECKIN_INTERVAL_S, ErrorCode, HealthSummary,
-    KeyProtection, MAX_UNLOCK_REVOCATIONS, RenewPayload, RenewRequest, RenewResponse,
+    MAX_UNLOCK_REVOCATIONS, RenewPayload, RenewRequest, RenewResponse,
 };
 use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Timestamp, Uuid7};
-use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
 use palisade_proto::pki::unlock::ReleaseCommand;
 use palisade_proto::pki::{Rejection, SkewTolerance, TrustAnchor, spki_sha256};
 use palisade_proto::policy_bundle::select::Load;
 
 use super::inventory::{ClientInventoryTransport, InventorySync};
+use super::key_provider::{
+    DeviceKeyProvider, HardwareKeyHandle, PersistedKeyMaterial, allocate_tpm_key_name,
+};
 use super::network::{NetworkLocation, NetworkMonitor};
 use super::repo::{ClientTransport, FileAccess, RepoSync};
 use super::tls::SharedClientIdentity;
@@ -82,8 +84,10 @@ pub enum Round {
 /// Stores a newly accepted trust set envelope.
 pub type TrustSink = Box<dyn FnMut(&[u8], Timestamp) -> std::io::Result<()> + Send + Sync>;
 
-/// Persists a newly renewed device certificate chain and rotated private key.
-pub type RenewSink = Box<dyn Fn(&[Vec<u8>], &Pkcs8) -> std::io::Result<()> + Send + Sync>;
+/// Persists a newly renewed device certificate chain and rotated key material
+/// (software PKCS#8 or hardware TPM 2.0 handle).
+pub type RenewSink =
+    Box<dyn Fn(&[Vec<u8>], &PersistedKeyMaterial) -> std::io::Result<()> + Send + Sync>;
 
 /// Notified with the authenticated server timestamp on every check-in reply.
 pub type ServerTimeSink = Box<dyn Fn(Timestamp) + Send + Sync>;
@@ -157,6 +161,9 @@ pub struct CheckInContext {
     pub mode: Option<Arc<ModeController>>,
     /// The file repository client (#64), if the agent runs one.
     pub repo: Option<RepoSync<Box<dyn FileAccess>>>,
+    /// Signed repository commands deferred until `sync_repo` runs after
+    /// `sync_policy`, `paused` gating, and `repo.policy` refresh.
+    pub(super) pending_repo_commands: Vec<palisade_proto::comms::repo::Command>,
     /// Full per-device file inventory uploader (#480), if enabled.
     pub inventory: Option<InventorySync>,
     /// Queued on-demand `PullInventory` request received while the background
@@ -212,7 +219,13 @@ pub struct CheckInContext {
     pub current_leaf_der: Option<Vec<u8>>,
     /// Hot-swappable TLS client identity updated after certificate renewal.
     pub client_cert: Option<SharedClientIdentity>,
-    pub(super) pending_key: Option<Arc<Pkcs8>>,
+    pub(super) pending_key: Option<Arc<PersistedKeyMaterial>>,
+    /// Strategy for provisioning, reloading, and deleting device keys during
+    /// certificate renewal (#223).
+    pub(super) key_provider: Arc<dyn DeviceKeyProvider>,
+    /// Currently active hardware key container handle, deleted only after a
+    /// replacement identity is durably committed.
+    pub(super) current_hardware_handle: Option<HardwareKeyHandle>,
     pub(super) renewal_store: Arc<super::IdentityStore>,
     /// Persists renewed certificate chains and rotated keys into sealed storage.
     pub on_renewed: Option<RenewSink>,
@@ -768,7 +781,7 @@ impl CheckInContext {
             sink(reply.server_time);
         }
         let trust_updated = self.sync_trust(&reply, now).await;
-        let _ = self.sync_commands(now).await;
+        let (_, signed_repo_commands) = self.sync_commands_with_repo(now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
         #[cfg(windows)]
         if policy_updated {
@@ -821,8 +834,14 @@ impl CheckInContext {
             }
         }
         let (settings, paused) = self.configure_uploads();
+        let mut all_repo_commands = Vec::with_capacity(
+            reply.commands.len() + self.pending_repo_commands.len() + signed_repo_commands.len(),
+        );
+        all_repo_commands.extend_from_slice(reply.commands.as_slice());
+        all_repo_commands.append(&mut self.pending_repo_commands);
+        all_repo_commands.extend(signed_repo_commands);
         // Dispatch server-requested `PullInventory` commands (#60).
-        for cmd in reply.commands.as_slice() {
+        for cmd in &all_repo_commands {
             if let palisade_proto::comms::repo::Command::PullInventory { path_prefix, .. } = cmd {
                 let prefix = path_prefix.as_ref().map(|p| p.as_str().to_owned());
                 if let Some(inv) = self.inventory.as_mut() {
@@ -856,7 +875,7 @@ impl CheckInContext {
                 self.last_identity_sync,
                 settings.as_ref().map(|s| s.identity_upload_interval_s),
             );
-            self.sync_repo(&reply, identity_due).await;
+            self.sync_repo(&all_repo_commands, identity_due).await;
             if identity_due {
                 self.last_identity_sync = Some(tokio::time::Instant::now());
             }
@@ -872,10 +891,11 @@ impl CheckInContext {
             }
             let _ = self.sync_hits(now, false).await;
         } else {
-            if !reply.commands.is_empty() {
+            if !all_repo_commands.is_empty() {
                 // A server can have delivered commands before this round applied a
-                // new signed policy. Keep them on its existing retry paths.
-                self.sync_repo(&reply, false).await;
+                // new signed policy. Keep them on its existing retry paths after
+                // refreshing `repo.policy` and with uploads paused on the transport.
+                self.sync_repo(&all_repo_commands, false).await;
             }
             if pull_pending {
                 self.sync_inventory(now).await;
@@ -933,19 +953,26 @@ impl CheckInContext {
             .on_renewed
             .as_ref()
             .ok_or_else(|| retry("missing identity store"))?;
-        let (new_key, pkcs8) = match &self.pending_key {
+        let (new_key, material) = match &self.pending_key {
             Some(pending) => (
-                LeafKey::from_pkcs8(pending).map_err(|e| retry(&e.to_string()))?,
-                pending.clone(),
+                self.key_provider.load(pending).map_err(|e| retry(&e))?,
+                Arc::clone(pending),
             ),
             None => {
-                let (key, pkcs8) = LeafKey::generate().map_err(|e| retry(&e.to_string()))?;
-                self.renewal_store
-                    .stage_renewal(&pkcs8)
-                    .map_err(|e| retry(&e.to_string()))?;
-                let pending = Arc::new(pkcs8);
-                self.pending_key = Some(pending.clone());
-                (key, pending)
+                let key_name = allocate_tpm_key_name().map_err(|e| retry(&e))?;
+                let provisioned = self
+                    .key_provider
+                    .generate(&key_name)
+                    .map_err(|e| retry(&e))?;
+                if let Err(e) = self.renewal_store.stage_renewal(&provisioned.material) {
+                    if let Some(handle) = provisioned.material.hardware_handle() {
+                        let _ = self.key_provider.delete(handle);
+                    }
+                    return Err(retry(&e.to_string()));
+                }
+                let pending = Arc::new(provisioned.material);
+                self.pending_key = Some(Arc::clone(&pending));
+                (provisioned.key, pending)
             }
         };
         let mut nonce = vec![0u8; 32];
@@ -958,11 +985,12 @@ impl CheckInContext {
         let nonce_b64 = Base64::new(nonce).map_err(|_| retry("renewal nonce too large"))?;
         let payload = RenewPayload {
             public_key,
-            key_protection: KeyProtection::Software,
+            key_protection: new_key.key_protection(),
             nonce: nonce_b64,
             created_at: now,
         };
-        let request = RenewRequest::sign(&payload, &new_key).map_err(|e| retry(&e.to_string()))?;
+        let request =
+            RenewRequest::sign(&payload, new_key.as_ref()).map_err(|e| retry(&e.to_string()))?;
         let body = serde_json::to_vec(&request).map_err(|e| retry(&e.to_string()))?;
         let response = self
             .client
@@ -1004,24 +1032,44 @@ impl CheckInContext {
             ));
         }
         let chain: Vec<Vec<u8>> = reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect();
-        on_renewed(&chain, &pkcs8)
+        on_renewed(&chain, &material)
             .map_err(|e| retry(&format!("cannot persist renewed certificate: {e}")))?;
         self.pending_key = None;
+        let previous_handle = self.current_hardware_handle.take();
+        let new_handle = material.hardware_handle().cloned();
+        self.current_hardware_handle = new_handle.clone();
         let new_leaf_der = chain.first().cloned();
-        shared_cert.update(chain, Arc::new(new_key));
+        let key_protection = new_key.key_protection();
+        shared_cert.update_device(chain, new_key);
         self.current_leaf_der = new_leaf_der;
         self.certificate_generation = self.certificate_generation.saturating_add(1);
+        if let Some(old_handle) = previous_handle
+            && new_handle.as_ref().map(|h| h.key_name.as_str())
+                != Some(old_handle.key_name.as_str())
+            && let Err(error) = self.key_provider.delete(&old_handle)
+        {
+            tracing::warn!(
+                key_name = %old_handle.key_name,
+                %error,
+                "could not delete superseded TPM device key after renewal"
+            );
+        }
         if let Some(trust_set) = reply.trust_set {
             self.install_trust(trust_set.as_bytes(), now);
         }
         tracing::info!(
             event = "device.cert_renewed",
+            ?key_protection,
             "device certificate renewed and activated"
         );
         Ok(())
     }
 
-    async fn sync_repo(&mut self, reply: &CheckInResponse, scheduled: bool) {
+    async fn sync_repo(
+        &mut self,
+        commands: &[palisade_proto::comms::repo::Command],
+        scheduled: bool,
+    ) {
         // Read the policy after activation, before new commands and resume attempts.
         // The previous bundle can predate a newly added privacy exclusion. Defer
         // binary retrieval until the active signed policy is available again.
@@ -1031,9 +1079,9 @@ impl CheckInContext {
         });
         let metered = self.is_metered();
         let Some(repo) = self.repo.as_mut() else {
-            if !reply.commands.is_empty() {
+            if !commands.is_empty() {
                 tracing::warn!(
-                    commands = reply.commands.len(),
+                    commands = commands.len(),
                     "the server sent commands this agent does not run"
                 );
             }
@@ -1041,13 +1089,9 @@ impl CheckInContext {
         };
         let transport = ClientTransport(self.client.clone());
         repo.policy = super::repo::policy::FileUploadPolicy::from_signed(signed.as_deref());
-        repo.handle(
-            reply.commands.as_slice(),
-            &transport,
-            std::time::Instant::now(),
-        )
-        .await;
-        if !scheduled && reply.commands.is_empty() {
+        repo.handle(commands, &transport, std::time::Instant::now())
+            .await;
+        if !scheduled && commands.is_empty() {
             return;
         }
         match repo.sync(&transport, metered || !scheduled).await {
@@ -1234,9 +1278,22 @@ impl CheckInContext {
     /// Polls `GetCommands`, verifies every signed command envelope fail-closed
     /// against the pinned tenant trust set and replay cache, executes valid
     /// commands, and reports acknowledgements via `AckCommands` (#62).
+    ///
+    /// Any verified [`CommandAction::Repository`] commands are queued in
+    /// `pending_repo_commands` so they are dispatched only inside `sync_repo`
+    /// after `sync_policy`, `paused` gating, and `repo.policy` refresh.
     pub async fn sync_commands(&mut self, now: Timestamp) -> Vec<CommandAck> {
+        let (acks, repo_commands) = self.sync_commands_with_repo(now).await;
+        self.pending_repo_commands.extend(repo_commands);
+        acks
+    }
+
+    async fn sync_commands_with_repo(
+        &mut self,
+        now: Timestamp,
+    ) -> (Vec<CommandAck>, Vec<palisade_proto::comms::repo::Command>) {
         let (Some(tenant), Some(device)) = (self.tenant_id, self.device_id) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let response = match self
             .client
@@ -1244,22 +1301,22 @@ impl CheckInContext {
             .await
         {
             Ok(r) if r.status == 200 => r,
-            Ok(r) if matches!(r.status, 404 | 501) => return Vec::new(),
+            Ok(r) if matches!(r.status, 404 | 501) => return (Vec::new(), Vec::new()),
             Ok(r) => {
                 tracing::warn!(status = r.status, "signed command fetch refused");
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
             Err(error) => {
                 tracing::warn!(%error, "signed command fetch failed");
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
         };
         let Ok(batch) = serde_json::from_slice::<CommandBatch>(&response.body) else {
             tracing::warn!("signed command batch from server is malformed");
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         if batch.commands.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let trust = self.trust.load_full();
         let mut acks = Vec::with_capacity(batch.commands.len());
@@ -1396,13 +1453,6 @@ impl CheckInContext {
                 }
             }
         }
-        if !repo_commands.is_empty()
-            && let Some(repo) = self.repo.as_mut()
-        {
-            let transport = ClientTransport(self.client.clone());
-            repo.handle(&repo_commands, &transport, std::time::Instant::now())
-                .await;
-        }
         if !acks.is_empty()
             && let Ok(bounded) = BoundedVec::new(acks.clone())
             && let Ok(body) = serde_json::to_vec(&CommandAckBatch { acks: bounded })
@@ -1413,7 +1463,7 @@ impl CheckInContext {
         {
             tracing::warn!(%error, "signed command acknowledgement failed");
         }
-        acks
+        (acks, repo_commands)
     }
 
     async fn sync_policy(&mut self, reply: &CheckInResponse, now: Timestamp) -> bool {
@@ -1729,5 +1779,643 @@ mod tests {
             refused(500, b"", None),
             Round::Retry { after: None, .. }
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn context_initializes_repo_policy_fail_closed() {
+        use super::super::identity::{Identity, IdentityStore};
+        use crate::policy_cache::MemoryProtector;
+        use palisade_proto::pki::issue::{CaCertificate, LeafCertificate};
+        use palisade_proto::pki::leaf_key::LeafKey;
+        use palisade_proto::pki::{
+            KeyPurpose, KeyStatus, SignatureAlgorithm, SignedTrustSet, Signer as _, SoftwareSigner,
+            TrustSet, TrustedKey, Validity,
+        };
+        use std::str::FromStr as _;
+
+        let now = Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap();
+        let day = 86_400 * 1_000_000;
+        let validity = Validity::new(
+            Timestamp::from_unix_micros(now.unix_micros() - day).unwrap(),
+            Timestamp::from_unix_micros(now.unix_micros() + 30 * day).unwrap(),
+        )
+        .unwrap();
+        let p384 = SignatureAlgorithm::EcdsaP384Sha384;
+        let mut signer = SoftwareSigner::new();
+        let root_kid = signer.generate(KeyPurpose::RootCa, p384).unwrap();
+        let issuing_kid = signer.generate(KeyPurpose::IssuingCa, p384).unwrap();
+        let root =
+            CaCertificate::self_signed_root(&signer, &root_kid, "Test Root", validity).unwrap();
+        let issuing = CaCertificate::issuing_ca(
+            &signer,
+            &root,
+            &signer.public_key(&issuing_kid).unwrap(),
+            "Test Issuing",
+            validity,
+        )
+        .unwrap();
+        let (leaf_key, _) = LeafKey::generate().unwrap();
+        let id = Uuid7::from_str("019a0000-0000-7000-8000-000000000077").unwrap();
+        let cert = LeafCertificate::device(
+            &signer,
+            &issuing,
+            leaf_key.public_key(),
+            HostId(id),
+            TenantId(id),
+            validity,
+        )
+        .unwrap();
+        let mut set = TrustSet::new(1, now, &[p384]).unwrap();
+        set.add_trust_key(
+            TrustedKey::new(
+                root.public_key().clone(),
+                KeyPurpose::RootCa,
+                p384,
+                KeyStatus::Active,
+                validity,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        set.add_server_pin(root.public_key().spki_sha256()).unwrap();
+        let trust_set = SignedTrustSet::sign(&set, &signer, &[root.kid()])
+            .unwrap()
+            .encode();
+        let identity = Identity {
+            device: HostId(id),
+            enrolled_at_secs: Some(now.unix_micros().div_euclid(1_000_000)),
+            clone_policy: None,
+            tenant: TenantId(id),
+            group: id,
+            chain: vec![cert.der().to_vec(), issuing.der().to_vec()],
+            root_key: root.public_key().spki_der().to_vec(),
+            trust_set,
+            previous_trust: None,
+            checkin_url: "https://localhost:8444".to_owned(),
+            key: Arc::new(leaf_key),
+            key_protection: palisade_proto::comms::KeyProtection::Software,
+            hardware_handle: None,
+            pending_key: None,
+            daily_code_secret: None,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("palisade-checkin-repo-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = IdentityStore::new(&dir, Box::new(MemoryProtector::new().unwrap()));
+        let config = super::super::CommsConfig {
+            data_dir: dir.clone(),
+            ..super::super::CommsConfig::default()
+        };
+        let ctx = super::super::context(&identity, store, &config, None, None, now).unwrap();
+        let repo = ctx.repo.expect("repo should be initialized");
+        assert!(
+            !repo.policy.allow_executable && !repo.policy.allow_other,
+            "RepoSync must start fail-closed until signed policy is loaded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct MiniPki {
+        signer: palisade_proto::pki::SoftwareSigner,
+        root: palisade_proto::pki::issue::CaCertificate,
+        issuing: palisade_proto::pki::issue::CaCertificate,
+        policy_kid: palisade_proto::pki::Kid,
+        server_chain: Vec<Vec<u8>>,
+        server_key: Vec<u8>,
+        trust_set: Vec<u8>,
+        validity: palisade_proto::pki::Validity,
+        now: Timestamp,
+    }
+
+    impl MiniPki {
+        fn new() -> Self {
+            use palisade_proto::events::DnsName;
+            use palisade_proto::pki::Clock as _;
+            use palisade_proto::pki::issue::{CaCertificate, LeafCertificate};
+            use palisade_proto::pki::leaf_key::LeafKey;
+            use palisade_proto::pki::{
+                KeyPurpose, KeyStatus, SignatureAlgorithm, SignedTrustSet, Signer as _,
+                SoftwareSigner, TrustSet, TrustedKey, Validity,
+            };
+            use std::str::FromStr as _;
+
+            let now = palisade_proto::pki::SystemClock.now();
+            let day = 86_400 * 1_000_000;
+            let validity = Validity::new(
+                Timestamp::from_unix_micros(now.unix_micros() - day).unwrap(),
+                Timestamp::from_unix_micros(now.unix_micros() + 30 * day).unwrap(),
+            )
+            .unwrap();
+            let p384 = SignatureAlgorithm::EcdsaP384Sha384;
+            let mut signer = SoftwareSigner::new();
+            let root_kid = signer.generate(KeyPurpose::RootCa, p384).unwrap();
+            let issuing_kid = signer.generate(KeyPurpose::IssuingCa, p384).unwrap();
+            let policy_kid = signer.generate(KeyPurpose::PolicySigning, p384).unwrap();
+            let root =
+                CaCertificate::self_signed_root(&signer, &root_kid, "Root", validity).unwrap();
+            let issuing = CaCertificate::issuing_ca(
+                &signer,
+                &root,
+                &signer.public_key(&issuing_kid).unwrap(),
+                "Issuing",
+                validity,
+            )
+            .unwrap();
+            let (srv_key, srv_pkcs8) = LeafKey::generate().unwrap();
+            let srv = LeafCertificate::server(
+                &signer,
+                &issuing,
+                srv_key.public_key(),
+                &[DnsName::from_str("localhost").unwrap()],
+                validity,
+            )
+            .unwrap();
+            let mut set = TrustSet::new(1, now, &[p384]).unwrap();
+            set.add_trust_key(
+                TrustedKey::new(
+                    root.public_key().clone(),
+                    KeyPurpose::RootCa,
+                    p384,
+                    KeyStatus::Active,
+                    validity,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            set.add_server_pin(root.public_key().spki_sha256()).unwrap();
+            set.add_policy_key(
+                TrustedKey::new(
+                    signer.public_key(&policy_kid).unwrap(),
+                    KeyPurpose::PolicySigning,
+                    p384,
+                    KeyStatus::Active,
+                    validity,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let trust_set = SignedTrustSet::sign(&set, &signer, &[root.kid()])
+                .unwrap()
+                .encode();
+            let server_chain = vec![
+                srv.der().to_vec(),
+                issuing.der().to_vec(),
+                root.der().to_vec(),
+            ];
+            Self {
+                signer,
+                root,
+                issuing,
+                policy_kid,
+                server_chain,
+                server_key: srv_pkcs8.expose().to_vec(),
+                trust_set,
+                validity,
+                now,
+            }
+        }
+
+        fn issue_device_cert(
+            &self,
+            key: &palisade_proto::pki::PublicKey,
+            device: HostId,
+            tenant: TenantId,
+        ) -> Vec<Vec<u8>> {
+            let cert = palisade_proto::pki::issue::LeafCertificate::device(
+                &self.signer,
+                &self.issuing,
+                key,
+                device,
+                tenant,
+                self.validity,
+            )
+            .unwrap();
+            vec![cert.der().to_vec(), self.issuing.der().to_vec()]
+        }
+    }
+
+    type MiniServerHandler = Arc<dyn Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync>;
+
+    async fn spawn_mini_mtls_server(pki: Arc<MiniPki>, handler: MiniServerHandler) -> String {
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        use rustls::server::WebPkiClientVerifier;
+        use rustls::{RootCertStore, ServerConfig};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(pki.root.der().to_vec()))
+            .unwrap();
+        let provider = Arc::new(super::super::tls::provider());
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .unwrap();
+        let cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                pki.server_chain
+                    .iter()
+                    .cloned()
+                    .map(CertificateDer::from)
+                    .collect(),
+                PrivatePkcs8KeyDer::from(pki.server_key.clone()).into(),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = tls.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let path = headers
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = tls.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let end = header_end + content_len.min(buf.len() - header_end);
+                    let body = &buf[header_end..end];
+                    let (status, resp_body) = handler(&path, body);
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.write_all(&resp_body).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        format!("https://localhost:{port}")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hardware_renewal_preserves_tpm_backing_and_deletes_old_key_only_after_commit() {
+        use super::super::identity::{Identity, IdentityStore};
+        use super::super::key_provider::tests::MockHardwareKeyProvider;
+        use super::super::tests::Machine;
+        use crate::policy_cache::MemoryProtector;
+        use palisade_proto::comms::KeyProtection;
+        use std::str::FromStr as _;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pki = Arc::new(MiniPki::new());
+        let id = Uuid7::from_str("019a0000-0000-7000-8000-000000000088").unwrap();
+        let device = HostId(id);
+        let tenant = TenantId(id);
+
+        let seen_protection = Arc::new(Mutex::new(Vec::<KeyProtection>::new()));
+        let seen_prot_srv = Arc::clone(&seen_protection);
+        let pki_srv = Arc::clone(&pki);
+        let url = spawn_mini_mtls_server(
+            Arc::clone(&pki),
+            Arc::new(move |path, body| match path {
+                comms::PATH_RENEW => {
+                    let req: RenewRequest = serde_json::from_slice(body).unwrap();
+                    let (payload, pub_key) = req.open().unwrap();
+                    seen_prot_srv.lock().unwrap().push(payload.key_protection);
+                    let chain = pki_srv.issue_device_cert(&pub_key, device, tenant);
+                    let reply = RenewResponse {
+                        chain: BoundedVec::new(
+                            chain.into_iter().map(|c| Base64::new(c).unwrap()).collect(),
+                        )
+                        .unwrap(),
+                        trust_set: None,
+                    };
+                    (200, serde_json::to_vec(&reply).unwrap())
+                }
+                comms::PATH_CHECKIN => {
+                    let reply = CheckInResponse {
+                        next_checkin_s: 60,
+                        server_time: pki_srv.now,
+                        trust_version: 1,
+                        policy_version: None,
+                        bundle_hash: None,
+                        commands: BoundedVec::default(),
+                        revoked_unlock_nonces: BoundedVec::default(),
+                        update_offer: None,
+                        revocation_version: 0,
+                        quarantined: false,
+                        resync_health: false,
+                        cli_lockout_reset_id: None,
+                        release_command: None,
+                    };
+                    (200, serde_json::to_vec(&reply).unwrap())
+                }
+                PATH_COMMANDS => (404, Vec::new()),
+                _ => (404, Vec::new()),
+            }),
+        )
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-hw-renewal-preserve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+        let provider = Arc::new(MockHardwareKeyProvider::default());
+        let gen1_name = allocate_tpm_key_name().unwrap();
+        let gen1 = provider.generate(&gen1_name).unwrap();
+        let chain1 = pki.issue_device_cert(gen1.key.public_key(), device, tenant);
+        let identity = Identity {
+            device,
+            enrolled_at_secs: Some(pki.now.unix_micros().div_euclid(1_000_000)),
+            clone_policy: None,
+            tenant,
+            group: id,
+            chain: chain1,
+            root_key: pki.root.public_key().spki_der().to_vec(),
+            trust_set: pki.trust_set.clone(),
+            previous_trust: None,
+            checkin_url: url,
+            key: Arc::clone(&gen1.key),
+            key_protection: KeyProtection::Hardware,
+            hardware_handle: gen1.material.hardware_handle().cloned(),
+            pending_key: None,
+            daily_code_secret: None,
+        };
+        let store = IdentityStore::new(&dir, Box::new(machine.clone()));
+        store.save_material(&identity, &gen1.material).unwrap();
+
+        let config = super::super::CommsConfig {
+            data_dir: dir.clone(),
+            ..super::super::CommsConfig::default()
+        };
+        let mut ctx =
+            super::super::context(&identity, store, &config, None, None, pki.now).unwrap();
+        ctx.key_provider = Arc::clone(&provider) as Arc<dyn DeviceKeyProvider>;
+        ctx.repo = None;
+        ctx.force_renew = true;
+
+        // 1. Fail durable commit (`on_renewed`): old TPM key MUST NOT be deleted,
+        // and the replacement hardware key stays staged in pending_key for recovery.
+        let fail_once = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_once);
+        let inner = ctx.on_renewed.take().unwrap();
+        ctx.on_renewed = Some(Box::new(move |chain, material| {
+            if fail_flag.swap(false, Ordering::AcqRel) {
+                return Err(std::io::Error::other("simulated disk failure"));
+            }
+            inner(chain, material)
+        }));
+        assert!(!ctx.maybe_renew(pki.now).await);
+        assert!(provider.deleted_key_names().is_empty());
+        assert_eq!(provider.live_key_names().len(), 2);
+        assert!(matches!(
+            ctx.pending_key.as_deref(),
+            Some(PersistedKeyMaterial::Hardware(_))
+        ));
+
+        // 2. Retry renewal: preserves KeyProtection::Hardware, commits new handle,
+        // and deletes ONLY the superseded gen1 TPM key after durable commit.
+        assert!(ctx.maybe_renew(pki.now).await);
+        assert!(
+            seen_protection
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&p| p == KeyProtection::Hardware)
+        );
+        let gen2_name = ctx
+            .current_hardware_handle
+            .as_ref()
+            .expect("gen2 handle")
+            .key_name
+            .clone();
+        assert_ne!(gen1_name, gen2_name);
+        assert_eq!(provider.deleted_key_names(), vec![gen1_name]);
+        assert_eq!(provider.live_key_names(), vec![gen2_name.clone()]);
+
+        let reloaded = IdentityStore::new(&dir, Box::new(machine))
+            .load_with_provider(provider.as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.key_protection, KeyProtection::Hardware);
+        assert_eq!(
+            reloaded
+                .hardware_handle
+                .as_ref()
+                .map(|h| h.key_name.as_str()),
+            Some(gen2_name.as_str())
+        );
+        assert!(reloaded.pending_key.is_none());
+
+        // Subsequent mTLS check-in with the renewed hardware key succeeds.
+        assert!(matches!(ctx.round(pki.now).await, Round::Ok { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signed_repository_command_defers_until_sync_repo_and_respects_policy() {
+        use super::super::identity::{Identity, IdentityStore};
+        use super::super::repo::{
+            FileAccess, Located, OpenedFile, Outbox, RepoSync, fileid_lib_version,
+        };
+        use super::super::tests::Machine;
+        use crate::policy_cache::MemoryProtector;
+        use palisade_proto::comms::KeyProtection;
+        use palisade_proto::comms::commands::{
+            COMMAND_FORMAT_VERSION, CommandAction, CommandEnvelope, CommandPayload,
+        };
+        use palisade_proto::comms::repo::{Command as RepoCommand, FileRefused, FileRequest};
+        use palisade_proto::pki::leaf_key::LeafKey;
+        use std::str::FromStr as _;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAccess(Arc<AtomicUsize>);
+        impl FileAccess for CountingAccess {
+            fn locate(&self, _sha256: &Sha256Hex, hint: Option<&str>) -> Option<Located> {
+                Some(Located {
+                    path: hint.unwrap_or(r"C:\Program Files\App\tool.exe").to_owned(),
+                    size: 16,
+                    executable: true,
+                })
+            }
+            fn open(&self, _path: &str) -> std::io::Result<Box<dyn OpenedFile>> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+            fn identity(&self, _sha256: &Sha256Hex, _recompute: bool) -> Option<serde_json::Value> {
+                None
+            }
+        }
+
+        let pki = Arc::new(MiniPki::new());
+        let id = Uuid7::from_str("019a0000-0000-7000-8000-000000000099").unwrap();
+        let device = HostId(id);
+        let tenant = TenantId(id);
+        let (leaf_key, leaf_pkcs8) = LeafKey::generate().unwrap();
+        let chain = pki.issue_device_cert(leaf_key.public_key(), device, tenant);
+
+        let at = |secs: i64| {
+            Timestamp::from_unix_micros(pki.now.unix_micros() + secs * 1_000_000).unwrap()
+        };
+        let upload_cmd = RepoCommand::UploadFile(FileRequest {
+            id: Uuid7::from_str("019a0000-0000-7000-8000-000000000901").unwrap(),
+            sha256: Sha256Hex::from_bytes([0xab; 32]),
+            path_hint: Some(Text::new(r"C:\Program Files\App\tool.exe").unwrap()),
+            reason: Text::new("audit").unwrap(),
+            max_size: 1024,
+            requested_by: Text::new("admin").unwrap(),
+        });
+        let payload = CommandPayload {
+            version: COMMAND_FORMAT_VERSION,
+            command_id: Uuid7::from_str("019a0000-0000-7000-8000-000000000902").unwrap(),
+            tenant_id: tenant,
+            device_id: device,
+            nonce: Base64::new(vec![9; 16]).unwrap(),
+            issued_at: at(-60),
+            expires_at: at(600),
+            action: CommandAction::Repository {
+                command: upload_cmd,
+            },
+        };
+        let signed = CommandEnvelope::sign(&payload, &pki.signer, &[pki.policy_kid]).unwrap();
+        let commands_queue = Arc::new(Mutex::new(vec![signed]));
+        let refused_reasons = Arc::new(Mutex::new(Vec::new()));
+
+        let cmd_srv = Arc::clone(&commands_queue);
+        let ref_srv = Arc::clone(&refused_reasons);
+        let pki_srv = Arc::clone(&pki);
+        let url = spawn_mini_mtls_server(
+            Arc::clone(&pki),
+            Arc::new(move |path, body| match path {
+                PATH_COMMANDS => {
+                    let cmds = std::mem::take(&mut *cmd_srv.lock().unwrap());
+                    let batch = CommandBatch {
+                        commands: BoundedVec::new(cmds).unwrap(),
+                    };
+                    (200, serde_json::to_vec(&batch).unwrap())
+                }
+                PATH_COMMANDS_ACK => (200, b"{}".to_vec()),
+                palisade_proto::comms::repo::PATH_REPO_FILE_REFUSED => {
+                    let r: FileRefused = serde_json::from_slice(body).unwrap();
+                    ref_srv.lock().unwrap().push(r.reason);
+                    (200, b"{}".to_vec())
+                }
+                comms::PATH_CHECKIN => {
+                    let reply = CheckInResponse {
+                        next_checkin_s: 60,
+                        server_time: pki_srv.now,
+                        trust_version: 1,
+                        policy_version: None,
+                        bundle_hash: None,
+                        commands: BoundedVec::default(),
+                        revoked_unlock_nonces: BoundedVec::default(),
+                        update_offer: None,
+                        revocation_version: 0,
+                        quarantined: false,
+                        resync_health: false,
+                        cli_lockout_reset_id: None,
+                        release_command: None,
+                    };
+                    (200, serde_json::to_vec(&reply).unwrap())
+                }
+                _ => (200, b"{}".to_vec()),
+            }),
+        )
+        .await;
+
+        let dir =
+            std::env::temp_dir().join(format!("palisade-signed-repo-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+        let identity = Identity {
+            device,
+            enrolled_at_secs: Some(pki.now.unix_micros().div_euclid(1_000_000)),
+            clone_policy: None,
+            tenant,
+            group: id,
+            chain,
+            root_key: pki.root.public_key().spki_der().to_vec(),
+            trust_set: pki.trust_set.clone(),
+            previous_trust: None,
+            checkin_url: url,
+            key: Arc::new(leaf_key),
+            key_protection: KeyProtection::Software,
+            hardware_handle: None,
+            pending_key: None,
+            daily_code_secret: None,
+        };
+        let store = IdentityStore::new(&dir, Box::new(machine));
+        store.save(&identity, &leaf_pkcs8).unwrap();
+        let config = super::super::CommsConfig {
+            data_dir: dir.clone(),
+            ..super::super::CommsConfig::default()
+        };
+        let mut ctx =
+            super::super::context(&identity, store, &config, None, None, pki.now).unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        // Even if RepoSync had permissive policy before sync_repo runs, sync_commands
+        // must NOT execute it directly; round() refreshes repo.policy to
+        // FileUploadPolicy::from_signed(None) (fail-closed) before handling!
+        let lib = fileid_lib_version().unwrap();
+        ctx.repo = Some(RepoSync::new(
+            Outbox::new(lib),
+            super::super::repo::policy::FileUploadPolicy::default(),
+            Box::new(CountingAccess(Arc::clone(&opens))) as Box<dyn FileAccess>,
+        ));
+
+        let acks = ctx.sync_commands(pki.now).await;
+        assert_eq!(acks.len(), 1);
+        assert_eq!(opens.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.pending_repo_commands.len(), 1);
+
+        assert!(matches!(ctx.round(pki.now).await, Round::Ok { .. }));
+        assert!(ctx.pending_repo_commands.is_empty());
+        assert_eq!(opens.load(Ordering::Acquire), 0);
+        assert!(
+            refused_reasons
+                .lock()
+                .unwrap()
+                .contains(&palisade_proto::comms::repo::RefusalReason::NotAllowed)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

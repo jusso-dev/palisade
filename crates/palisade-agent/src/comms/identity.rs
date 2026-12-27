@@ -26,7 +26,9 @@ use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::key_provider::{DeviceKey, HardwareDeviceKey, HardwareKeyHandle, PersistedKeyMaterial};
+use super::key_provider::{
+    DeviceKey, DeviceKeyProvider, HardwareKeyHandle, PersistedKeyMaterial, PlatformKeyProvider,
+};
 use crate::policy_cache::Protector;
 use crate::tamper::memory::LockedSecret;
 
@@ -77,8 +79,8 @@ pub struct Identity {
     pub key_protection: KeyProtection,
     /// Optional non-secret hardware key handle when `key_protection == Hardware`.
     pub hardware_handle: Option<HardwareKeyHandle>,
-    /// Replacement key sealed before the first renewal request.
-    pub(super) pending_key: Option<Arc<Pkcs8>>,
+    /// Replacement key material sealed before the first renewal request.
+    pub(super) pending_key: Option<Arc<PersistedKeyMaterial>>,
     /// Per-device 256-bit offline daily-code secret (#222 Mechanism C), if
     /// provisioned at enrolment. Never printed in `Debug`.
     pub daily_code_secret: Option<Zeroizing<[u8; 32]>>,
@@ -146,6 +148,8 @@ struct Stored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_key: Option<Base64<4096>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_hardware_handle: Option<HardwareKeyHandle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     daily_code_secret: Option<Base64<32>>,
 }
 
@@ -188,21 +192,37 @@ impl IdentityStore {
     ///
     /// A file that cannot be read, unsealed or parsed.
     pub fn load(&self) -> io::Result<Option<Identity>> {
+        self.load_with_provider(&PlatformKeyProvider::default())
+    }
+
+    /// Loads the identity using `provider` to open any hardware-backed key.
+    ///
+    /// # Errors
+    ///
+    /// A file that cannot be read, unsealed, parsed, or whose hardware key
+    /// cannot be opened.
+    pub fn load_with_provider(
+        &self,
+        provider: &dyn DeviceKeyProvider,
+    ) -> io::Result<Option<Identity>> {
         if let Some(binding) = &self.binding
             && !binding.may_load()?
         {
             return Ok(None);
         }
-        self.read_credential()
+        self.read_credential(provider)
     }
 
     /// Run the clone gate before reading a device key or sending a request.
     /// The template and machines with an unreadable GUID stay offline.
-    pub(super) fn prepare_enrol(&self) -> io::Result<Option<Identity>> {
+    pub(super) fn prepare_enrol_with_provider(
+        &self,
+        provider: &dyn DeviceKeyProvider,
+    ) -> io::Result<Option<Identity>> {
         if let Some(binding) = &self.binding {
             binding.prepare(&self.path)?;
         }
-        self.read_credential()
+        self.read_credential(provider)
     }
 
     pub(super) fn finish_enrol(&self) -> io::Result<()> {
@@ -224,7 +244,7 @@ impl IdentityStore {
         self
     }
 
-    fn read_credential(&self) -> io::Result<Option<Identity>> {
+    fn read_credential(&self, provider: &dyn DeviceKeyProvider) -> io::Result<Option<Identity>> {
         let sealed = match std::fs::metadata(&self.path) {
             Ok(m) if m.len() > MAX_IDENTITY => {
                 return Err(invalid("the identity file is too large"));
@@ -245,9 +265,10 @@ impl IdentityStore {
             Option<HardwareKeyHandle>,
         ) = match (stored.hardware_handle, stored.key) {
             (Some(handle), _) => {
-                let hw = HardwareDeviceKey::open(handle.clone())
+                let hw = provider
+                    .load(&PersistedKeyMaterial::Hardware(handle.clone()))
                     .map_err(|e| invalid(&format!("hardware device key: {e}")))?;
-                (Arc::new(hw), KeyProtection::Hardware, Some(handle))
+                (hw, KeyProtection::Hardware, Some(handle))
             }
             (None, Some(pkcs8_bytes)) => {
                 let leaf = LeafKey::from_pkcs8(&Pkcs8::new(pkcs8_bytes.into_bytes()))
@@ -257,6 +278,13 @@ impl IdentityStore {
             (None, None) => {
                 return Err(invalid("the identity file holds no device key material"));
             }
+        };
+        let pending_key = match (stored.pending_hardware_handle, stored.pending_key) {
+            (Some(handle), _) => Some(Arc::new(PersistedKeyMaterial::Hardware(handle))),
+            (None, Some(k)) => Some(Arc::new(PersistedKeyMaterial::Software(Pkcs8::new(
+                k.into_bytes(),
+            )))),
+            (None, None) => None,
         };
         let daily_code_secret = stored
             .daily_code_secret
@@ -283,9 +311,7 @@ impl IdentityStore {
             key,
             key_protection,
             hardware_handle,
-            pending_key: stored
-                .pending_key
-                .map(|k| Arc::new(Pkcs8::new(k.into_bytes()))),
+            pending_key,
             daily_code_secret,
         }))
     }
@@ -325,6 +351,11 @@ impl IdentityStore {
                 (None, KeyProtection::Hardware, Some(handle.clone()))
             }
         };
+        let (pending_key, pending_hardware_handle) = match identity.pending_key.as_deref() {
+            Some(PersistedKeyMaterial::Software(k)) => (Some(b64(k.expose())?), None),
+            Some(PersistedKeyMaterial::Hardware(h)) => (None, Some(h.clone())),
+            None => (None, None),
+        };
         let stored = Stored {
             version: 1,
             device: identity.device,
@@ -344,11 +375,8 @@ impl IdentityStore {
             key,
             key_protection,
             hardware_handle,
-            pending_key: identity
-                .pending_key
-                .as_ref()
-                .map(|k| b64(k.expose()))
-                .transpose()?,
+            pending_key,
+            pending_hardware_handle,
             daily_code_secret: identity
                 .daily_code_secret
                 .as_ref()
@@ -391,34 +419,58 @@ impl IdentityStore {
         serde_json::from_slice(&plain).map_err(|_| invalid("the identity file is malformed"))
     }
 
-    pub(super) fn stage_renewal(&self, pkcs8: &Pkcs8) -> io::Result<()> {
+    pub(super) fn stage_renewal(&self, material: &PersistedKeyMaterial) -> io::Result<()> {
         let mut stored = self.read_stored()?;
-        stored.pending_key = Some(
-            Base64::new(pkcs8.expose().to_vec())
-                .map_err(|_| invalid("the replacement key is too large"))?,
-        );
+        match material {
+            PersistedKeyMaterial::Software(pkcs8) => {
+                stored.pending_key = Some(
+                    Base64::new(pkcs8.expose().to_vec())
+                        .map_err(|_| invalid("the replacement key is too large"))?,
+                );
+                stored.pending_hardware_handle = None;
+            }
+            PersistedKeyMaterial::Hardware(handle) => {
+                stored.pending_key = None;
+                stored.pending_hardware_handle = Some(handle.clone());
+            }
+        }
         self.write_stored(&stored)
     }
 
     /// Atomically updates the stored certificate chain and rotated device key
-    /// after a successful certificate renewal (`POST /v1/renew`, #223, #224).
+    /// material (software or hardware TPM 2.0) after a successful certificate
+    /// renewal (`POST /v1/renew`, #223, #224).
     ///
     /// # Errors
     ///
     /// As [`Self::load`] and [`Self::save`].
-    pub fn update_certificate(&self, chain: &[Vec<u8>], pkcs8: &Pkcs8) -> io::Result<()> {
+    pub fn update_certificate(
+        &self,
+        chain: &[Vec<u8>],
+        material: &PersistedKeyMaterial,
+    ) -> io::Result<()> {
         let mut stored = self.read_stored()?;
         stored.pending_key = None;
+        stored.pending_hardware_handle = None;
         stored.chain = chain
             .iter()
             .map(|c| Base64::new(c.clone()).map_err(|_| invalid("a certificate is too large")))
             .collect::<io::Result<_>>()?;
-        stored.key = Some(
-            Base64::new(pkcs8.expose().to_vec())
-                .map_err(|_| invalid("the device key is too large"))?,
-        );
-        stored.key_protection = KeyProtection::Software;
-        stored.hardware_handle = None;
+        match material {
+            PersistedKeyMaterial::Software(pkcs8) => {
+                stored.key = Some(
+                    Base64::new(pkcs8.expose().to_vec())
+                        .map_err(|_| invalid("the device key is too large"))?,
+                );
+                stored.key_protection = KeyProtection::Software;
+                stored.hardware_handle = None;
+            }
+            PersistedKeyMaterial::Hardware(handle) => {
+                stored.key = None;
+                stored.key_protection = KeyProtection::Hardware;
+                stored.hardware_handle = Some(handle.clone());
+            }
+        }
         self.write_stored(&stored)
     }
 
@@ -519,6 +571,78 @@ pub(crate) mod tests {
         let other = IdentityStore::new(&d, Box::new(MemoryProtector::new().unwrap()));
         other.save(&identity(Arc::new(key)), &pkcs8).unwrap();
         assert!(store.load().is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn hardware_renewal_staging_and_certificate_update_preserve_hardware_protection() {
+        use super::super::key_provider::tests::MockHardwareKeyProvider;
+
+        let d = dir("hw-renew");
+        let store = IdentityStore {
+            path: d.join(IDENTITY_FILE),
+            protector: Arc::new(MemoryProtector::new().unwrap()),
+            binding: None,
+        };
+        let provider = MockHardwareKeyProvider::default();
+        let gen1 = provider.generate("palisade-hw-gen1").unwrap();
+        let gen2 = provider.generate("palisade-hw-gen2").unwrap();
+        let id = Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap();
+        let hw_identity = Identity {
+            device: HostId(id),
+            enrolled_at_secs: Some(1_700_000_000),
+            clone_policy: None,
+            tenant: TenantId(id),
+            group: id,
+            chain: vec![vec![1, 2, 3]],
+            root_key: gen1.key.public_key().spki_der().to_vec(),
+            trust_set: vec![9],
+            previous_trust: None,
+            checkin_url: "https://localhost:8444".to_owned(),
+            key: Arc::clone(&gen1.key),
+            key_protection: KeyProtection::Hardware,
+            hardware_handle: gen1.material.hardware_handle().cloned(),
+            pending_key: None,
+            daily_code_secret: None,
+        };
+        store.save_material(&hw_identity, &gen1.material).unwrap();
+
+        // Stage hardware renewal key and verify reload preserves both active and pending hardware handles.
+        store.stage_renewal(&gen2.material).unwrap();
+        let staged = store.load_with_provider(&provider).unwrap().unwrap();
+        assert_eq!(staged.key_protection, KeyProtection::Hardware);
+        assert_eq!(
+            staged.hardware_handle.as_ref().map(|h| h.key_name.as_str()),
+            Some("palisade-hw-gen1")
+        );
+        assert_eq!(
+            staged
+                .pending_key
+                .as_deref()
+                .and_then(PersistedKeyMaterial::hardware_handle)
+                .map(|h| h.key_name.as_str()),
+            Some("palisade-hw-gen2")
+        );
+
+        // Commit renewed certificate with hardware material: must stay Hardware, never downgrade to Software.
+        store
+            .update_certificate(&[vec![4, 5, 6]], &gen2.material)
+            .unwrap();
+        let renewed = store.load_with_provider(&provider).unwrap().unwrap();
+        assert_eq!(renewed.key_protection, KeyProtection::Hardware);
+        assert_eq!(renewed.chain, vec![vec![4, 5, 6]]);
+        assert_eq!(
+            renewed
+                .hardware_handle
+                .as_ref()
+                .map(|h| h.key_name.as_str()),
+            Some("palisade-hw-gen2")
+        );
+        assert!(renewed.pending_key.is_none());
+        assert_eq!(
+            renewed.key.public_key().spki_der(),
+            gen2.key.public_key().spki_der()
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

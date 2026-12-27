@@ -143,8 +143,8 @@ fn now() -> Timestamp {
     })
 }
 
-fn data_dir() -> Option<PathBuf> {
-    crate::comms::data_dir(|k| std::env::var(k).ok()).ok()
+fn data_dir() -> Result<PathBuf, String> {
+    crate::comms::data_dir(|k| std::env::var(k).ok())
 }
 
 /// Read-only stop-authorisation tracker for `PalisadeWatchdog`.
@@ -167,7 +167,7 @@ struct StopAuthorizer {
 
 impl StopAuthorizer {
     fn new() -> Self {
-        let ignored_initial_nonce = data_dir().and_then(|dir| {
+        let ignored_initial_nonce = data_dir().ok().and_then(|dir| {
             let store = StateStore::in_dir(&dir, Box::new(Dpapi)).ok()?;
             store
                 .load()
@@ -182,8 +182,15 @@ impl StopAuthorizer {
 
     /// Re-reads `tamper.state` (read-only) after `UNLOCK_CONTROL` arrives.
     fn on_unlock_signal(&mut self) {
-        let Some(dir) = data_dir() else {
-            return;
+        let dir = match data_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "watchdog cannot resolve the agent data directory on unlock signal"
+                );
+                return;
+            }
         };
         let Ok(store) = StateStore::in_dir(&dir, Box::new(Dpapi)) else {
             return;
@@ -229,6 +236,7 @@ impl StopAuthorizer {
         let current = now();
         if let Some(cached) = &mut self.session {
             let state = data_dir()
+                .ok()
                 .and_then(|dir| StateStore::in_dir(&dir, Box::new(Dpapi)).ok())
                 .and_then(|store| store.load().ok());
             // Only after the state is read: see `still_authorises`.
@@ -239,9 +247,15 @@ impl StopAuthorizer {
             }
             self.session = None;
         }
-        let Some(dir) = data_dir() else {
-            // No data directory configured: unenrolled.
-            return true;
+        let dir = match data_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "watchdog cannot resolve the agent data directory; stop stays locked"
+                );
+                return false;
+            }
         };
         if let Ok(store) = StateStore::in_dir(&dir, Box::new(Dpapi))
             && let Ok(state) = store.load()
@@ -308,7 +322,7 @@ pub fn run_console() -> ExitCode {
                 _ = tokio::signal::ctrl_c() => break,
                 () = tokio::time::sleep(delay) => {
                     let authorized = auth.is_authorized();
-                    let fresh = data_dir().and_then(|d| check_health_freshness(&d, now()));
+                    let fresh = data_dir().ok().and_then(|d| check_health_freshness(&d, now()));
                     delay = match engine.tick(&ctl, authorized, fresh) {
                         WatchdogAction::RestartFailed { next_backoff, .. } => next_backoff,
                         _ => DEFAULT_POLL_INTERVAL,
@@ -447,7 +461,7 @@ fn run_loop(
                             0,
                         );
                     });
-                    let fresh = data_dir().and_then(|d| check_health_freshness(&d, now()));
+                    let fresh = data_dir().ok().and_then(|d| check_health_freshness(&d, now()));
                     delay = match engine.tick(&ctl, allowed, fresh) {
                         WatchdogAction::RestartFailed { next_backoff, .. } => next_backoff,
                         _ => DEFAULT_POLL_INTERVAL,
