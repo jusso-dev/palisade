@@ -69,6 +69,8 @@ pub const MAX_STORED_ROWS_PER_QUERY: usize = 50_000;
 pub const MAX_QUERIES_PER_TENANT: usize = 500;
 /// The most saved queries per tenant (built-in ones not counted).
 pub const MAX_SAVED_PER_TENANT: usize = 200;
+/// The most active enrolment secrets a tenant may keep at once.
+pub const MAX_ENROLL_SECRETS_PER_TENANT: usize = 32;
 /// The most logger records kept in memory across tenants.
 pub const MAX_LOG_RECORDS: usize = 1024;
 /// Remote API calls allowed per node per minute.
@@ -257,6 +259,15 @@ pub struct OsqueryLogRecord {
     pub received_at_unix_secs: i64,
 }
 
+/// Failure registering a tenant osquery enrolment secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnrollSecretError {
+    /// The secret hash is already registered (by this or another tenant).
+    AlreadyRegistered,
+    /// The tenant already holds [`MAX_ENROLL_SECRETS_PER_TENANT`] secrets.
+    LimitReached,
+}
+
 /// Tenant-scoped state of the osquery companion (#370).
 #[derive(Debug)]
 pub struct OsqueryStore {
@@ -320,10 +331,78 @@ impl OsqueryStore {
         Arc::clone(&self.imports.read().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// Registers an enrolment secret for `tenant_id` (storing only its SHA-256),
+    /// returning its SHA-256 hex identifier.
+    ///
+    /// Refuses duplicate hashes across all tenants so one tenant cannot overwrite
+    /// another tenant's secret mapping, and enforces
+    /// [`MAX_ENROLL_SECRETS_PER_TENANT`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnrollSecretError::AlreadyRegistered`] when the secret is
+    /// already registered or [`EnrollSecretError::LimitReached`] when
+    /// `tenant_id` already has [`MAX_ENROLL_SECRETS_PER_TENANT`] secrets.
+    pub fn try_register_enroll_secret(
+        &self,
+        tenant_id: &str,
+        secret: &str,
+    ) -> Result<String, EnrollSecretError> {
+        let hash = sha256_hex(secret.trim().as_bytes());
+        let mut guard = lock_tracked(&self.enroll_secrets);
+        if guard.contains_key(&hash) {
+            return Err(EnrollSecretError::AlreadyRegistered);
+        }
+        if guard
+            .values()
+            .filter(|tid| tid.as_str() == tenant_id)
+            .count()
+            >= MAX_ENROLL_SECRETS_PER_TENANT
+        {
+            return Err(EnrollSecretError::LimitReached);
+        }
+        guard.insert(hash.clone(), tenant_id.to_owned());
+        Ok(hash)
+    }
+
     /// Registers an enrolment secret for `tenant_id` (storing only its SHA-256).
+    ///
+    /// Ignores duplicate or per-tenant-cap conflicts; prefer
+    /// [`Self::try_register_enroll_secret`] when handling conflicts explicitly.
     pub fn register_enroll_secret(&self, tenant_id: &str, secret: &str) {
+        let _ = self.try_register_enroll_secret(tenant_id, secret);
+    }
+
+    /// Revokes an enrolment secret for `tenant_id` by its plaintext value.
+    /// Returns `false` when unknown or owned by another tenant.
+    pub fn revoke_enroll_secret(&self, tenant_id: &str, secret: &str) -> bool {
+        let hash = sha256_hex(secret.trim().as_bytes());
+        self.revoke_enroll_secret_by_hash(tenant_id, &hash)
+    }
+
+    /// Revokes an enrolment secret for `tenant_id` by its SHA-256 hex identifier.
+    /// Returns `false` when unknown or owned by another tenant.
+    pub fn revoke_enroll_secret_by_hash(&self, tenant_id: &str, secret_hash: &str) -> bool {
+        let key = secret_hash.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        let mut guard = lock_tracked(&self.enroll_secrets);
+        if guard.get(&key).is_some_and(|tid| tid == tenant_id) {
+            guard.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of active enrolment secrets registered for `tenant_id`.
+    #[must_use]
+    pub fn enroll_secret_count(&self, tenant_id: &str) -> usize {
         lock_tracked(&self.enroll_secrets)
-            .insert(sha256_hex(secret.as_bytes()), tenant_id.to_owned());
+            .values()
+            .filter(|tid| tid.as_str() == tenant_id)
+            .count()
     }
 
     /// Enrolled nodes of `tenant_id`, revoked ones included, by host name.
@@ -510,7 +589,11 @@ pub fn routes() -> Router<MgmtState> {
         )
         .route(
             "/api/v1/osquery/enroll-secrets",
-            post(register_enroll_secret),
+            post(register_enroll_secret).delete(revoke_enroll_secret),
+        )
+        .route(
+            "/api/v1/osquery/enroll-secrets/{id}",
+            axum::routing::delete(revoke_enroll_secret_by_id),
         )
         .route(
             "/api/v1/osquery/saved-queries",
@@ -715,7 +798,16 @@ async fn osquery_enroll(
 
     let node_id = {
         let mut nodes = lock_tracked(&state.osquery.nodes);
-        // Re-enrolment of the same hardware keeps its node ID and retires the old key.
+        // Revoked hardware must stay revoked; never let the static enroll secret
+        // reset `revoked: false`.
+        if nodes.values().any(|n| {
+            n.tenant_id == tenant_id
+                && n.hardware_uuid.eq_ignore_ascii_case(&hardware_uuid)
+                && n.revoked
+        }) {
+            return node_invalid(StatusCode::FORBIDDEN);
+        }
+        // Re-enrolment of the same active hardware keeps its node ID and retires the old key.
         let previous = nodes
             .iter()
             .find(|(_, n)| {
@@ -1055,17 +1147,42 @@ async fn register_enroll_secret(
         Err(r) => return *r,
     };
     let secret = input.secret.trim();
-    if secret.chars().count() < 16 || secret.chars().count() > wire::MAX_ENROLL_SECRET_CHARS {
+    if secret.chars().count() < 16
+        || secret.chars().count() > wire::MAX_ENROLL_SECRET_CHARS
+        || secret.chars().any(char::is_control)
+    {
         return problem_resp(
             StatusCode::BAD_REQUEST,
             "validation",
             "Validation failed",
-            "osquery enrolment secret must be 16 to 1024 characters",
+            "osquery enrolment secret must be 16 to 1024 characters with no control characters",
         );
     }
-    state
+    let hash = match state
         .osquery
-        .register_enroll_secret(&principal.acting_tenant, secret);
+        .try_register_enroll_secret(&principal.acting_tenant, secret)
+    {
+        Ok(h) => h,
+        Err(EnrollSecretError::AlreadyRegistered) => {
+            return problem_resp(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Conflict",
+                "osquery enrolment secret is already registered",
+            );
+        }
+        Err(EnrollSecretError::LimitReached) => {
+            return problem_resp(
+                StatusCode::CONFLICT,
+                "limit-reached",
+                "Limit reached",
+                format!(
+                    "a tenant may keep at most {MAX_ENROLL_SECRETS_PER_TENANT} osquery enrolment secrets"
+                ),
+            );
+        }
+    };
+    let fingerprint: String = hash.chars().take(12).collect();
     if let Err(r) = audit_action_required(
         &state,
         &principal,
@@ -1078,19 +1195,132 @@ async fn register_enroll_secret(
         &principal.acting_tenant,
         "osquery_enroll_secret",
         None,
-        Some(json!({ "registered": true })),
+        Some(json!({ "registered": true, "fingerprint": fingerprint })),
         None,
         None,
     )
     .await
     {
+        let _ = state
+            .osquery
+            .revoke_enroll_secret_by_hash(&principal.acting_tenant, &hash);
         return *r;
     }
     (
         StatusCode::CREATED,
-        axum::Json(json!({ "registered": true })),
+        axum::Json(json!({ "id": hash, "registered": true })),
     )
         .into_response()
+}
+
+async fn finish_revoke_enroll_secret(
+    state: &MgmtState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    hash: String,
+) -> Response {
+    let fingerprint: String = hash.chars().take(12).collect();
+    if let Err(r) = audit_action_required(
+        state,
+        principal,
+        headers,
+        "osquery.enroll_secret_revoked",
+        AuditCategory::System,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "osquery",
+        &principal.acting_tenant,
+        "osquery_enroll_secret",
+        None,
+        Some(json!({ "revoked": true, "fingerprint": fingerprint })),
+        None,
+        None,
+    )
+    .await
+    {
+        lock_tracked(&state.osquery.enroll_secrets)
+            .entry(hash)
+            .or_insert_with(|| principal.acting_tenant.clone());
+        return *r;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn revoke_enroll_secret(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm_access("osquery.manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let input: RegisterEnrollSecretInput = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let secret = input.secret.trim();
+    if secret.is_empty() {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "osquery enrolment secret must not be empty",
+        );
+    }
+    let hash = sha256_hex(secret.as_bytes());
+    if !state
+        .osquery
+        .revoke_enroll_secret_by_hash(&principal.acting_tenant, &hash)
+    {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "osquery enrolment secret not found",
+        );
+    }
+    finish_revoke_enroll_secret(&state, &principal, &headers, hash).await
+}
+
+async fn revoke_enroll_secret_by_id(
+    State(state): State<MgmtState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm_access("osquery.manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let hash = id.trim().to_ascii_lowercase();
+    if !state
+        .osquery
+        .revoke_enroll_secret_by_hash(&principal.acting_tenant, &hash)
+    {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "osquery enrolment secret not found",
+        );
+    }
+    finish_revoke_enroll_secret(&state, &principal, &headers, hash).await
 }
 
 async fn list_saved_queries(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
