@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use super::model::{CatalogueItem, Viewer};
 use super::store::{InstallResult, NewRequest, Settings, StoreError, render_alternatives_variable};
 use crate::mgmt::MgmtState;
-use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
+use crate::mgmt::audit::{ActorKind, AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::auth::Principal;
 use crate::mgmt::routes::{
     RouteAccess, audit_action_required, authorize_request, decode_json_body, parse_query_map,
@@ -154,6 +154,15 @@ fn store_err(e: &StoreError) -> Response {
         ),
         StoreError::Conflict(m) => {
             problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", m.clone())
+        }
+        StoreError::InvalidGrant(m) => problem_resp(
+            StatusCode::FORBIDDEN,
+            "invalid-install-grant",
+            "Invalid install grant",
+            m.clone(),
+        ),
+        StoreError::Forbidden(m) => {
+            problem_resp(StatusCode::FORBIDDEN, "forbidden", "Forbidden", m.clone())
         }
         StoreError::Key(_) => problem_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -632,6 +641,28 @@ async fn alternatives(
     }))
 }
 
+/// Whether `principal` may report installs or uninstalls for another user's
+/// `viewer.user_id` (catalogue administrators and authenticated endpoint
+/// agents).
+fn can_override_viewer_user(principal: &Principal) -> bool {
+    principal.permissions.contains("catalogue.manage") || principal.actor_kind == ActorKind::Agent
+}
+
+/// Ensures `viewer.user_id` matches `principal.id` unless the caller holds an
+/// explicit admin or endpoint agent override.
+fn enforce_viewer_user(principal: &Principal, viewer: &Viewer) -> Result<bool, Box<Response>> {
+    let allow_override = can_override_viewer_user(principal);
+    if !allow_override && viewer.user_id != principal.id {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "viewer-mismatch",
+            "Forbidden",
+            "caller may only act for their own user_id",
+        )));
+    }
+    Ok(allow_override)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstallBody {
@@ -644,12 +675,17 @@ struct InstallBody {
 async fn install(State(state): State<MgmtState>, headers: HeaderMap, bytes: Bytes) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let b = body!(InstallBody, bytes);
+    let allow_override = match enforce_viewer_user(&p, &b.viewer) {
+        Ok(allow) => allow,
+        Err(r) => return *r,
+    };
     let now = state.now_secs();
-    match state.self_service.request_install(
+    match state.self_service.request_install_with_override(
         &p.acting_tenant,
         &b.item_id,
         b.version.as_deref(),
         &b.viewer,
+        allow_override,
         now,
     ) {
         Ok(d) => ok(to_value(&d)),
@@ -660,6 +696,7 @@ async fn install(State(state): State<MgmtState>, headers: HeaderMap, bytes: Byte
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResultBody {
+    grant_token: String,
     item_id: String,
     version: String,
     viewer: Viewer,
@@ -673,10 +710,14 @@ async fn install_result(
 ) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let b = body!(ResultBody, bytes);
+    if let Err(r) = enforce_viewer_user(&p, &b.viewer) {
+        return *r;
+    }
     let now = state.now_secs();
     let tamper = matches!(b.result, InstallResult::HashMismatch { .. });
     match state.self_service.record_result(
         &p.acting_tenant,
+        &b.grant_token,
         &b.item_id,
         &b.version,
         &b.viewer,
@@ -712,11 +753,18 @@ struct UninstallBody {
 async fn uninstall(State(state): State<MgmtState>, headers: HeaderMap, bytes: Bytes) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let b = body!(UninstallBody, bytes);
+    let allow_override = match enforce_viewer_user(&p, &b.viewer) {
+        Ok(allow) => allow,
+        Err(r) => return *r,
+    };
     let now = state.now_secs();
-    match state
-        .self_service
-        .record_uninstall(&p.acting_tenant, &b.item_id, &b.viewer, now)
-    {
+    match state.self_service.record_uninstall_with_override(
+        &p.acting_tenant,
+        &b.item_id,
+        &b.viewer,
+        allow_override,
+        now,
+    ) {
         Ok(()) => ok(json!({ "recorded": true })),
         Err(e) => store_err(&e),
     }

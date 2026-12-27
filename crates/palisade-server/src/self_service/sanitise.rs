@@ -436,6 +436,115 @@ fn safe_link_target(target: &str) -> bool {
     lower.starts_with("mailto:") || (lower.starts_with('#') && !lower.contains(':'))
 }
 
+/// Whether an optional Markdown link title is a simple single-line quoted
+/// title safe to preserve alongside an allowlisted target.
+fn safe_link_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.contains('\n') || t.contains('\r') || t.contains("](") {
+        return false;
+    }
+    if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return !inner.contains('"');
+    }
+    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return !inner.contains('\'');
+    }
+    false
+}
+
+/// Finds the byte offset of the closing `)` for a CommonMark §6.3 inline link
+/// body `after` (immediately following `](`), handling balanced parentheses,
+/// backslash escapes, single non-blank-line newlines, and quoted titles.
+fn find_link_end(after: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut escaped = false;
+    let mut line_blank = false;
+    let mut in_quote: Option<char> = None;
+    let mut after_ws = true;
+    let mut saw_target = false;
+    for (j, c) in after.char_indices() {
+        if escaped {
+            escaped = false;
+            after_ws = false;
+            if c == '\n' {
+                if line_blank {
+                    return None;
+                }
+                line_blank = true;
+                after_ws = true;
+            } else if !matches!(c, ' ' | '\t' | '\r') {
+                line_blank = false;
+            }
+            continue;
+        }
+        if let Some(q) = in_quote {
+            match c {
+                '\\' => {
+                    escaped = true;
+                    line_blank = false;
+                }
+                c if c == q => {
+                    in_quote = None;
+                    line_blank = false;
+                }
+                '\n' => {
+                    if line_blank {
+                        return None;
+                    }
+                    line_blank = true;
+                }
+                ' ' | '\t' | '\r' => {}
+                _ => {
+                    line_blank = false;
+                }
+            }
+            after_ws = false;
+            continue;
+        }
+        match c {
+            '\\' => {
+                escaped = true;
+                line_blank = false;
+                after_ws = false;
+                saw_target = true;
+            }
+            '"' | '\'' if depth == 0 && after_ws && saw_target => {
+                in_quote = Some(c);
+                line_blank = false;
+                after_ws = false;
+            }
+            '(' => {
+                depth += 1;
+                line_blank = false;
+                after_ws = false;
+                saw_target = true;
+            }
+            ')' if depth == 0 => return Some(j),
+            ')' => {
+                depth -= 1;
+                line_blank = false;
+                after_ws = false;
+            }
+            '\n' => {
+                if line_blank {
+                    return None;
+                }
+                line_blank = true;
+                after_ws = true;
+            }
+            ' ' | '\t' | '\r' => {
+                after_ws = true;
+            }
+            _ => {
+                line_blank = false;
+                after_ws = false;
+                saw_target = true;
+            }
+        }
+    }
+    None
+}
+
 /// Rewrites unsafe `](target)` link and image targets to `#`, and drops
 /// unsafe reference definitions (`[id]: target`).
 fn neutralise_links(input: &str) -> String {
@@ -444,36 +553,20 @@ fn neutralise_links(input: &str) -> String {
     while let Some(i) = rest.find("](") {
         out.push_str(rest.get(..i + 2).unwrap_or_default());
         let after = rest.get(i + 2..).unwrap_or_default();
-        // The target runs to the matching `)`, allowing one level of
-        // balanced parentheses as CommonMark does.
-        let mut depth = 0_usize;
-        let mut end = None;
-        for (j, c) in after.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' if depth == 0 => {
-                    end = Some(j);
-                    break;
-                }
-                ')' => depth -= 1,
-                '\n' => break,
-                _ => {}
-            }
-        }
-        let Some(end) = end else {
+        let Some(end) = find_link_end(after) else {
             rest = after;
             continue;
         };
         let inner = after.get(..end).unwrap_or_default();
         // A title may follow the target: `(url "title")`.
         let (target, title) = match inner.trim_start().split_once(char::is_whitespace) {
-            Some((t, title)) => (t, Some(title)),
+            Some((t, title)) => (t, Some(title.trim())),
             None => (inner.trim(), None),
         };
         let target = target.trim_start_matches('<').trim_end_matches('>');
         if safe_link_target(target) {
             out.push_str(target);
-            if let Some(title) = title {
+            if let Some(title) = title.filter(|t| safe_link_title(t)) {
                 out.push(' ');
                 out.push_str(title);
             }

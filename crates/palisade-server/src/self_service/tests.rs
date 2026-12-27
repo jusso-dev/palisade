@@ -13,15 +13,15 @@ use palisade_proto::events::TenantId;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::licence::{Assignee, KeyVault, SeatLedger, SeatOutcome, redact_key};
+use super::licence::{Assignee, KeyError, KeyVault, SeatLedger, SeatOutcome, redact_key};
 use super::model::{
     Arch, CatalogueItem, DetectionRule, Icon, InstallSource, LicenceKeyInput, OsFamily,
     TrustMethod, Viewer, Visibility, check_https_url,
 };
 use super::sanitise::{sanitise_markdown, sanitise_svg};
 use super::store::{
-    BlockMatch, BlockRule, InstallDecision, InstallResult, LogKind, NO_LICENCES_MESSAGE,
-    NewRequest, RequestStatus, SelfServiceStore, Settings, StoreError,
+    BlockMatch, BlockRule, INSTALL_GRANT_TTL_SECS, InstallDecision, InstallResult, LogKind,
+    NO_LICENCES_MESSAGE, NewRequest, RequestStatus, SelfServiceStore, Settings, StoreError,
     render_alternatives_variable,
 };
 use crate::mgmt::MgmtState;
@@ -445,8 +445,22 @@ fn versions_stay_installable_until_retired() {
     v2.notify_installed_on_update = true;
     let who = viewer("dev-1", "alice");
     // Install 1.0.0 first so the update notifies the device.
-    s.record_result(T, "tool", "1.0.0", &who, &InstallResult::Success, 1)
-        .unwrap();
+    let InstallDecision::Granted(g) = s
+        .request_install(T, "tool", Some("1.0.0"), &who, 1)
+        .unwrap()
+    else {
+        panic!("expected install grant for 1.0.0");
+    };
+    s.record_result(
+        T,
+        &g.grant_token,
+        "tool",
+        "1.0.0",
+        &who,
+        &InstallResult::Success,
+        1,
+    )
+    .unwrap();
     let (_, notify) = s.publish(T, v2, "admin", 3).unwrap();
     assert_eq!(notify, vec!["dev-1".to_owned()]);
 
@@ -768,9 +782,19 @@ fn licence_keys_are_sealed_bound_and_redacted() {
     assert!(!listed.contains("ABCD"));
     assert!(!exported.contains("ABCD"));
     let who = viewer("d1", "u1");
-    s.request_install(T, "keyed", None, &who, 2).unwrap();
+    let InstallDecision::Granted(g) = s.request_install(T, "keyed", None, &who, 2).unwrap() else {
+        panic!("expected install grant");
+    };
     let shown = s
-        .record_result(T, "keyed", "1.0.0", &who, &InstallResult::Success, 3)
+        .record_result(
+            T,
+            &g.grant_token,
+            "keyed",
+            "1.0.0",
+            &who,
+            &InstallResult::Success,
+            3,
+        )
         .unwrap();
     assert_eq!(shown.unwrap().as_str(), "ABCD-EFGH-IJKL-MNOP");
     assert_eq!(
@@ -798,9 +822,12 @@ fn hash_mismatch_is_logged_as_tamper_and_releases_the_seat() {
     it.licence = Some(serde_json::from_value(json!({ "count": 1 })).unwrap());
     s.publish(T, it, "admin", 1).unwrap();
     let who = viewer("d1", "u1");
-    s.request_install(T, "t", None, &who, 2).unwrap();
+    let InstallDecision::Granted(g) = s.request_install(T, "t", None, &who, 2).unwrap() else {
+        panic!("expected install grant");
+    };
     s.record_result(
         T,
+        &g.grant_token,
         "t",
         "1.0.0",
         &who,
@@ -913,7 +940,7 @@ fn app(state: &MgmtState) -> Router {
     crate::http::apply_stack(crate::mgmt::routes::router(state.clone()), &settings)
 }
 
-fn token(state: &MgmtState, scopes: &[&str]) -> String {
+fn token_with_id(state: &MgmtState, scopes: &[&str]) -> (String, String) {
     let issued = state
         .api_tokens
         .issue(
@@ -928,7 +955,14 @@ fn token(state: &MgmtState, scopes: &[&str]) -> String {
             state.clock.now(),
         )
         .unwrap();
-    format!("Bearer {}", issued.token.expose())
+    (
+        issued.summary.id,
+        format!("Bearer {}", issued.token.expose()),
+    )
+}
+
+fn token(state: &MgmtState, scopes: &[&str]) -> String {
+    token_with_id(state, scopes).1
 }
 
 async fn call(
@@ -970,7 +1004,8 @@ async fn http_publish_browse_install_and_logs() {
             "catalogue.licence.view_key",
         ],
     );
-    let user = token(&state, &["catalogue.install"]);
+    let (alice_id, user) = token_with_id(&state, &["catalogue.install"]);
+    let (bob_id, bob_auth) = token_with_id(&state, &["catalogue.install"]);
 
     let mut body = serde_json::to_value(item("pdf", "Productivity")).unwrap();
     body["licence"] = json!({ "count": 1, "key": "KEY-1234-5678-9999" });
@@ -999,7 +1034,7 @@ async fn http_publish_browse_install_and_logs() {
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(v["missing_permission"], "catalogue.manage");
 
-    let who = serde_json::to_value(viewer("dev-1", "alice")).unwrap();
+    let who = serde_json::to_value(viewer("dev-1", &alice_id)).unwrap();
     let (st, v) = call(
         &app,
         "POST",
@@ -1022,13 +1057,15 @@ async fn http_publish_browse_install_and_logs() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["outcome"], "granted");
     assert_eq!(v["scope"]["process_tree_only"], true);
+    let grant_token = v["grant_token"].as_str().unwrap().to_owned();
+    assert!(!grant_token.is_empty());
 
-    let bob = serde_json::to_value(viewer("dev-2", "bob")).unwrap();
+    let bob = serde_json::to_value(viewer("dev-2", &bob_id)).unwrap();
     let (_, v) = call(
         &app,
         "POST",
         "/api/v1/self-service/install",
-        &user,
+        &bob_auth,
         Some(json!({ "item_id": "pdf", "viewer": bob })),
     )
     .await;
@@ -1041,12 +1078,13 @@ async fn http_publish_browse_install_and_logs() {
         "/api/v1/self-service/install/result",
         &user,
         Some(json!({
+            "grant_token": grant_token,
             "item_id": "pdf", "version": "1.0.0", "viewer": who,
             "result": { "status": "hash_mismatch", "actual_sha256": SHA_B },
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["tamper_alert"], true);
 
     let (st, v) = call(
@@ -1136,4 +1174,736 @@ async fn http_publish_browse_install_and_logs() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert!(v["detail"].as_str().unwrap().contains("b1"));
+}
+
+// ----- security regression tests -------------------------------------------
+
+#[test]
+fn markdown_sanitiser_neutralises_commonmark_newline_and_nested_links() {
+    let payloads = [
+        "[click](\njavascript:alert(1))",
+        "[click](\r\njavascript:alert(1))",
+        "[click]( \n  \t JaVaScRiPt:alert(2)\n)",
+        "[click](\njavascript:alert(3) \"Docs\")",
+        "[click](javascript:alert(1) \"(\")",
+        "[click](\njavascript:alert(1) \"(\")",
+        "[click](javascript:alert(1) '(')",
+        "[click](\njavascript:alert(1) '(')",
+        "[click](javascript:alert(1) \"a\\\"(\")",
+        "[click](javascript:alert(1) \"a\n(\")",
+        "[click](javascript:alert(1) \"a)b\")",
+        "[click](\nvbscript:msgbox(1))",
+        "[click](\ndata:text/html,evil)",
+        "[esc](javascript:alert\\(4\\))",
+        "[nested](https://example.test [evil](javascript:alert(5)))",
+        "[unclosed](\n\n[evil](javascript:alert(6))",
+        "[ref]:\njavascript:alert(7)",
+    ];
+    for payload in payloads {
+        let out = sanitise_markdown(payload);
+        let lower = out.to_ascii_lowercase();
+        if payload.starts_with("[ref]:") {
+            assert!(!lower.contains("[ref]:"), "ref def survived: {out}");
+        } else {
+            assert!(
+                !lower.contains("javascript:")
+                    && !lower.contains("vbscript:")
+                    && !lower.contains("data:"),
+                "dangerous link survived for {payload:?}: {out:?}"
+            );
+        }
+    }
+
+    assert_eq!(
+        sanitise_markdown("[click](\njavascript:alert(1))"),
+        "[click](#)"
+    );
+    assert_eq!(
+        sanitise_markdown("[click](\r\njavascript:alert(1))"),
+        "[click](#)"
+    );
+    assert_eq!(
+        sanitise_markdown("[click](javascript:alert(1) \"(\")"),
+        "[click](#)"
+    );
+    assert_eq!(
+        sanitise_markdown("[click](\njavascript:alert(1) '(')"),
+        "[click](#)"
+    );
+    assert_eq!(
+        sanitise_markdown("[safe](\nhttps://example.test/docs \"Docs\")"),
+        "[safe](https://example.test/docs \"Docs\")"
+    );
+    assert_eq!(
+        sanitise_markdown("[safe](https://example.test/docs \"Docs (v2)\")"),
+        "[safe](https://example.test/docs \"Docs (v2)\")"
+    );
+}
+
+#[test]
+fn install_grant_required_single_use_bound_and_expiring() {
+    let s = SelfServiceStore::default();
+    let mut gated = item("gated", "Utilities");
+    gated.requires_approval = true;
+    gated.licence = Some(
+        serde_json::from_value(json!({
+            "count": 2,
+            "key": "GATED-SECRET-KEY-1111",
+            "show_key_after_install": true,
+        }))
+        .unwrap(),
+    );
+    s.publish(T, gated, "admin", 1).unwrap();
+
+    let mut keyed = item("keyed", "Design");
+    keyed.licence = Some(
+        serde_json::from_value(json!({
+            "count": 2,
+            "key": "KEYED-SECRET-KEY-2222",
+            "show_key_after_install": true,
+        }))
+        .unwrap(),
+    );
+    s.publish(T, keyed, "admin", 1).unwrap();
+
+    let alice = viewer("dev-1", "alice");
+    let bob = viewer("dev-2", "bob");
+
+    // Direct / unapproved record_result without a valid grant is rejected.
+    assert!(matches!(
+        s.record_result(T, "", "gated", "1.0.0", &alice, &InstallResult::Success, 2),
+        Err(StoreError::InvalidGrant(_))
+    ));
+    assert!(matches!(
+        s.record_result(
+            T,
+            "forged-token",
+            "gated",
+            "1.0.0",
+            &alice,
+            &InstallResult::Success,
+            2,
+        ),
+        Err(StoreError::InvalidGrant(_))
+    ));
+    // Approval-required item creates a request and never issues a grant.
+    assert!(matches!(
+        s.request_install(T, "gated", None, &alice, 2).unwrap(),
+        InstallDecision::ApprovalRequired { .. }
+    ));
+
+    // Obtain a real grant for Alice on dev-1.
+    let InstallDecision::Granted(g) = s.request_install(T, "keyed", None, &alice, 100).unwrap()
+    else {
+        panic!("expected grant");
+    };
+    assert_eq!(g.grant_expires_at, 100 + INSTALL_GRANT_TTL_SECS);
+
+    // Mismatched tenant, item, version, user, or device is rejected without consuming.
+    assert!(matches!(
+        s.record_result(
+            "tenant-b",
+            &g.grant_token,
+            "keyed",
+            "1.0.0",
+            &alice,
+            &InstallResult::Success,
+            101,
+        ),
+        Err(StoreError::InvalidGrant(_))
+    ));
+    assert!(matches!(
+        s.record_result(
+            T,
+            &g.grant_token,
+            "gated",
+            "1.0.0",
+            &alice,
+            &InstallResult::Success,
+            101,
+        ),
+        Err(StoreError::InvalidGrant(_))
+    ));
+    assert!(matches!(
+        s.record_result(
+            T,
+            &g.grant_token,
+            "keyed",
+            "2.0.0",
+            &alice,
+            &InstallResult::Success,
+            101,
+        ),
+        Err(StoreError::InvalidGrant(_))
+    ));
+    assert!(matches!(
+        s.record_result(
+            T,
+            &g.grant_token,
+            "keyed",
+            "1.0.0",
+            &bob,
+            &InstallResult::Success,
+            101,
+        ),
+        Err(StoreError::InvalidGrant(_))
+    ));
+    assert!(matches!(
+        s.record_result(
+            T,
+            &g.grant_token,
+            "keyed",
+            "1.0.0",
+            &viewer("dev-other", "alice"),
+            &InstallResult::Success,
+            101,
+        ),
+        Err(StoreError::InvalidGrant(_))
+    ));
+
+    // Valid grant works once and returns the licence key.
+    let key = s
+        .record_result(
+            T,
+            &g.grant_token,
+            "keyed",
+            "1.0.0",
+            &alice,
+            &InstallResult::Success,
+            102,
+        )
+        .unwrap();
+    assert_eq!(key.unwrap().as_str(), "KEYED-SECRET-KEY-2222");
+
+    // Replaying the consumed grant token is rejected.
+    assert!(matches!(
+        s.record_result(
+            T,
+            &g.grant_token,
+            "keyed",
+            "1.0.0",
+            &alice,
+            &InstallResult::Success,
+            103,
+        ),
+        Err(StoreError::InvalidGrant(_))
+    ));
+
+    // Expired grant is rejected.
+    let InstallDecision::Granted(exp) = s.request_install(T, "keyed", None, &bob, 200).unwrap()
+    else {
+        panic!("expected grant");
+    };
+    assert!(matches!(
+        s.record_result(
+            T,
+            &exp.grant_token,
+            "keyed",
+            "1.0.0",
+            &bob,
+            &InstallResult::Success,
+            200 + INSTALL_GRANT_TTL_SECS,
+        ),
+        Err(StoreError::InvalidGrant(_))
+    ));
+}
+
+#[test]
+fn licence_key_blocked_when_disabled_retired_invisible_or_seat_reclaimed() {
+    let s = SelfServiceStore::default();
+    let make_keyed = |id: &str| {
+        let mut it = item(id, "Design");
+        it.licence = Some(
+            serde_json::from_value(json!({
+                "count": 2,
+                "key": format!("SECRET-{id}-9999"),
+                "show_key_after_install": true,
+            }))
+            .unwrap(),
+        );
+        it
+    };
+    for id in ["dis", "ret", "inv", "rec"] {
+        s.publish(T, make_keyed(id), "admin", 1).unwrap();
+    }
+    let alice = viewer("dev-1", "alice");
+
+    // 1. Disabled before /install/result.
+    let InstallDecision::Granted(g) = s.request_install(T, "dis", None, &alice, 10).unwrap() else {
+        panic!("expected grant");
+    };
+    s.set_enabled(T, "dis", false, "admin", 11).unwrap();
+    assert!(
+        s.record_result(
+            T,
+            &g.grant_token,
+            "dis",
+            "1.0.0",
+            &alice,
+            &InstallResult::Success,
+            12,
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // 2. Retired before /install/result.
+    let InstallDecision::Granted(g) = s.request_install(T, "ret", None, &alice, 10).unwrap() else {
+        panic!("expected grant");
+    };
+    s.retire(T, "ret", "1.0.0", "admin", 11).unwrap();
+    assert!(
+        s.record_result(
+            T,
+            &g.grant_token,
+            "ret",
+            "1.0.0",
+            &alice,
+            &InstallResult::Success,
+            12,
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // 3. Viewer no longer in admitted visibility group.
+    let InstallDecision::Granted(g) = s.request_install(T, "inv", None, &alice, 10).unwrap() else {
+        panic!("expected grant");
+    };
+    let mut non_staff = alice.clone();
+    non_staff.user_groups = vec!["guests".to_owned()];
+    assert!(
+        s.record_result(
+            T,
+            &g.grant_token,
+            "inv",
+            "1.0.0",
+            &non_staff,
+            &InstallResult::Success,
+            12,
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // 4. Seat reclaimed before /install/result.
+    let InstallDecision::Granted(g) = s.request_install(T, "rec", None, &alice, 10).unwrap() else {
+        panic!("expected grant");
+    };
+    let reclaimed = s.reclaim(T, "rec", Some(1), "admin", 2 * 86_400).unwrap();
+    assert_eq!(reclaimed.len(), 1);
+    assert!(
+        s.record_result(
+            T,
+            &g.grant_token,
+            "rec",
+            "1.0.0",
+            &alice,
+            &InstallResult::Success,
+            20,
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    assert!(
+        !s.logs(T, 0, 100)
+            .iter()
+            .any(|e| e.kind == LogKind::LicenceKeyViewed),
+        "no licence key view may be logged when key release is blocked"
+    );
+}
+
+#[test]
+fn key_vault_persists_across_store_restart_and_migrates_missing_part() {
+    // KeyVault never serialises outside tracked storage.
+    let v = KeyVault::random().unwrap();
+    assert!(serde_json::to_string(&v).is_err());
+
+    // Store A seals a licence key and exports all tracked parts.
+    let a = SelfServiceStore::default();
+    let mut it = item("persisted", "Design");
+    it.licence = Some(
+        serde_json::from_value(json!({
+            "count": 2,
+            "key": "PERSIST-KEY-1234-5678",
+            "show_key_after_install": true,
+        }))
+        .unwrap(),
+    );
+    a.publish(T, it.clone(), "admin", 1).unwrap();
+
+    let vault_part = a
+        .parts()
+        .into_iter()
+        .find(|p| p.kind == "self_service_vault_key")
+        .unwrap();
+    assert!(
+        !vault_part.readable,
+        "vault key part must always be encrypted at rest"
+    );
+
+    // Reload all parts into a brand-new store B (simulating restart).
+    let b = SelfServiceStore::default();
+    for part in a.parts() {
+        let rows: Vec<_> = part
+            .objects
+            .export()
+            .unwrap()
+            .1
+            .into_iter()
+            .map(|r| (r.key, Some(r.body)))
+            .collect();
+        let target = b.parts().into_iter().find(|p| p.kind == part.kind).unwrap();
+        target.objects.replace(rows).unwrap();
+    }
+    assert_eq!(
+        b.view_key(T, "persisted", "admin", 2).unwrap().as_str(),
+        "PERSIST-KEY-1234-5678"
+    );
+    let alice = viewer("dev-1", "alice");
+    let InstallDecision::Granted(g) = b.request_install(T, "persisted", None, &alice, 3).unwrap()
+    else {
+        panic!("expected grant");
+    };
+    let shown = b
+        .record_result(
+            T,
+            &g.grant_token,
+            "persisted",
+            "1.0.0",
+            &alice,
+            &InstallResult::Success,
+            4,
+        )
+        .unwrap();
+    assert_eq!(shown.unwrap().as_str(), "PERSIST-KEY-1234-5678");
+
+    // Backward-compatible startup: existing DB has no vault-key part yet.
+    let c = SelfServiceStore::default();
+    {
+        let p = c
+            .parts()
+            .into_iter()
+            .find(|p| p.kind == "self_service_vault_key")
+            .unwrap();
+        p.objects.replace(Vec::new()).unwrap();
+        assert_eq!(p.objects.changes(), 0);
+    }
+    // First write with a key lazily creates and marks the vault key dirty.
+    c.publish(T, it, "admin", 10).unwrap();
+    let vault_changes = c
+        .parts()
+        .into_iter()
+        .find(|p| p.kind == "self_service_vault_key")
+        .unwrap()
+        .objects
+        .changes();
+    assert!(vault_changes > 0, "lazy vault key creation must mark dirty");
+    let d = SelfServiceStore::default();
+    for part in c.parts() {
+        let rows: Vec<_> = part
+            .objects
+            .export()
+            .unwrap()
+            .1
+            .into_iter()
+            .map(|r| (r.key, Some(r.body)))
+            .collect();
+        let target = d.parts().into_iter().find(|p| p.kind == part.kind).unwrap();
+        target.objects.replace(rows).unwrap();
+    }
+    assert_eq!(
+        d.view_key(T, "persisted", "admin", 11).unwrap().as_str(),
+        "PERSIST-KEY-1234-5678"
+    );
+
+    // Explicit `SelfServiceStore::new(None)` still refuses items with keys.
+    let no_vault = SelfServiceStore::new(None);
+    let mut keyed = item("nope", "Design");
+    keyed.licence = Some(serde_json::from_value(json!({ "key": "NO-VAULT-KEY" })).unwrap());
+    assert!(matches!(
+        no_vault.publish(T, keyed, "admin", 1),
+        Err(StoreError::Key(KeyError::Crypto))
+    ));
+}
+
+#[tokio::test]
+async fn http_install_result_and_uninstall_enforce_grants_and_user_binding() {
+    let state = MgmtState::for_tests();
+    let app = app(&state);
+    let admin = token(
+        &state,
+        &["catalogue.view", "catalogue.manage", "catalogue.install"],
+    );
+    let (alice_id, alice_auth) = token_with_id(&state, &["catalogue.install"]);
+    let (bob_id, bob_auth) = token_with_id(&state, &["catalogue.install"]);
+
+    let mut gated = serde_json::to_value(item("gated", "Utilities")).unwrap();
+    gated["requires_approval"] = json!(true);
+    gated["licence"] = json!({
+        "count": 1,
+        "key": "GATED-KEY-9999-8888",
+        "show_key_after_install": true,
+    });
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/items",
+        &admin,
+        Some(gated),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    let mut per_dev = serde_json::to_value(item("per-dev", "Design")).unwrap();
+    per_dev["licence"] = json!({
+        "count": 1,
+        "assignment": "per_device",
+        "key": "DEV-KEY-1111-2222",
+        "show_key_after_install": true,
+    });
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/items",
+        &admin,
+        Some(per_dev),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    let mut per_user = serde_json::to_value(item("per-user", "Design")).unwrap();
+    per_user["licence"] = json!({
+        "count": 1,
+        "assignment": "per_user",
+        "key": "USER-KEY-3333-4444",
+        "show_key_after_install": true,
+    });
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/items",
+        &admin,
+        Some(per_user),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    let alice_viewer = serde_json::to_value(viewer("dev-alice", &alice_id)).unwrap();
+    let bob_viewer = serde_json::to_value(viewer("dev-bob", &bob_id)).unwrap();
+    let bob_spoofed_dev = serde_json::to_value(viewer("dev-alice", &bob_id)).unwrap();
+
+    // 1. Direct /install/result without grant_token is rejected (400).
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/install/result",
+        &alice_auth,
+        Some(json!({
+            "item_id": "gated",
+            "version": "1.0.0",
+            "viewer": alice_viewer,
+            "result": { "status": "success" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(!v.to_string().contains("GATED-KEY"));
+
+    // 2. Forged grant_token against unapproved item is rejected (403).
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/install/result",
+        &alice_auth,
+        Some(json!({
+            "grant_token": "not-a-valid-grant",
+            "item_id": "gated",
+            "version": "1.0.0",
+            "viewer": alice_viewer,
+            "result": { "status": "success" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert!(!v.to_string().contains("GATED-KEY"));
+
+    // 3. Alice requests installs for both per-dev and per-user items.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/install",
+        &alice_auth,
+        Some(json!({ "item_id": "per-dev", "viewer": alice_viewer })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let dev_grant = v["grant_token"].as_str().unwrap().to_owned();
+
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/install",
+        &alice_auth,
+        Some(json!({ "item_id": "per-user", "viewer": alice_viewer })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let user_grant = v["grant_token"].as_str().unwrap().to_owned();
+
+    // 4. Bob cannot report Failure for Alice (cross-user viewer_id rejected).
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/install/result",
+        &bob_auth,
+        Some(json!({
+            "grant_token": user_grant,
+            "item_id": "per-user",
+            "version": "1.0.0",
+            "viewer": alice_viewer,
+            "result": { "status": "failure", "reason": "spoofed" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+    // 5. Bob cannot use Alice's grant_token under Bob's own user_id either.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/install/result",
+        &bob_auth,
+        Some(json!({
+            "grant_token": user_grant,
+            "item_id": "per-user",
+            "version": "1.0.0",
+            "viewer": bob_viewer,
+            "result": { "status": "failure", "reason": "stolen token" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+    // 6. Bob cannot uninstall Alice's per-user seat by spoofing viewer.user_id.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/uninstall",
+        &bob_auth,
+        Some(json!({ "item_id": "per-user", "viewer": alice_viewer })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+    // 7. Bob cannot uninstall Alice's per-device seat by spoofing device_id.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/uninstall",
+        &bob_auth,
+        Some(json!({ "item_id": "per-dev", "viewer": bob_spoofed_dev })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+    // Verify both of Alice's seats are still intact.
+    for id in ["per-dev", "per-user"] {
+        let (st, v) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/self-service/items/{id}/seats"),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["used"], 1, "seat for {id} must still be held");
+    }
+
+    // 8. Alice redeems her per-user grant once and receives the licence key.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/install/result",
+        &alice_auth,
+        Some(json!({
+            "grant_token": user_grant,
+            "item_id": "per-user",
+            "version": "1.0.0",
+            "viewer": alice_viewer,
+            "result": { "status": "success" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["licence_key"], "USER-KEY-3333-4444");
+
+    // 9. Replaying the same grant_token is rejected.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/install/result",
+        &alice_auth,
+        Some(json!({
+            "grant_token": user_grant,
+            "item_id": "per-user",
+            "version": "1.0.0",
+            "viewer": alice_viewer,
+            "result": { "status": "success" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert!(!v.to_string().contains("USER-KEY"));
+
+    // 10. Disabling per-dev blocks returning its licence key on Success.
+    let (st, _) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/items/per-dev/enabled",
+        &admin,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/install/result",
+        &alice_auth,
+        Some(json!({
+            "grant_token": dev_grant,
+            "item_id": "per-dev",
+            "version": "1.0.0",
+            "viewer": alice_viewer,
+            "result": { "status": "success" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["licence_key"], Value::Null);
+    assert!(!v.to_string().contains("DEV-KEY"));
+
+    // 11. Admin with `catalogue.manage` override can uninstall on Alice's behalf.
+    let (st, v) = call(
+        &app,
+        "POST",
+        "/api/v1/self-service/uninstall",
+        &admin,
+        Some(json!({ "item_id": "per-user", "viewer": alice_viewer })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = call(
+        &app,
+        "GET",
+        "/api/v1/self-service/items/per-user/seats",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["used"], 0);
 }
