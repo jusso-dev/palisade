@@ -1061,10 +1061,14 @@ impl MgmtState {
                 continue;
             }
             self.resume_background_work().await;
-            if ticks.is_multiple_of(EXPIRY_TICKS)
-                && let Err(e) = self.expire_files().await
-            {
-                tracing::warn!(error = %e, "old files were not deleted; retrying");
+            if ticks.is_multiple_of(EXPIRY_TICKS) {
+                let pruned_sessions = self.auth.prune_expired_sessions(self.now_secs());
+                if pruned_sessions > 0 {
+                    tracing::debug!(pruned_sessions, "pruned expired console sessions");
+                }
+                if let Err(e) = self.expire_files().await {
+                    tracing::warn!(error = %e, "old files were not deleted; retrying");
+                }
             }
             ticks = ticks.wrapping_add(1);
         }

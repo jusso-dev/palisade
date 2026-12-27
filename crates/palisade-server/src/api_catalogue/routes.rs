@@ -1006,6 +1006,7 @@ async fn get_settings_section(
         .get_settings_bundle(&principal.acting_tenant);
     if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
         bundle.retention.events_days = tenant.settings.retention_days_events;
+        bundle.retention.audit_days = tenant.settings.retention_days_audit;
     }
     let settings = match section.as_str() {
         "smtp" => to_json(&bundle.smtp),
@@ -1062,6 +1063,51 @@ async fn put_settings_section(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
+    // Validate and persist tenant-backed retention fields BEFORE mutating
+    // `api_catalogue` so a rejected tenant update never leaves the two stores
+    // out of sync, and keep both `events_days` and `audit_days` aligned.
+    let prior_tenant_retention = if section == "retention" {
+        let parsed: super::RetentionSettings = match serde_json::from_value(payload.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("invalid retention settings: {e}"),
+                );
+            }
+        };
+        if let Err(e) = super::validate_retention(&parsed) {
+            return map_error(e);
+        }
+        if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
+            let prev = (
+                tenant.settings.retention_days_events,
+                tenant.settings.retention_days_audit,
+            );
+            let mut settings = tenant.settings;
+            settings.retention_days_events = parsed.events_days;
+            settings.retention_days_audit = parsed.audit_days;
+            if let Err(e) = state
+                .tenants
+                .update_tenant(&tenant.id, None, Some(settings), None)
+            {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    e.to_string(),
+                );
+            }
+            Some(prev)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let (mut before, after, revision) = match state.api_catalogue.update_settings_section(
         &principal.acting_tenant,
         &section,
@@ -1071,25 +1117,9 @@ async fn put_settings_section(
         Ok(res) => res,
         Err(e) => return map_error(e),
     };
-    // Events are deleted by the tenant's own setting, so there is one answer.
-    if section == "retention"
-        && let Some(days) = after["events_days"].as_u64()
-        && let Some(tenant) = state.tenants.get(&principal.acting_tenant)
-    {
-        before["events_days"] = json!(tenant.settings.retention_days_events);
-        let mut settings = tenant.settings;
-        settings.retention_days_events = u32::try_from(days).unwrap_or(u32::MAX);
-        if let Err(e) = state
-            .tenants
-            .update_tenant(&tenant.id, None, Some(settings), None)
-        {
-            return problem_resp(
-                StatusCode::BAD_REQUEST,
-                "validation",
-                "Validation failed",
-                e.to_string(),
-            );
-        }
+    if let Some((prev_events, prev_audit)) = prior_tenant_retention {
+        before["events_days"] = json!(prev_events);
+        before["audit_days"] = json!(prev_audit);
     }
     if let Err(r) = emit_sensitive_audit(
         &state,
@@ -1482,6 +1512,10 @@ async fn post_exports_bundles(
     };
     let settings = if req.include_settings {
         let mut s = state.api_catalogue.get_settings_bundle(tenant);
+        if let Some(t) = state.tenants.get(tenant) {
+            s.retention.events_days = t.settings.retention_days_events;
+            s.retention.audit_days = t.settings.retention_days_audit;
+        }
         // Never leak credential references in exported bundles.
         s.smtp.secret_ref = None;
         Some(s)

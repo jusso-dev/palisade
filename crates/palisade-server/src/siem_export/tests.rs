@@ -1977,6 +1977,44 @@ async fn destinations_route_lists_metrics() {
     assert_eq!(b["items"][0]["kind"], "http_event_collector");
     assert_eq!(b["items"][0]["sent"], 3);
     assert!(b["items"][0].get("backlog").is_some());
+
+    // Child tenants must not see instance-wide (root) or sibling destinations.
+    let child_id = state.next_id();
+    let child = state
+        .tenants
+        .create_tenant(
+            child_id,
+            Some(state.root_tenant_id.to_string()),
+            crate::mgmt::tenants::TenantKind::Organisation,
+            "child-siem".to_owned(),
+            "Child SIEM".to_owned(),
+            crate::mgmt::tenants::TenantSettings::default(),
+            None,
+        )
+        .unwrap();
+    let m_child = Arc::new(DestinationMetrics::default());
+    m_child.add_sent(7);
+    state.siem_export.register_tenant_destination(
+        &child.id,
+        "child-hec",
+        super::destination::DestinationKind::HttpEventCollector,
+        m_child,
+    );
+    let child_tok = bearer(&state, child_id, &["integration.view"]);
+    let (st, _, body) = call(
+        &app,
+        "GET",
+        "/api/v1/siem/destinations",
+        &child_tok,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cb = js(&body);
+    assert_eq!(cb["total"], 1);
+    assert_eq!(cb["items"][0]["name"], "child-hec");
+    assert_eq!(cb["items"][0]["sent"], 7);
 }
 
 #[test]

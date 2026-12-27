@@ -3,8 +3,19 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Html, bidi_ltr_code, el, render_restricted_markdown};
+use crate::html::{Html, bidi_ltr_code, el, render_restricted_markdown, url_encode};
 use crate::shell::{ConsoleContext, api_form, render_auth_shell, render_badge, render_qr_svg};
+
+/// Configured SSO identity provider button rendered on the sign-in page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SsoProviderButton {
+    /// Identity connection ID (`GET /api/v1/sso/{id}/login`).
+    pub id: String,
+    /// Human-readable provider name shown on the sign-in button.
+    pub label: String,
+    /// Protocol label (`oidc` or `saml`).
+    pub protocol: String,
+}
 
 /// View model for the console sign-in page.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +26,9 @@ pub struct LoginView {
     pub oidc_enabled: bool,
     /// Whether SAML 2.0 SSO is configured.
     pub saml_enabled: bool,
+    /// Enabled SSO identity connections linking to `/api/v1/sso/{id}/login`.
+    #[serde(default)]
+    pub sso_providers: Vec<SsoProviderButton>,
     /// Optional generic authentication error message (never reveals user existence).
     pub error_message: Option<String>,
     /// Whether the user must also supply a 6-digit TOTP code on this form.
@@ -160,25 +174,35 @@ pub fn render_login_page(ctx: &ConsoleContext, view: &LoginView) -> Html {
         card = card.elem(form);
     }
 
-    if view.oidc_enabled || view.saml_enabled {
+    if !view.sso_providers.is_empty() {
         let mut sso_group = el("div").class("btn-group");
-        if view.oidc_enabled {
+        for provider in &view.sso_providers {
+            let label = if provider.label.trim().is_empty() {
+                if provider.protocol.eq_ignore_ascii_case("saml") {
+                    ctx.t("auth-sso-saml")
+                } else {
+                    ctx.t("auth-sso-oidc")
+                }
+            } else {
+                format!("Sign in with {}", provider.label)
+            };
             sso_group = sso_group.elem(
                 el("a")
                     .class("btn")
-                    .attr("href", "/api/v1/auth/oidc/start")
-                    .text(&ctx.t("auth-sso-oidc")),
-            );
-        }
-        if view.saml_enabled {
-            sso_group = sso_group.elem(
-                el("a")
-                    .class("btn")
-                    .attr("href", "/api/v1/auth/saml/start")
-                    .text(&ctx.t("auth-sso-saml")),
+                    .attr(
+                        "href",
+                        &format!("/api/v1/sso/{}/login", url_encode(&provider.id)),
+                    )
+                    .text(&label),
             );
         }
         card = card.elem(sso_group);
+    } else if view.oidc_enabled || view.saml_enabled {
+        card = card.elem(
+            el("p")
+                .class("hint")
+                .text("Single sign-on is enabled; contact your administrator for your identity provider sign-in link."),
+        );
     }
 
     render_auth_shell(ctx, "Sign In", card.build())

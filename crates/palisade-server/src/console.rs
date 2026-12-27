@@ -35,7 +35,7 @@ use palisade_console::pages::computers::{
 use palisade_console::pages::dashboard::{DashboardView, RankedCount, render_dashboard_page};
 use palisade_console::pages::events::{EventsSearchView, ExecutionEventRow, render_events_page};
 use palisade_console::pages::files::render_files_list_page;
-use palisade_console::pages::login::{LoginView, render_login_page};
+use palisade_console::pages::login::{LoginView, SsoProviderButton, render_login_page};
 use palisade_console::pages::osquery::{
     LiveQueryRow, NodeResultView, OsqueryNodeRow, OsqueryView, QueryResultView, SavedQueryRow,
     TargetOption, render_osquery_page,
@@ -68,11 +68,13 @@ use crate::mgmt::audit::{
     ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
 };
 use crate::mgmt::auth::{
-    CSRF_COOKIE_NAME, CSRF_HEADER_NAME, Principal, SESSION_COOKIE_NAME, clear_cookie, ct_eq,
-    extract_cookie_from_headers, format_csrf_cookie, format_session_cookie, random_token_256,
+    AuthError, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, Principal, SESSION_COOKIE_NAME, clear_cookie,
+    ct_eq, extract_cookie_from_headers, format_csrf_cookie, format_session_cookie,
+    random_token_256,
 };
 use crate::mgmt::deploy::DeploymentState;
 use crate::mgmt::groups::{EnforcementMode, ManagedComputer};
+use crate::mgmt::identity::ConnectionKind;
 use crate::mgmt::m2_controls::{
     MaintenanceWindowRecord, OverrideCodeGrantRecord, OverrideCodeStatus,
 };
@@ -83,6 +85,7 @@ use crate::mgmt::routes::{
     parse_query_map, problem_resp, request_id_from_headers, resolve_client_ip_middleware,
     resolve_principal, user_agent_from_headers,
 };
+use crate::mgmt::tenants::check_ip_access;
 
 mod pages;
 mod reports;
@@ -527,6 +530,31 @@ async fn console_root(State(state): State<MgmtState>, headers: HeaderMap) -> Res
     }
 }
 
+fn login_sso_providers(state: &MgmtState, tenant_id: &str) -> (bool, bool, Vec<SsoProviderButton>) {
+    let mut providers: Vec<SsoProviderButton> = state
+        .identity
+        .list_connections(tenant_id)
+        .into_iter()
+        .filter(|c| c.enabled)
+        .filter_map(|c| {
+            let protocol = match c.kind {
+                ConnectionKind::Oidc(_) => "oidc",
+                ConnectionKind::Saml(_) => "saml",
+                ConnectionKind::Ldap(_) | ConnectionKind::Scim(_) => return None,
+            };
+            Some(SsoProviderButton {
+                id: c.id,
+                label: c.name,
+                protocol: protocol.to_owned(),
+            })
+        })
+        .collect();
+    providers.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+    let oidc_enabled = providers.iter().any(|p| p.protocol == "oidc");
+    let saml_enabled = providers.iter().any(|p| p.protocol == "saml");
+    (oidc_enabled, saml_enabled, providers)
+}
+
 async fn console_login_get(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -542,11 +570,25 @@ async fn console_login_get(
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
     };
+    let root_id = state.root_tenant_id.to_string();
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|k| state.tenants.get(k))
+        .map_or(root_id, |t| t.id);
+    let tenant_settings = state
+        .tenants
+        .get(&tenant_id)
+        .map(|t| t.settings)
+        .unwrap_or_default();
+    let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &tenant_id);
     let ctx = build_unauthenticated_context(&state, csrf_token.clone());
     let view = LoginView {
-        local_login_enabled: true,
-        oidc_enabled: false,
-        saml_enabled: false,
+        local_login_enabled: !tenant_settings.sso_only,
+        oidc_enabled,
+        saml_enabled,
+        sso_providers,
         error_message: None,
         require_totp_field: true,
         next_path: q.get("next").cloned(),
@@ -592,6 +634,38 @@ async fn console_login_post(
         );
     }
 
+    let client_ip = client_ip_from_headers(&headers);
+    let user_agent = user_agent_from_headers(&headers);
+    let now_secs = state.now_secs();
+    let csrf_val = cookie_csrf.unwrap_or("").to_owned();
+
+    if let Err(retry_after_secs) =
+        state
+            .rate_limiter
+            .check_and_record(&client_ip, "auth_login", 60, now_secs)
+    {
+        let root_id = state.root_tenant_id.to_string();
+        let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &root_id);
+        let ctx = build_unauthenticated_context(&state, csrf_val);
+        let view = LoginView {
+            local_login_enabled: true,
+            oidc_enabled,
+            saml_enabled,
+            sso_providers,
+            error_message: Some("Too many sign-in attempts. Please wait and try again.".to_owned()),
+            require_totp_field: true,
+            next_path: form.get("next").cloned(),
+        };
+        let mut res = html_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            render_login_page(&ctx, &view),
+        );
+        if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return res;
+    }
+
     let username = form.get("username").map(String::as_str).unwrap_or("");
     let password = form.get("password").map(String::as_str).unwrap_or("");
     let totp = form
@@ -603,38 +677,57 @@ async fn console_login_post(
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .map_or_else(|| state.root_tenant_id.to_string(), str::to_owned);
-    let tenant_id = state
-        .tenants
-        .get(&tenant_key)
-        .map_or_else(|| state.root_tenant_id.to_string(), |t| t.id);
-    let tenant_settings = state
-        .tenants
-        .get(&tenant_id)
-        .map(|t| t.settings)
-        .unwrap_or_default();
+    let Some(tenant) = state.tenants.get(&tenant_key) else {
+        let root_id = state.root_tenant_id.to_string();
+        let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &root_id);
+        let ctx = build_unauthenticated_context(&state, csrf_val);
+        let view = LoginView {
+            local_login_enabled: true,
+            oidc_enabled,
+            saml_enabled,
+            sso_providers,
+            error_message: Some("Invalid username, password, or verification code.".to_owned()),
+            require_totp_field: true,
+            next_path: form.get("next").cloned(),
+        };
+        return html_response(StatusCode::UNAUTHORIZED, render_login_page(&ctx, &view));
+    };
+    let tenant_id = tenant.id;
+    let tenant_settings = tenant.settings;
+    let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &tenant_id);
+
+    if !check_ip_access(&tenant_settings, &client_ip) {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "ip-restricted",
+            "Forbidden",
+            "source IP is blocked by tenant policy",
+        );
+    }
 
     let session_id = match next_id_or_500(&state) {
         Ok(id) => id,
         Err(r) => return *r,
     };
-    let client_ip = client_ip_from_headers(&headers);
-    let user_agent = user_agent_from_headers(&headers);
-    let now_secs = state.now_secs();
 
-    match state.auth.login_with_policy(
-        &tenant_id,
-        username,
-        password,
-        totp,
-        &client_ip,
-        &user_agent,
-        tenant_settings.sso_only,
-        tenant_settings.mfa_required,
-        tenant_settings.idle_timeout_mins * 60,
-        tenant_settings.absolute_timeout_mins * 60,
-        session_id,
-        now_secs,
-    ) {
+    match state
+        .auth
+        .login_with_policy_async(
+            tenant_id.clone(),
+            username.to_owned(),
+            password.to_owned(),
+            totp.map(str::to_owned),
+            client_ip.clone(),
+            user_agent.clone(),
+            tenant_settings.sso_only,
+            tenant_settings.mfa_required,
+            tenant_settings.idle_timeout_mins * 60,
+            tenant_settings.absolute_timeout_mins * 60,
+            session_id,
+            now_secs,
+        )
+        .await
+    {
         Ok((user, issued)) => {
             let tenant_uuid = tenant_id.parse().unwrap_or(state.root_tenant_id);
             let _ = state
@@ -644,7 +737,7 @@ async fn console_login_post(
                     actor_id: user.id.clone(),
                     actor_kind: ActorKind::User,
                     actor_display: user.display_name.clone(),
-                    auth_method: if totp.is_some() {
+                    auth_method: if issued.summary.auth_method == "password+totp" {
                         AuthMethod::PasswordTotp
                     } else {
                         AuthMethod::Password
@@ -656,7 +749,11 @@ async fn console_login_post(
                     action: "console.login".to_owned(),
                     category: AuditCategory::Auth,
                     outcome: AuditOutcome::Success,
-                    severity: AuditSeverity::Info,
+                    severity: if user.is_break_glass {
+                        AuditSeverity::Critical
+                    } else {
+                        AuditSeverity::Info
+                    },
                     target_type: "session".to_owned(),
                     target_id: issued.summary.id.clone(),
                     target_display: user.username.clone(),
@@ -689,18 +786,88 @@ async fn console_login_post(
             }
             res
         }
-        Err(_) => {
-            let csrf_val = cookie_csrf.unwrap_or("").to_owned();
+        Err(AuthError::LockedOut { retry_after_secs }) => {
             let ctx = build_unauthenticated_context(&state, csrf_val);
             let view = LoginView {
                 local_login_enabled: !tenant_settings.sso_only,
-                oidc_enabled: false,
-                saml_enabled: false,
-                error_message: Some("Invalid username, password, or verification code.".to_owned()),
+                oidc_enabled,
+                saml_enabled,
+                sso_providers,
+                error_message: Some(
+                    "Too many failed sign-in attempts. Please wait and try again.".to_owned(),
+                ),
                 require_totp_field: true,
                 next_path: form.get("next").cloned(),
             };
-            html_response(StatusCode::UNAUTHORIZED, render_login_page(&ctx, &view))
+            let mut res = html_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                render_login_page(&ctx, &view),
+            );
+            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+                res.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            res
+        }
+        Err(err) => {
+            if err == AuthError::InvalidCredentials {
+                let target_user: String = username.chars().take(256).collect();
+                let _ = state
+                    .record_audit(NewAuditRecord {
+                        tenant_id: tenant_id.parse().unwrap_or(state.root_tenant_id),
+                        on_behalf_of_tenant: None,
+                        actor_id: "unknown".to_owned(),
+                        actor_kind: ActorKind::User,
+                        actor_display: target_user.clone(),
+                        auth_method: AuthMethod::Password,
+                        session_id: None,
+                        source_ip: client_ip,
+                        user_agent,
+                        channel: AuditChannel::Console,
+                        action: "console.login.failure".to_owned(),
+                        category: AuditCategory::Auth,
+                        outcome: AuditOutcome::Failed,
+                        severity: AuditSeverity::Warning,
+                        target_type: "session".to_owned(),
+                        target_id: String::new(),
+                        target_display: target_user,
+                        before: None,
+                        after: None,
+                        reason: None,
+                        ticket_ref: None,
+                        request_id: request_id_from_headers(&headers),
+                        correlation_id: None,
+                    })
+                    .await;
+            }
+            let (status, message) = match err {
+                AuthError::SsoOnly => (
+                    StatusCode::FORBIDDEN,
+                    "Local sign-in is disabled for this tenant. Use single sign-on.",
+                ),
+                AuthError::MfaEnrollmentRequired => (
+                    StatusCode::FORBIDDEN,
+                    "Multi-factor authentication enrolment is required for this tenant.",
+                ),
+                AuthError::MfaRequired => (
+                    StatusCode::UNAUTHORIZED,
+                    "Enter your 6-digit verification code or recovery code to sign in.",
+                ),
+                _ => (
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid username, password, or verification code.",
+                ),
+            };
+            let ctx = build_unauthenticated_context(&state, csrf_val);
+            let view = LoginView {
+                local_login_enabled: !tenant_settings.sso_only,
+                oidc_enabled,
+                saml_enabled,
+                sso_providers,
+                error_message: Some(message.to_owned()),
+                require_totp_field: true,
+                next_path: form.get("next").cloned(),
+            };
+            html_response(status, render_login_page(&ctx, &view))
         }
     }
 }
@@ -755,6 +922,23 @@ async fn console_logout_post(
     }
 
     state.auth.revoke_session(&sess.id, now_secs);
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "console.logout",
+        AuditCategory::Auth,
+        AuditOutcome::Success,
+        AuditSeverity::Info,
+        "session",
+        &sess.id,
+        &principal.username,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
     let mut res = Redirect::to("/login").into_response();
     if let Ok(v) = HeaderValue::from_str(&clear_cookie(SESSION_COOKIE_NAME)) {
         res.headers_mut().append(header::SET_COOKIE, v);
@@ -3469,5 +3653,204 @@ mod tests {
         )
         .unwrap();
         assert!(html.contains("osquery advisory evidence"));
+    }
+
+    #[tokio::test]
+    async fn console_login_rejects_unknown_tenant_enforces_ip_audits_and_renders_sso_links() {
+        let state = MgmtState::for_tests();
+        let root_tid = state.root_tenant_id.to_string();
+        let bg_id = state.next_id();
+        state
+            .auth
+            .create_user(
+                bg_id,
+                root_tid.clone(),
+                "breakglass".to_owned(),
+                "bg@palisade.test".to_owned(),
+                "Break Glass".to_owned(),
+                "break-glass-passphrase-14+",
+                true,
+                false,
+            )
+            .unwrap();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: bg_id.to_string(),
+                    role_id: "builtin:super_admin".to_owned(),
+                    scope: RoleScope {
+                        tenant_id: root_tid.clone(),
+                        scope_kind: ScopeKind::TenantAndDescendants,
+                        group_ids: Vec::new(),
+                        policy_ids: Vec::new(),
+                        rule_group_ids: Vec::new(),
+                    },
+                    source: BindingSource::Manual,
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    granted_by: Some("seed".to_owned()),
+                },
+                None,
+            )
+            .unwrap();
+
+        // Register an enabled OIDC provider and verify GET /login links to `/api/v1/sso/{id}/login`.
+        let conn = state
+            .identity
+            .create_connection(
+                state.next_id().to_string(),
+                &root_tid,
+                crate::mgmt::identity::ConnectionSpec {
+                    name: "Corp OIDC".to_owned(),
+                    enabled: true,
+                    jit_provisioning: false,
+                    network_allowlist: Vec::new(),
+                    kind: crate::mgmt::identity::ConnectionKind::Oidc(
+                        crate::mgmt::identity::OidcSettings {
+                            issuer: "https://idp.example.test".to_owned(),
+                            client_id: "palisade".to_owned(),
+                            client_auth: crate::mgmt::identity::OidcClientAuthMethod::None,
+                            client_secret_ref: None,
+                            redirect_uri: "https://console.example.test/api/v1/sso/callback"
+                                .to_owned(),
+                            scopes: vec![
+                                "openid".to_owned(),
+                                "profile".to_owned(),
+                                "email".to_owned(),
+                            ],
+                            groups_claim: "groups".to_owned(),
+                            email_claim: "email".to_owned(),
+                            name_claim: "name".to_owned(),
+                            step_up_acr_values: Vec::new(),
+                        },
+                    ),
+                },
+                state.now_secs(),
+            )
+            .unwrap();
+
+        let app = full_admin_router(state.clone());
+        let login_page = app
+            .clone()
+            .oneshot(Request::get("/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(login_page.status(), StatusCode::OK);
+        let cookies = extract_set_cookies(login_page.headers());
+        let login_csrf = cookies.get(LOGIN_CSRF_COOKIE).unwrap().clone();
+        let login_html = String::from_utf8(
+            to_bytes(login_page.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            login_html.contains(&format!("/api/v1/sso/{}/login", conn.id)),
+            "expected real SSO route in login page"
+        );
+        assert!(!login_html.contains("/api/v1/auth/oidc/start"));
+
+        // Explicit unknown tenant is rejected instead of falling back to root.
+        let unknown_tenant_form = form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf_token", &login_csrf)
+            .append_pair("tenant", "does-not-exist")
+            .append_pair("username", "breakglass")
+            .append_pair("password", "break-glass-passphrase-14+")
+            .finish();
+        let bad_tenant = app
+            .clone()
+            .oneshot(
+                Request::post("/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("{LOGIN_CSRF_COOKIE}={login_csrf}"))
+                    .body(Body::from(unknown_tenant_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_tenant.status(), StatusCode::UNAUTHORIZED);
+
+        // Failed login records `console.login.failure`.
+        let wrong_pw = form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf_token", &login_csrf)
+            .append_pair("username", "breakglass")
+            .append_pair("password", "wrong-passphrase-14+")
+            .finish();
+        let failed = app
+            .clone()
+            .oneshot(
+                Request::post("/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("{LOGIN_CSRF_COOKIE}={login_csrf}"))
+                    .body(Body::from(wrong_pw))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            state
+                .audit
+                .list(&root_tid, None, 100)
+                .iter()
+                .any(|e| e.action == "console.login.failure")
+        );
+
+        // Break-glass login succeeds and is audited with Critical severity; logout is audited too.
+        let (cookie_hdr, csrf) =
+            login_cookie_header(&app, "breakglass", "break-glass-passphrase-14+").await;
+        assert!(state.audit.list(&root_tid, None, 100).iter().any(|e| {
+            e.action == "console.login" && e.severity == AuditSeverity::Critical.as_str()
+        }));
+        let logout_form = form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf_token", &csrf)
+            .finish();
+        let logout_res = app
+            .clone()
+            .oneshot(
+                Request::post("/logout")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .body(Body::from(logout_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status(), StatusCode::SEE_OTHER);
+        assert!(
+            state
+                .audit
+                .list(&root_tid, None, 100)
+                .iter()
+                .any(|e| e.action == "console.logout")
+        );
+
+        // Tenant IP allowlist blocks disallowed client IPs on POST /login.
+        let mut settings = state.tenants.get(&root_tid).unwrap().settings;
+        settings.ip_allowlist = vec!["198.51.100.0/24".to_owned()];
+        state
+            .tenants
+            .update_tenant(&root_tid, None, Some(settings), None)
+            .unwrap();
+        let ok_form = form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf_token", &login_csrf)
+            .append_pair("username", "breakglass")
+            .append_pair("password", "break-glass-passphrase-14+")
+            .finish();
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::post("/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("{LOGIN_CSRF_COOKIE}={login_csrf}"))
+                    .body(Body::from(ok_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
     }
 }

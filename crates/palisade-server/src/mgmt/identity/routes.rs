@@ -1372,9 +1372,15 @@ async fn oidc_callback(
             return sso_fail();
         }
     };
-    // An address the provider says is unverified is never used to identify
-    // or provision a console account.
-    let email = if token.claims.get("email_verified") == Some(&Value::Bool(false)) {
+    // An address the provider marks as unverified (boolean false, string "false",
+    // numeric 0, null, or any non-true value when `email_verified` is present)
+    // is never used to identify or provision a console account.
+    let email_unverified = token.claims.get("email_verified").is_some_and(|v| match v {
+        Value::Bool(b) => !*b,
+        Value::String(s) => !s.trim().eq_ignore_ascii_case("true"),
+        _ => true,
+    });
+    let email = if email_unverified {
         String::new()
     } else {
         oidc::claim_strings(&token.claims, &o.email_claim)
@@ -2054,8 +2060,14 @@ fn scim_auth(state: &MgmtState, headers: &HeaderMap) -> Result<Connection, Box<R
         .connection_for_scim_token(&sha256_hex(token))
         .filter(|c| matches!(c.kind, ConnectionKind::Scim(_)))
         .ok_or_else(unauthorized)?;
-    if state.tenants.get(&c.tenant_id).is_none() {
+    let Some(tenant) = state.tenants.get(&c.tenant_id) else {
         return Err(Box::new(unauthorized()));
+    };
+    if !super::super::tenants::check_ip_access(&tenant.settings, &ip) {
+        return Err(Box::new(scim_status(
+            403,
+            "source IP is blocked by tenant policy",
+        )));
     }
     Ok(c)
 }

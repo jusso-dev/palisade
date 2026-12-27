@@ -63,6 +63,8 @@ pub const DEFAULT_PULL_RATE_PER_MIN: usize = 600;
 /// A registered push destination's metrics.
 #[derive(Clone, Debug)]
 pub struct RegisteredDestination {
+    /// Owning tenant ID, or `None` for an instance-wide (root-tenant) destination.
+    pub tenant_id: Option<String>,
     /// Name.
     pub name: String,
     /// Kind.
@@ -304,9 +306,31 @@ impl SiemExportStore {
         })
     }
 
-    /// Registers a push destination's metrics for the status API.
+    /// Registers an instance-wide (root-tenant) push destination's metrics for
+    /// the status API.
     pub fn register_destination(
         &self,
+        name: &str,
+        kind: DestinationKind,
+        metrics: Arc<DestinationMetrics>,
+    ) {
+        self.register_destination_inner(None, name, kind, metrics);
+    }
+
+    /// Registers a tenant-scoped push destination's metrics for the status API.
+    pub fn register_tenant_destination(
+        &self,
+        tenant_id: &str,
+        name: &str,
+        kind: DestinationKind,
+        metrics: Arc<DestinationMetrics>,
+    ) {
+        self.register_destination_inner(Some(tenant_id.to_owned()), name, kind, metrics);
+    }
+
+    fn register_destination_inner(
+        &self,
+        tenant_id: Option<String>,
         name: &str,
         kind: DestinationKind,
         metrics: Arc<DestinationMetrics>,
@@ -315,8 +339,9 @@ impl SiemExportStore {
             .destinations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.retain(|d| d.name != name);
+        guard.retain(|d| !(d.tenant_id == tenant_id && d.name == name));
         guard.push(RegisteredDestination {
+            tenant_id,
             name: name.to_owned(),
             kind,
             metrics,
@@ -330,6 +355,31 @@ impl SiemExportStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
+            .map(|d| DestinationStatus {
+                name: d.name.clone(),
+                kind: d.kind,
+                metrics: d.metrics.snapshot(),
+            })
+            .collect()
+    }
+
+    /// Registered destinations visible to `tenant_id`. Instance-wide
+    /// destinations (`tenant_id == None`) are exposed only when `is_root` is
+    /// `true` so child tenants cannot inspect instance-level or sibling sinks.
+    #[must_use]
+    pub fn destination_status_for_tenant(
+        &self,
+        tenant_id: &str,
+        is_root: bool,
+    ) -> Vec<DestinationStatus> {
+        self.destinations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|d| match d.tenant_id.as_deref() {
+                Some(owner) => owner == tenant_id,
+                None => is_root,
+            })
             .map(|d| DestinationStatus {
                 name: d.name.clone(),
                 kind: d.kind,

@@ -1242,23 +1242,25 @@ async fn sso_never_claims_a_local_password_account_or_unverified_email() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert!(cookie_value(&hdrs, "__Host-palisade_session").is_none());
 
-    // email_verified=false never identifies or provisions an account.
-    let (binding, q) = start_login(&h, &id, "", None).await;
-    let mut c = std_claims(&q["nonce"], NOW);
-    c["email"] = json!("new@example.test");
-    c["email_verified"] = json!(false);
-    h.fetch.set(
-        &format!("{ISS}/token"),
-        json!({ "id_token": op.id_token(&c) }).to_string(),
-    );
-    let (s, _, _) = callback(&h, &id, &q["state"], &binding).await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
-    assert!(
-        h.state
-            .auth
-            .find_user(&h.tenant(), "new@example.test")
-            .is_none()
-    );
+    // email_verified=false (boolean or string "false") never identifies or provisions an account.
+    for unverified in [json!(false), json!("false"), json!(0)] {
+        let (binding, q) = start_login(&h, &id, "", None).await;
+        let mut c = std_claims(&q["nonce"], NOW);
+        c["email"] = json!("new@example.test");
+        c["email_verified"] = unverified;
+        h.fetch.set(
+            &format!("{ISS}/token"),
+            json!({ "id_token": op.id_token(&c) }).to_string(),
+        );
+        let (s, _, _) = callback(&h, &id, &q["state"], &binding).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(
+            h.state
+                .auth
+                .find_user(&h.tenant(), "new@example.test")
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]
@@ -2004,4 +2006,46 @@ async fn connection_urls_with_fragments_are_rejected() {
         )
         .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
+}
+
+#[tokio::test]
+async fn scim_enforces_tenant_ip_allowlist() {
+    let h = harness();
+    let (s, v) = h
+        .admin(
+            "POST",
+            "/api/v1/identity/connections",
+            Some(json!({ "name": "SCIM IP", "kind": "scim" })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let cid = v["id"].as_str().unwrap().to_owned();
+    let (s, tv) = h
+        .admin(
+            "POST",
+            &format!("/api/v1/identity/connections/{cid}/scim-token"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{tv}");
+    let scim_tok = tv["token"].as_str().unwrap().to_owned();
+
+    // Restrict tenant IP allowlist so default peer (127.0.0.1 / unknown) is denied.
+    let tid = h.tenant();
+    let mut settings = h.state.tenants.get(&tid).unwrap().settings;
+    settings.ip_allowlist = vec!["198.51.100.0/24".to_owned()];
+    h.state
+        .tenants
+        .update_tenant(&tid, None, Some(settings), None)
+        .unwrap();
+
+    let (s, _, body) = h
+        .send(
+            Request::get("/scim/v2/Users")
+                .header(header::AUTHORIZATION, format!("Bearer {scim_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
 }

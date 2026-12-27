@@ -4468,6 +4468,13 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
     let now_secs = state.now_secs();
     let client_ip = client_ip_from_headers(&headers);
     let user_agent = user_agent_from_headers(&headers);
+    if let Err(retry_after_secs) =
+        state
+            .rate_limiter
+            .check_and_record(&client_ip, "auth_login", 60, now_secs)
+    {
+        return locked_out_response(retry_after_secs);
+    }
     let tenant_key = req
         .tenant_id
         .as_deref()
@@ -4500,20 +4507,24 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
         Err(r) => return *r,
     };
 
-    match state.auth.login_with_policy(
-        &tenant.id,
-        &req.username,
-        &req.password,
-        req.totp_code.as_deref(),
-        &client_ip,
-        &user_agent,
-        tenant.settings.sso_only,
-        tenant.settings.mfa_required,
-        idle_secs,
-        abs_secs,
-        sess_id,
-        now_secs,
-    ) {
+    match state
+        .auth
+        .login_with_policy_async(
+            tenant.id.clone(),
+            req.username.clone(),
+            req.password,
+            req.totp_code,
+            client_ip.clone(),
+            user_agent.clone(),
+            tenant.settings.sso_only,
+            tenant.settings.mfa_required,
+            idle_secs,
+            abs_secs,
+            sess_id,
+            now_secs,
+        )
+        .await
+    {
         Ok((user, issued)) => {
             let tenant_uuid = tenant.id.parse::<Uuid7>().unwrap_or(state.root_tenant_id);
             let _ = state
@@ -4750,6 +4761,14 @@ async fn auth_step_up(State(state): State<MgmtState>, headers: HeaderMap, body: 
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let now_secs = state.now_secs();
+    if let Err(retry_after_secs) =
+        state
+            .rate_limiter
+            .check_and_record(&principal.source_ip, "auth_step_up", 30, now_secs)
+    {
+        return locked_out_response(retry_after_secs);
+    }
     let Some(sid) = &principal.session_id else {
         return problem_resp(
             StatusCode::BAD_REQUEST,
@@ -4758,15 +4777,12 @@ async fn auth_step_up(State(state): State<MgmtState>, headers: HeaderMap, body: 
             "step-up applies to interactive console sessions",
         );
     };
-    match state.auth.step_up_session(
-        sid,
-        &req.password,
-        req.totp_code.as_deref(),
-        state.now_secs(),
-    ) {
-        Ok(()) => {
-            axum::Json(json!({ "stepped_up": true, "auth_time": state.now_secs() })).into_response()
-        }
+    match state
+        .auth
+        .step_up_session_async(sid.clone(), req.password, req.totp_code, now_secs)
+        .await
+    {
+        Ok(()) => axum::Json(json!({ "stepped_up": true, "auth_time": now_secs })).into_response(),
         Err(AuthError::LockedOut { retry_after_secs }) => locked_out_response(retry_after_secs),
         Err(e) => problem_resp(
             StatusCode::UNAUTHORIZED,
@@ -5031,16 +5047,20 @@ async fn users_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
     };
     // Break-glass and instance-operator flags cannot be provisioned via the
     // ordinary user-invite endpoint (break-glass accounts are CLI-bootstrapped).
-    match state.auth.create_user(
-        user_id,
-        principal.acting_tenant.clone(),
-        req.username,
-        req.email,
-        req.display_name,
-        &req.password,
-        false,
-        false,
-    ) {
+    match state
+        .auth
+        .create_user_async(
+            user_id,
+            principal.acting_tenant.clone(),
+            req.username,
+            req.email,
+            req.display_name,
+            req.password,
+            false,
+            false,
+        )
+        .await
+    {
         Ok(summary) => {
             audit_action(
                 &state,

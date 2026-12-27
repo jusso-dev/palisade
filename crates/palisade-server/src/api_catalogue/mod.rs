@@ -1710,7 +1710,7 @@ fn validate_password_policy_settings(s: &PasswordPolicySettings) -> Result<(), C
     Ok(())
 }
 
-fn validate_retention(s: &RetentionSettings) -> Result<(), CatalogueError> {
+pub(crate) fn validate_retention(s: &RetentionSettings) -> Result<(), CatalogueError> {
     if s.events_days == 0 || s.audit_days == 0 || s.approvals_days == 0 || s.inventory_days == 0 {
         return Err(CatalogueError::Validation(
             "retention periods must each be at least 1 day".to_owned(),

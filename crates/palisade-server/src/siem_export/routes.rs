@@ -236,7 +236,7 @@ fn json_maybe_gzip(headers: &HeaderMap, body: Vec<u8>) -> Response {
 }
 
 async fn destinations(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authorize_request(
+    let principal = match authorize_request(
         &state,
         &headers,
         &Method::GET,
@@ -245,9 +245,13 @@ async fn destinations(State(state): State<MgmtState>, headers: HeaderMap) -> Res
     )
     .await
     {
-        return *r;
-    }
-    let items = state.siem_export.destination_status();
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let is_root = principal.acting_tenant == state.root_tenant_id.to_string();
+    let items = state
+        .siem_export
+        .destination_status_for_tenant(&principal.acting_tenant, is_root);
     (
         StatusCode::OK,
         axum::Json(json!({ "total": items.len(), "items": items })),

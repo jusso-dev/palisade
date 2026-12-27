@@ -48,6 +48,16 @@ pub const CSRF_HEADER_NAME: &str = "x-palisade-csrf";
 pub const MIN_PASSWORD_LEN: usize = 14;
 /// Maximum password length per #229.
 pub const MAX_PASSWORD_LEN: usize = 128;
+/// Hard byte cap accepted before invoking Argon2id, preventing CPU/memory DoS
+/// from oversized login or step-up payloads.
+pub const MAX_PASSWORD_INPUT_BYTES: usize = 1024;
+/// Grace period after session expiry or revocation before the record is
+/// permanently pruned from the in-memory session maps.
+pub const SESSION_PRUNE_GRACE_SECS: i64 = 3600;
+/// Maximum concurrent Argon2id hashes/verifications allowed per [`AuthStore`].
+const MAX_CONCURRENT_PASSWORD_HASHES: usize = 8;
+/// Session map size threshold that triggers opportunistic expired-session pruning.
+const AUTO_PRUNE_SESSION_THRESHOLD: usize = 1024;
 
 /// Default per-username failure threshold inside [`LOCKOUT_WINDOW_SECS`].
 pub const MAX_USER_FAILURES: usize = 10;
@@ -197,6 +207,9 @@ fn hash_password_with_salt(
     salt: &[u8],
     params: Argon2Params,
 ) -> Result<String, &'static str> {
+    if password.len() > MAX_PASSWORD_INPUT_BYTES {
+        return Err("password exceeds maximum allowed byte length");
+    }
     let a2_params = Params::new(
         params.memory_kib,
         params.iterations,
@@ -257,6 +270,9 @@ fn parse_phc(encoded: &str) -> Option<ParsedPhc> {
 /// Verifies `password` against a PHC-encoded Argon2id hash in constant time.
 #[must_use]
 pub fn verify_password(password: &str, encoded: &str) -> bool {
+    if password.len() > MAX_PASSWORD_INPUT_BYTES {
+        return false;
+    }
     let Some(parsed) = parse_phc(encoded) else {
         return false;
     };
@@ -1023,11 +1039,40 @@ fn verify_any_factor(
     false
 }
 
+fn prune_expired_sessions_locked(guard: &mut AuthInner, now_secs: i64) -> usize {
+    let before = guard.sessions.len();
+    let mut removed_hashes = Vec::new();
+    guard.sessions.retain(|_, s| {
+        let past_revoked = s
+            .revoked_at_secs
+            .is_some_and(|rev| now_secs.saturating_sub(rev) >= SESSION_PRUNE_GRACE_SECS);
+        let past_absolute =
+            now_secs.saturating_sub(s.absolute_expires_secs) >= SESSION_PRUNE_GRACE_SECS;
+        let past_idle = now_secs.saturating_sub(s.idle_expires_secs) >= SESSION_PRUNE_GRACE_SECS;
+        if past_revoked || past_absolute || past_idle {
+            removed_hashes.push(s.token_hash.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for hash in removed_hashes {
+        guard.sessions_by_hash.remove(&hash);
+    }
+    let live_ids: std::collections::BTreeSet<&str> =
+        guard.sessions.keys().map(String::as_str).collect();
+    guard
+        .sessions_by_hash
+        .retain(|_, sid| live_ids.contains(sid.as_str()));
+    before.saturating_sub(guard.sessions.len())
+}
+
 /// Thread-safe authentication, MFA, session, and lockout store.
 #[derive(Debug)]
 pub struct AuthStore {
     params: Argon2Params,
     dummy_hash: String,
+    hash_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     inner: Tracked<AuthInner>,
 }
 
@@ -1065,6 +1110,9 @@ impl AuthStore {
         Self {
             params,
             dummy_hash,
+            hash_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_PASSWORD_HASHES,
+            )),
             inner: Tracked::new(AuthInner {
                 users: BTreeMap::new(),
                 mfa_factors: BTreeMap::new(),
@@ -1439,6 +1487,9 @@ impl AuthStore {
                     u.password_hash = h;
                 }
             }
+            if guard.sessions.len() >= AUTO_PRUNE_SESSION_THRESHOLD {
+                prune_expired_sessions_locked(&mut guard, now_secs);
+            }
             guard.sessions_by_hash.insert(token_hash, record.id.clone());
             guard.sessions.insert(record.id.clone(), record);
             let updated_user = guard.users.get(&user.id).cloned().unwrap_or(user);
@@ -1453,6 +1504,116 @@ impl AuthStore {
                 raw_csrf_token,
             },
         ))
+    }
+
+    /// Async wrapper around [`Self::login_with_policy`] that bounds concurrent
+    /// Argon2id evaluations with an internal semaphore and offloads hashing to
+    /// Tokio's blocking thread pool so login bursts cannot starve async workers
+    /// or exhaust memory.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn login_with_policy_async(
+        self: &std::sync::Arc<Self>,
+        tenant_id: String,
+        username: String,
+        password: String,
+        totp_or_recovery: Option<String>,
+        client_ip: String,
+        user_agent: String,
+        sso_only: bool,
+        mfa_required: bool,
+        idle_timeout_secs: i64,
+        absolute_timeout_secs: i64,
+        session_id: Uuid7,
+        now_secs: i64,
+    ) -> Result<(UserAccount, IssuedSession), AuthError> {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Internal("password verification pool closed"))?;
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.login_with_policy(
+                &tenant_id,
+                &username,
+                &password,
+                totp_or_recovery.as_deref(),
+                &client_ip,
+                &user_agent,
+                sso_only,
+                mfa_required,
+                idle_timeout_secs,
+                absolute_timeout_secs,
+                session_id,
+                now_secs,
+            )
+        })
+        .await
+        .map_err(|_| AuthError::Internal("password verification worker failed"))?
+    }
+
+    /// Async wrapper around [`Self::create_user`] that bounds and offloads
+    /// Argon2id password hashing to Tokio's blocking pool.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_user_async(
+        self: &std::sync::Arc<Self>,
+        id: Uuid7,
+        tenant_id: String,
+        username: String,
+        email: String,
+        display_name: String,
+        password: String,
+        is_break_glass: bool,
+        is_instance_operator: bool,
+    ) -> Result<UserSummary, AuthError> {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Internal("password hashing pool closed"))?;
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.create_user(
+                id,
+                tenant_id,
+                username,
+                email,
+                display_name,
+                &password,
+                is_break_glass,
+                is_instance_operator,
+            )
+        })
+        .await
+        .map_err(|_| AuthError::Internal("password hashing worker failed"))?
+    }
+
+    /// Async wrapper around [`Self::step_up_session`] that bounds and offloads
+    /// Argon2id verification to Tokio's blocking pool.
+    pub async fn step_up_session_async(
+        self: &std::sync::Arc<Self>,
+        session_id: String,
+        password: String,
+        totp_code_opt: Option<String>,
+        now_secs: i64,
+    ) -> Result<(), AuthError> {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Internal("password verification pool closed"))?;
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.step_up_session(&session_id, &password, totp_code_opt.as_deref(), now_secs)
+        })
+        .await
+        .map_err(|_| AuthError::Internal("password verification worker failed"))?
     }
 
     fn record_login_failure(
@@ -1867,6 +2028,9 @@ impl AuthStore {
             revoked_at_secs: None,
         };
         let summary = summarize_session(&record);
+        if guard.sessions.len() >= AUTO_PRUNE_SESSION_THRESHOLD {
+            prune_expired_sessions_locked(&mut guard, now_secs);
+        }
         guard.sessions_by_hash.insert(token_hash, record.id.clone());
         guard.sessions.insert(record.id.clone(), record);
         Ok(IssuedSession {
@@ -1936,6 +2100,14 @@ impl AuthStore {
             .filter(|s| s.user_id == user_id)
             .map(summarize_session)
             .collect()
+    }
+
+    /// Removes sessions that have been expired or revoked for at least
+    /// [`SESSION_PRUNE_GRACE_SECS`] from both `sessions` and `sessions_by_hash`.
+    /// Returns the number of pruned session records.
+    pub fn prune_expired_sessions(&self, now_secs: i64) -> usize {
+        let mut guard = self.lock();
+        prune_expired_sessions_locked(&mut guard, now_secs)
     }
 
     /// Disables accounts inactive for at least `inactive_days` (default 45,
@@ -2485,5 +2657,167 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err2, AuthError::SessionInvalid("session revoked")));
+    }
+
+    #[test]
+    fn oversized_password_rejected_before_argon2id() {
+        let store = AuthStore::with_params(Argon2Params::for_tests());
+        let hash = hash_password("valid-palisade-passphrase-1", Argon2Params::for_tests()).unwrap();
+        let huge = "a".repeat(MAX_PASSWORD_INPUT_BYTES + 1);
+        assert!(!verify_password(&huge, &hash));
+        assert!(hash_password(&huge, Argon2Params::for_tests()).is_err());
+        let err = store
+            .login_with_policy(
+                "t1",
+                "nobody",
+                &huge,
+                None,
+                "198.51.100.22",
+                "ua",
+                false,
+                false,
+                1800,
+                3600,
+                test_uuid(40),
+                1_700_000_000,
+            )
+            .unwrap_err();
+        assert_eq!(err, AuthError::InvalidCredentials);
+    }
+
+    #[test]
+    fn prune_expired_sessions_removes_old_and_keeps_active_and_recent_revoked() {
+        let store = AuthStore::with_params(Argon2Params::for_tests());
+        let user = store
+            .create_user(
+                test_uuid(41),
+                "t1".to_owned(),
+                "pruner".to_owned(),
+                "pruner@example.test".to_owned(),
+                "Pruner".to_owned(),
+                "super-long-prune-passphrase",
+                false,
+                false,
+            )
+            .unwrap();
+        let t0 = 1_700_000_000_i64;
+        let (_, s_expired) = store
+            .login_with_policy(
+                "t1",
+                "pruner",
+                "super-long-prune-passphrase",
+                None,
+                "198.51.100.30",
+                "ua",
+                false,
+                false,
+                600,
+                1200,
+                test_uuid(42),
+                t0,
+            )
+            .unwrap();
+        let (_, s_revoked_recent) = store
+            .login_with_policy(
+                "t1",
+                "pruner",
+                "super-long-prune-passphrase",
+                None,
+                "198.51.100.30",
+                "ua",
+                false,
+                false,
+                10_000,
+                20_000,
+                test_uuid(43),
+                t0 + 4_900,
+            )
+            .unwrap();
+        let (_, s_active) = store
+            .login_with_policy(
+                "t1",
+                "pruner",
+                "super-long-prune-passphrase",
+                None,
+                "198.51.100.30",
+                "ua",
+                false,
+                false,
+                10_000,
+                20_000,
+                test_uuid(44),
+                t0 + 5_000,
+            )
+            .unwrap();
+        assert!(store.revoke_session(&s_revoked_recent.summary.id, t0 + 4_950));
+
+        // At t0 + 5_000, `s_expired` has been expired past SESSION_PRUNE_GRACE_SECS
+        // (600 + 3600 = 4200 <= 5000), while `s_revoked_recent` is still inside grace
+        // and `s_active` is live.
+        let removed = store.prune_expired_sessions(t0 + 5_000);
+        assert_eq!(removed, 1);
+        let remaining = store.list_user_sessions(&user.id);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|s| s.id != s_expired.summary.id));
+        assert!(
+            store
+                .session_tenant_for_token(&s_expired.raw_session_token)
+                .is_none()
+        );
+        assert!(
+            store
+                .session_tenant_for_token(&s_active.raw_session_token)
+                .is_some()
+        );
+
+        // Once grace elapses past revocation too, `s_revoked_recent` is pruned.
+        let removed2 = store.prune_expired_sessions(t0 + 4_950 + SESSION_PRUNE_GRACE_SECS);
+        assert_eq!(removed2, 1);
+        assert_eq!(store.list_user_sessions(&user.id).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn login_with_policy_async_runs_on_blocking_pool() {
+        let store = std::sync::Arc::new(AuthStore::with_params(Argon2Params::for_tests()));
+        let user = store
+            .create_user_async(
+                test_uuid(45),
+                "t1".to_owned(),
+                "async-user".to_owned(),
+                "async@example.test".to_owned(),
+                "Async User".to_owned(),
+                "strong-async-passphrase-14+".to_owned(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let (logged_in, issued) = store
+            .login_with_policy_async(
+                "t1".to_owned(),
+                "async-user".to_owned(),
+                "strong-async-passphrase-14+".to_owned(),
+                None,
+                "198.51.100.31".to_owned(),
+                "ua".to_owned(),
+                false,
+                false,
+                1800,
+                3600,
+                test_uuid(46),
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(logged_in.id, user.id);
+        store
+            .step_up_session_async(
+                issued.summary.id,
+                "strong-async-passphrase-14+".to_owned(),
+                None,
+                1_700_000_120,
+            )
+            .await
+            .unwrap();
     }
 }

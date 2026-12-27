@@ -39,7 +39,7 @@ use palisade_console::pages::files::{
     render_file_detail_page, render_files_list_page, render_publishers_and_apps_page,
 };
 use palisade_console::pages::login::{
-    LoginView, TotpEnrolmentView, render_login_page, render_totp_enrolment_page,
+    LoginView, SsoProviderButton, TotpEnrolmentView, render_login_page, render_totp_enrolment_page,
 };
 use palisade_console::pages::policies::{
     BlocklistFeedRow, DeploymentRow, FeedSection, MessageDesignerView, PendingDeployRow,
@@ -497,6 +497,18 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 local_login_enabled: true,
                 oidc_enabled: true,
                 saml_enabled: true,
+                sso_providers: vec![
+                    SsoProviderButton {
+                        id: "idp-oidc-1".to_owned(),
+                        label: "Corp OIDC".to_owned(),
+                        protocol: "oidc".to_owned(),
+                    },
+                    SsoProviderButton {
+                        id: "idp-saml-1".to_owned(),
+                        label: "Corp SAML".to_owned(),
+                        protocol: "saml".to_owned(),
+                    },
+                ],
                 error_message: None,
                 require_totp_field: true,
                 next_path: Some("/dashboard".to_owned()),
@@ -504,6 +516,17 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         );
         assert!(login_html.as_str().contains("banner_acknowledged"));
         assert!(!login_html.as_str().contains(XSS_SCRIPT));
+        assert!(
+            login_html
+                .as_str()
+                .contains("href=\"/api/v1/sso/idp-oidc-1/login\"")
+        );
+        assert!(
+            login_html
+                .as_str()
+                .contains("href=\"/api/v1/sso/idp-saml-1/login\"")
+        );
+        assert!(!login_html.as_str().contains("/api/v1/auth/oidc/start"));
 
         let totp_html = render_totp_enrolment_page(
             &ctx,
