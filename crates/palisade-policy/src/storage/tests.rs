@@ -101,10 +101,61 @@ fn unapproved_usb_stick_is_read_only_and_exe_write_is_denied() {
         &policies,
         &StorageSettings::default(),
         &rules,
-        &req(device, AccessKind::Read),
+        &req(device.clone(), AccessKind::Read),
     );
     assert!(volume.is_read_only());
     assert!(volume.needs_per_file, "the extension block is path-scoped");
+
+    // Static volume-wide policy does not require per-file checks.
+    let static_deny = policy("static-deny", StorageAction::Deny, StorageAccess::Read);
+    let vol_static = evaluate_volume(
+        &[static_deny],
+        &StorageSettings::default(),
+        &rules,
+        &req(device.clone(), AccessKind::Read),
+    );
+    assert!(!vol_static.needs_per_file);
+
+    // Expiring, scheduled, and user-scoped volume policies MUST set `needs_per_file`.
+    let mut expiring = policy("expiring", StorageAction::Permit, StorageAccess::Write);
+    expiring.expires_at = Some(Timestamp(NOW.0 + 300));
+    assert!(
+        evaluate_volume(
+            &[expiring],
+            &StorageSettings::default(),
+            &rules,
+            &req(device.clone(), AccessKind::Read),
+        )
+        .needs_per_file
+    );
+
+    let mut scheduled = policy("scheduled", StorageAction::Permit, StorageAccess::Write);
+    scheduled.schedule = Some(StorageSchedule {
+        days: vec![Weekday::Mon],
+        start_minute: 9 * 60,
+        end_minute: 17 * 60,
+    });
+    assert!(
+        evaluate_volume(
+            &[scheduled],
+            &StorageSettings::default(),
+            &rules,
+            &req(device.clone(), AccessKind::Read),
+        )
+        .needs_per_file
+    );
+
+    let mut user_scoped = policy("user-deny", StorageAction::Deny, StorageAccess::Read);
+    user_scoped.users = vec!["S-1-5-21-1-2-3-1001".to_owned()];
+    assert!(
+        evaluate_volume(
+            &[user_scoped],
+            &StorageSettings::default(),
+            &rules,
+            &req(device, AccessKind::Read),
+        )
+        .needs_per_file
+    );
 }
 
 #[test]

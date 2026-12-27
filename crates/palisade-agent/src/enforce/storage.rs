@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use palisade_fileid::fsctx::volume::{BusType, DriveType, FsType, VolumeInfo};
 use palisade_policy::model::Timestamp as PolicyTime;
 use palisade_policy::storage::{
-    AccessKind, DeviceIdentity, DeviceRules, DeviceState, ModelRule, StorageDecision,
+    AccessKind, DeviceIdentity, DeviceRules, DeviceState, LocalTime, ModelRule, StorageDecision,
     StorageInterface, StoragePolicy, StorageReason, StorageRequest, StorageSettings,
     StorageVerdict, VolumeVerdict, evaluate_storage, evaluate_volume,
 };
@@ -324,9 +324,10 @@ impl StorageControl {
 
     /// Checks one file access on a mounted volume.
     ///
-    /// Uses the cached volume verdict when no path- or program-scoped
-    /// policy applies; otherwise evaluates the full request. An unknown
-    /// volume is refused for writes and execution, and allowed for reads.
+    /// Uses the cached volume verdict only when no path-, program-, user-,
+    /// expiry-, or schedule-scoped policy applies; otherwise evaluates the
+    /// full request. An unknown volume is refused for writes and execution,
+    /// and allowed for reads.
     #[must_use]
     pub fn check(
         &self,
@@ -335,6 +336,21 @@ impl StorageControl {
         access: AccessKind,
         actor: &Actor,
         now: PolicyTime,
+    ) -> StorageDecision {
+        self.check_with_local_time(volume, path, access, actor, now, None)
+    }
+
+    /// Checks one file access on a mounted volume with an optional local time
+    /// for schedule evaluation.
+    #[must_use]
+    pub fn check_with_local_time(
+        &self,
+        volume: &str,
+        path: &str,
+        access: AccessKind,
+        actor: &Actor,
+        now: PolicyTime,
+        local_time: Option<LocalTime>,
     ) -> StorageDecision {
         let Some(v) = self.mounted.get(volume) else {
             let verdict = if access == AccessKind::Read {
@@ -358,11 +374,7 @@ impl StorageControl {
                 AccessKind::Write => &v.verdict.write,
                 AccessKind::Execute => &v.verdict.execute,
             };
-            // Approval grants are scoped to a user; re-evaluate when a
-            // cached deny might be lifted by one.
-            if cached.allowed() || actor.user.is_none() {
-                return cached.clone();
-            }
+            return cached.clone();
         }
         let mut req = self.base_request(v.interface, &v.device, v.encrypted, now);
         req.access = access;
@@ -372,6 +384,7 @@ impl StorageControl {
             sha256: actor.program_sha256.clone(),
         };
         req.user = actor.user.clone();
+        req.local_time = local_time;
         evaluate_storage(&self.policies, &self.settings, &self.rules, &req)
     }
 }

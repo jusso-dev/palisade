@@ -140,7 +140,20 @@ impl ProcessCreateDecider {
             start_key: msg.start_key,
         };
         let parent = self.resolve(msg.parent_pid, msg.parent_start_key);
-        let creator = self.resolve(msg.creator_pid, msg.creator_start_key);
+        let creator = if msg.creator_pid != 0 {
+            self.resolve(msg.creator_pid, msg.creator_start_key)
+                .or_else(|| {
+                    Some(
+                        DriverProcessKey {
+                            pid: msg.creator_pid,
+                            start_key: msg.creator_start_key,
+                        }
+                        .lineage(),
+                    )
+                })
+        } else {
+            None
+        };
         let image_path = msg.image_path_str().unwrap_or("");
         let node = tracked(key, image_path, parent, creator, facts);
         self.tracker.record_start(node.clone());
@@ -245,7 +258,7 @@ fn tracked(
         publisher: facts.publisher.clone(),
         is_trusted: facts.is_trusted,
         declared_parent: parent,
-        creator: creator.or(parent),
+        creator,
         logical_parent: None,
         exited_at_ms: None,
     }

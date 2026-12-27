@@ -16,7 +16,9 @@
 
 use std::collections::BTreeMap;
 
-use palisade_policy::sysctl::evaluate::{access, plan_handle_access};
+use palisade_policy::sysctl::evaluate::{
+    DEFAULT_SYSTEM_ROOT, access, is_os_shutdown_caller, plan_handle_access_with_system_root,
+};
 use palisade_policy::sysctl::{
     ControlKind, HandleRequest, Override, ProcessInfo, TerminationControl, TerminationPlan,
 };
@@ -43,9 +45,9 @@ pub struct ProtectionTable {
 }
 
 impl ProtectionTable {
-    /// Builds the table from the running processes. A probe caller (one
-    /// that is not exempt) is used to ask the policy whether each process
-    /// is protected.
+    /// Builds the table from the running processes using the host's configured
+    /// `%SystemRoot%`. A probe caller (one that is not exempt) is used to ask
+    /// the policy whether each process is protected.
     #[must_use]
     pub fn build(
         control: &TerminationControl,
@@ -53,18 +55,39 @@ impl ProtectionTable {
         overrides: &[Override],
         now: i64,
     ) -> Self {
+        Self::build_with_system_root(
+            control,
+            processes,
+            overrides,
+            now,
+            &configured_system_root(),
+        )
+    }
+
+    /// Builds the table from the running processes, anchoring OS shutdown
+    /// caller exemptions strictly to `system_root`.
+    #[must_use]
+    pub fn build_with_system_root(
+        control: &TerminationControl,
+        processes: &[ProcessInfo],
+        overrides: &[Override],
+        now: i64,
+        system_root: &str,
+    ) -> Self {
         let probe = ProcessInfo {
             pid: u32::MAX,
             path: String::new(),
             publisher: None,
             palisade_component: false,
+            os_signed: false,
+            kernel_protected: false,
         };
         let mut table = Self::default();
         for p in processes {
-            if p.palisade_component || is_os_shutdown_path(&p.path) {
+            if p.palisade_component || is_os_shutdown_caller(p, system_root) {
                 table.exempt_callers.push(p.pid);
             }
-            let plan = plan_handle_access(
+            let plan = plan_handle_access_with_system_root(
                 control,
                 &HandleRequest {
                     target: p,
@@ -73,6 +96,7 @@ impl ProtectionTable {
                 },
                 overrides,
                 now,
+                system_root,
             );
             if plan.strip != 0 {
                 table.protected.insert(
@@ -99,10 +123,11 @@ impl ProtectionTable {
     }
 }
 
-fn is_os_shutdown_path(path: &str) -> bool {
-    let lower = path.replace('/', "\\").to_ascii_lowercase();
-    lower.ends_with(":\\windows\\system32\\csrss.exe")
-        || lower.ends_with(":\\windows\\system32\\wininit.exe")
+fn configured_system_root() -> String {
+    std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_SYSTEM_ROOT.to_owned())
 }
 
 /// Raises the termination events.
@@ -114,8 +139,9 @@ pub struct TerminateGuard<'a> {
 }
 
 impl TerminateGuard<'_> {
-    /// Decides one handle open, and raises the event if rights were (or, in
-    /// audit mode, would have been) stripped.
+    /// Decides one handle open using the host's configured `%SystemRoot%`, and
+    /// raises the event if rights were (or, in audit mode, would have been)
+    /// stripped.
     #[must_use]
     pub fn on_handle_open(
         &self,
@@ -123,7 +149,21 @@ impl TerminateGuard<'_> {
         overrides: &[Override],
         now: i64,
     ) -> TerminationPlan {
-        let plan = plan_handle_access(self.control, req, overrides, now);
+        self.on_handle_open_with_system_root(req, overrides, now, &configured_system_root())
+    }
+
+    /// Decides one handle open anchored to `system_root`, and raises the event
+    /// if rights were (or, in audit mode, would have been) stripped.
+    #[must_use]
+    pub fn on_handle_open_with_system_root(
+        &self,
+        req: &HandleRequest<'_>,
+        overrides: &[Override],
+        now: i64,
+        system_root: &str,
+    ) -> TerminationPlan {
+        let plan =
+            plan_handle_access_with_system_root(self.control, req, overrides, now, system_root);
         if let Some(ty) = plan.event {
             let outcome = if plan.audited {
                 Outcome::Audited

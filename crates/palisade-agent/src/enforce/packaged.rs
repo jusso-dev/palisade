@@ -562,11 +562,44 @@ fn parse_port(port_str: &str) -> Option<u16> {
 fn is_remote_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("http://")
+    if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("ftp://")
         || lower.starts_with("ms-appinstaller:")
         || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\/")
+        || trimmed.starts_with(r"/\")
+    {
+        return true;
+    }
+    if let Some(after_scheme) = trimmed
+        .get(..5)
+        .filter(|s| s.eq_ignore_ascii_case("file:"))
+        .and_then(|_| trimmed.get(5..))
+    {
+        if let Some(after_slashes) = after_scheme.strip_prefix("//") {
+            if after_slashes.starts_with('\\') {
+                return true;
+            }
+            if let Some(path_part) = after_slashes.strip_prefix('/') {
+                return path_part.starts_with(['/', '\\']);
+            }
+            let host = after_slashes
+                .split(['/', '\\', '?', '#'])
+                .next()
+                .unwrap_or("");
+            if host.eq_ignore_ascii_case("localhost") {
+                let rest = &after_slashes[host.len()..];
+                return rest
+                    .strip_prefix('/')
+                    .is_some_and(|p| p.starts_with(['/', '\\']));
+            }
+            return !host.is_empty();
+        }
+        return after_scheme.starts_with(r"\\");
+    }
+    false
 }
 
 #[cfg(test)]
@@ -899,5 +932,55 @@ mod tests {
             d_audit_uri.reason,
             PackagedDecisionReason::AppInstallerUntrustedRemoteUri
         );
+
+        // Remote `file://host/share/...` and forward-slash UNC `//host/share/...`
+        // MUST be detected as remote and rejected by the HTTPS origin allowlist.
+        for remote_uri in [
+            "file://fileserver/share/Example.Tool.msix",
+            "FILE://10.0.0.5/share/Example.Tool.msix",
+            "file:////fileserver/share/Example.Tool.msix",
+            r"file:///\\fileserver\share\Example.Tool.msix",
+            r"file:\\fileserver\share\Example.Tool.msix",
+            "//fileserver/share/Example.Tool.msix",
+            r"\\fileserver\share\Example.Tool.msix",
+        ] {
+            let req = AppInstallerRequest {
+                descriptor_uri: r"C:\Users\alice\Downloads\app.appinstaller".into(),
+                main_package_uri: remote_uri.into(),
+                update_uri: None,
+                additional_uris: Vec::new(),
+                target_package: pkg.clone(),
+            };
+            let d = eval.evaluate_app_installer(&req);
+            assert_eq!(
+                (d.verdict, d.reason),
+                (
+                    VerdictAction::Deny,
+                    PackagedDecisionReason::AppInstallerUntrustedRemoteUri
+                ),
+                "remote URI {remote_uri} must be blocked"
+            );
+        }
+
+        // Local `file:///C:/...` and `file://localhost/C:/...` remain local.
+        for local_uri in [
+            "file:///C:/Users/alice/Downloads/Example.Tool.msix",
+            "file://localhost/C:/Users/alice/Downloads/Example.Tool.msix",
+            "file://LOCALHOST/C:/Users/alice/Downloads/Example.Tool.msix",
+        ] {
+            let req = AppInstallerRequest {
+                descriptor_uri: r"C:\Users\alice\Downloads\app.appinstaller".into(),
+                main_package_uri: local_uri.into(),
+                update_uri: None,
+                additional_uris: Vec::new(),
+                target_package: pkg.clone(),
+            };
+            let d = eval.evaluate_app_installer(&req);
+            assert_eq!(
+                d.verdict,
+                VerdictAction::Allow,
+                "local URI {local_uri} should remain allowed by install rule"
+            );
+        }
     }
 }

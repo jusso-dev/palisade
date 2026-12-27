@@ -80,8 +80,10 @@ impl GroupGuard {
         let decision = decide_group_change(control, &change, overrides, now);
         let reverted = decision.revert.as_ref().map(|op| apply(accounts, op));
         let kept = match &reverted {
-            Some(Ok(())) => false,
-            Some(Err(_)) | None => decision.protected,
+            // Never poison `self.baseline` when a revert fails transiently:
+            // leaving the baseline untouched ensures future polls retry.
+            Some(Ok(()) | Err(_)) => false,
+            None => decision.protected,
         };
         if kept {
             let members = self.baseline.entry(change.group_sid.clone()).or_default();
