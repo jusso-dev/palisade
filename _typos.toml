@@ -48,3 +48,10 @@ afe = "afe"
 caf = "caf"
 exemple = "exemple"
 edtor = "edtor"
+# PowerShell prefix-truncated parameter names (`-Version`, `-WindowStyle`) in rules.
+versio = "versio"
+windo = "windo"
+# Brazilian `.br` public-suffix second-level domain categories in OIDC `same_site`.
+fnd = "fnd"
+fot = "fot"
+jus = "jus"

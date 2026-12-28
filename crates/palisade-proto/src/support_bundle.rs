@@ -1111,8 +1111,8 @@ mod tests {
             prepended[cur + 42..cur + 46].copy_from_slice(&(old_loc + shift).to_le_bytes());
             let nlen = usize::from(read_u16_le(&prepended, cur + 28).unwrap());
             let elen = usize::from(read_u16_le(&prepended, cur + 30).unwrap());
-            let clen = usize::from(read_u16_le(&prepended, cur + 32).unwrap());
-            cur += 46 + nlen + elen + clen;
+            let comment_len = usize::from(read_u16_le(&prepended, cur + 32).unwrap());
+            cur += 46 + nlen + elen + comment_len;
         }
         assert!(matches!(
             read_zip(&prepended, MAX_BUNDLE_BYTES),

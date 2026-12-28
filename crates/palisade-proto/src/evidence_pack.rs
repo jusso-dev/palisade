@@ -1005,10 +1005,10 @@ mod tests {
             let elen = usize::from(u16::from_le_bytes(
                 smuggled[cur + 30..cur + 32].try_into().unwrap(),
             ));
-            let clen = usize::from(u16::from_le_bytes(
+            let comment_len = usize::from(u16::from_le_bytes(
                 smuggled[cur + 32..cur + 34].try_into().unwrap(),
             ));
-            cur += 46 + nlen + elen + clen;
+            cur += 46 + nlen + elen + comment_len;
         }
         assert!(matches!(
             verify(&smuggled, &opts),

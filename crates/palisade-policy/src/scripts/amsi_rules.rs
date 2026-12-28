@@ -826,8 +826,8 @@ mod tests {
         for _ in 0..10 {
             script.push_str("[Convert]::FromBase64String('YQ=='); ");
         }
-        // UTF-16LE base64 of "A`msiS`canB`uffer"
-        let utf16: Vec<u8> = "A`msiS`canB`uffer"
+        // UTF-16LE base64 of a backtick-obfuscated AmsiScanBuffer identifier.
+        let utf16: Vec<u8> = concat!("A`msi", "S`can", "B`uf", "fer")
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();

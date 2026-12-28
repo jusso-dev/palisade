@@ -583,21 +583,24 @@ impl<S: StagingSink> InstallerStager<S> {
             .as_deref()
             .and_then(|bytes| SecurityDescriptor::from_self_relative(bytes).ok());
         let mut ancestors = Vec::new();
-        for anc in self
+        for ancestor in self
             .root
             .ancestors()
             .skip(1)
             .filter(|p| !p.as_os_str().is_empty())
         {
-            let anc_desc = self.sink.dir_descriptor(anc).map_err(StagingError::Sink)?;
-            if anc_desc.is_none() && !self.require_descriptor {
+            let ancestor_desc = self
+                .sink
+                .dir_descriptor(ancestor)
+                .map_err(StagingError::Sink)?;
+            if ancestor_desc.is_none() && !self.require_descriptor {
                 continue;
             }
-            let parsed = anc_desc
+            let parsed = ancestor_desc
                 .as_deref()
                 .and_then(|bytes| SecurityDescriptor::from_self_relative(bytes).ok());
             ancestors.push(Ancestor {
-                path: anc.to_string_lossy().into_owned(),
+                path: ancestor.to_string_lossy().into_owned(),
                 descriptor: parsed,
             });
         }
