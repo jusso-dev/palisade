@@ -242,12 +242,12 @@ pub fn parse_zone_identifier(bytes: &[u8]) -> Motw {
                         Some(a) if a.strictness() >= z.strictness() => a,
                         _ => z,
                     });
-                    if first {
-                        if key == "zoneid" {
+                    if key == "zoneid" {
+                        if motw.zone.is_none() {
                             motw.zone = Some(z);
-                        } else {
-                            motw.app_zone = Some(z);
                         }
+                    } else if motw.app_zone.is_none() {
+                        motw.app_zone = Some(z);
                     }
                 }
             }
@@ -312,6 +312,28 @@ mod tests {
         );
         assert_eq!(m.warnings, vec![MotwWarning::DuplicateKey("zoneid".into())]);
         assert!(m.claims_external_origin());
+
+        // An invalid leading ZoneId/AppZoneId must not suppress a subsequent valid one.
+        let m = parse_zone_identifier(
+            b"[ZoneTransfer]\nZoneId=bogus\nZoneId=3\nAppZoneId=bad\nAppZoneId=4\n",
+        );
+        assert_eq!(
+            (m.zone, m.app_zone, m.strictest_zone),
+            (
+                Some(Zone::Internet),
+                Some(Zone::Untrusted),
+                Some(Zone::Untrusted)
+            )
+        );
+        assert!(m.claims_external_origin());
+        assert!(
+            m.warnings
+                .contains(&MotwWarning::DuplicateKey("zoneid".into()))
+        );
+        assert!(
+            m.warnings
+                .contains(&MotwWarning::DuplicateKey("appzoneid".into()))
+        );
 
         let mut u16_bytes = utf16le_bom("[ZoneTransfer]\r\nZoneId=3\r\n");
         assert_eq!(parse_zone_identifier(&u16_bytes).zone, Some(Zone::Internet));
