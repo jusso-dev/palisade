@@ -14,6 +14,9 @@ pub const HKCU_RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
 /// The per-machine autostart key that runs a command at every logon.
 pub const HKLM_RUN: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 
+/// The per-user COM server registration key (hijack of a machine CLSID).
+pub const HKCU_COM_HIJACK: &str = r"HKCU\Software\Classes\CLSID\*\InprocServer32";
+
 /// The default monitored registry keys: `(key pattern, value pattern,
 /// include subkeys)`. Autostart locations and persistence points.
 pub const DEFAULT_MONITORED_KEYS: &[(&str, Option<&str>, bool)] = &[
@@ -98,7 +101,7 @@ pub const DEFAULT_MONITORED_KEYS: &[(&str, Option<&str>, bool)] = &[
         true,
     ),
     // Per-user COM server registration (hijack of a machine CLSID).
-    (r"HKCU\Software\Classes\CLSID\*\InprocServer32", None, true),
+    (HKCU_COM_HIJACK, None, true),
     // Logon script environment value.
     (r"HKCU\Environment", Some("UserInitMprLogonScript"), false),
     // Palisade's own configuration.

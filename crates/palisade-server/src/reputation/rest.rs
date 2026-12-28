@@ -159,25 +159,55 @@ impl RestConfig {
     /// What is wrong.
     pub fn validate(&self) -> Result<(), String> {
         let t = &self.url_template;
+        if t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("the URL template must not contain whitespace".into());
+        }
+        if t.contains('\\') {
+            return Err("the URL template must not contain backslashes".into());
+        }
         let rest = t
             .strip_prefix("https://")
             .ok_or("the URL template must start with https://")?;
-        let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let (authority, tail) =
+            rest.split_at(rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len()));
         if authority.contains(['@', '{', '}']) || authority.is_empty() {
             return Err(
                 "the URL template's host must be a fixed name, without user information".into(),
             );
         }
-        let host = host_of(authority);
-        if host.eq_ignore_ascii_case("localhost")
-            || host.to_ascii_lowercase().ends_with(".localhost")
+        let (raw_host, is_ipv6) = host_of(authority)?;
+        let host = if is_ipv6 {
+            raw_host
+        } else {
+            raw_host.trim_end_matches('.')
+        };
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower.is_empty()
+            || host_lower == "localhost"
+            || host_lower.ends_with(".localhost")
+            || host_lower.ends_with(".local")
+            || host_lower.ends_with(".internal")
         {
             return Err("the URL template's host must not be local".into());
         }
-        if let Ok(ip) = host.parse::<IpAddr>()
-            && !crate::net::is_public(ip)
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if !crate::net::is_public(ip) {
+                return Err("the URL template's host must be a public address".into());
+            }
+        } else {
+            if is_ipv6 || host.contains(['\\', '[', ']', '%', ':']) {
+                return Err("the URL template's host is malformed".into());
+            }
+            if is_non_standard_numeric_host(&host_lower) {
+                return Err(
+                    "the URL template's host must use standard dotted IPv4 or a DNS name".into(),
+                );
+            }
+        }
+        if let Some(ref auth_header) = self.auth_header
+            && !is_rfc9110_token(auth_header)
         {
-            return Err("the URL template's host must be a public address".into());
+            return Err("auth_header must be a valid RFC 9110 HTTP header token".into());
         }
         let placeholder = if self.max_batch > 1 {
             "{hashes}"
@@ -189,9 +219,6 @@ impl RestConfig {
             return Err(format!(
                 "the URL template needs exactly one {placeholder} after the host, and no other placeholder"
             ));
-        }
-        if t.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err("the URL template must not contain whitespace".into());
         }
         if self.max_batch > 1 && (self.mapping.items.is_none() || self.mapping.item_hash.is_none())
         {
@@ -221,11 +248,87 @@ impl RestConfig {
     }
 }
 
-fn host_of(authority: &str) -> &str {
-    if let Some(v6) = authority.strip_prefix('[') {
-        return v6.split(']').next().unwrap_or_default();
+fn validate_port(port: &str) -> Result<u16, String> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("malformed port in URL template".into());
     }
-    authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    match port.parse::<u16>() {
+        Ok(p) if p >= 1 => Ok(p),
+        _ => Err("port in URL template must be between 1 and 65535".into()),
+    }
+}
+
+fn host_of(authority: &str) -> Result<(&str, bool), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return Err("malformed IPv6 host in URL template".into());
+        };
+        if !after.is_empty() {
+            let port = after
+                .strip_prefix(':')
+                .ok_or("malformed port after IPv6 host in URL template")?;
+            validate_port(port)?;
+        }
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("malformed IPv6 host in URL template".into());
+        }
+        return Ok((v6, true));
+    }
+    let host = if let Some((h, port)) = authority.rsplit_once(':') {
+        validate_port(port)?;
+        h
+    } else {
+        authority
+    };
+    if host.contains(['\\', '[', ']', ':']) {
+        return Err("malformed host in URL template".into());
+    }
+    Ok((host, false))
+}
+
+/// Validates an HTTP header field name against the RFC 9110 §5.6.2 `token` rule
+/// (`1*tchar`), rejecting CRLF, whitespace, control characters, and delimiters.
+fn is_rfc9110_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Rejects alternative numeric IPv4 representations (`2130706433`, `0x7f000001`,
+/// `0177.0.0.1`, `127.1`) that bypass `IpAddr::from_str` but are parsed as IPv4
+/// addresses by system resolvers.
+fn is_non_standard_numeric_host(host_lower: &str) -> bool {
+    let labels: Vec<&str> = host_lower.split('.').collect();
+    if labels.is_empty() || labels.len() > 4 {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && if let Some(hex) = label.strip_prefix("0x") {
+                !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                label.bytes().all(|b| b.is_ascii_digit())
+            }
+    })
 }
 
 /// Whether a resolved address may be connected to: only public addresses.

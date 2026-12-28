@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::Timestamp;
 
 use super::model::{
-    AllowedType, DevFolder, FileOriginKind, ProcessFacts, expand_env_vars, glob_match,
-    is_hardcoded_denied_root, is_unc_path, path_under_root,
+    AllowedType, DevFolder, FileOriginKind, ProcessFacts, canonicalize_path, expand_env_vars_raw,
+    glob_match, is_hardcoded_denied_root, is_unc_path, path_under_root,
 };
 use super::perf::DevFoldersPolicy;
 
@@ -211,7 +211,9 @@ impl<'a> DevFolderEvaluator<'a> {
     /// Evaluates an execution attempt against all configured development folders.
     #[must_use]
     pub fn evaluate(&self, req: &ExecutionRequest) -> DevFolderDecision {
-        if req.file_type == AllowedType::Msi {
+        if req.file_type == AllowedType::Msi
+            || AllowedType::from_path(&req.file_path) == AllowedType::Msi
+        {
             return DevFolderDecision::Deny {
                 dev_folder_id: None,
                 reason: DevFolderDenyReason::MsiNeverAllowed,
@@ -278,11 +280,20 @@ impl<'a> DevFolderEvaluator<'a> {
         file_path: &str,
         env_vars: &BTreeMap<String, String>,
     ) -> Option<&'a DevFolder> {
+        if is_unc_path(file_path) || canonicalize_path(file_path).is_none() {
+            return None;
+        }
         for folder in &self.policy.dev_folders {
-            if is_unc_path(&folder.root) || is_hardcoded_denied_root(&folder.root).is_some() {
+            if is_unc_path(&folder.root)
+                || is_hardcoded_denied_root(&folder.root).is_some()
+                || canonicalize_path(&folder.root).is_none()
+            {
                 continue;
             }
-            let Ok(expanded) = expand_env_vars(&folder.root, env_vars) else {
+            let Ok(raw_expanded) = expand_env_vars_raw(&folder.root, env_vars) else {
+                continue;
+            };
+            let Some(expanded) = canonicalize_path(&raw_expanded) else {
                 continue;
             };
             if is_unc_path(&expanded) || is_hardcoded_denied_root(&expanded).is_some() {

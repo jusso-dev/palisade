@@ -6,22 +6,24 @@
 //! full cryptographic chain against their pinned root and Authenticode
 //! publisher SPKI pins.
 
+use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use clap::{Subcommand, ValueEnum};
 use palisade_proto::events::{BoundedVec, Sha256Hex, Text, Timestamp};
 use palisade_proto::pki::{SignatureAlgorithm, SkewTolerance};
-use palisade_proto::update::publisher::verify_authenticode_publisher_pins;
 use palisade_proto::update::tuf::{
     DEFAULT_ROOT_THRESHOLD, DEFAULT_TIMESTAMP_EXPIRES_DAYS, MAX_TUF_ROOT_BYTES,
     MAX_TUF_SNAPSHOT_BYTES, MAX_TUF_TARGETS_BYTES, MAX_TUF_TIMESTAMP_BYTES, MetaFileRef,
     RoleDelegation, RootMetadata, RootRoles, SignedTufMetadata, SnapshotMetadata, TUF_SPEC_VERSION,
     TargetEntry, TargetsMetadata, TimestampMetadata, TufChannel, TufClientState, TufKeyPair,
-    TufMetadataBundle, TufPlatform, TufRole, VerifiedTufMetadata,
+    TufMetadataBundle, TufPlatform, TufRole, VerifiedTufMetadata, verify_root_chain,
 };
 use palisade_proto::update::{Arch, PackageDigests};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -29,6 +31,13 @@ use crate::local_file::read_bounded;
 use crate::output::{Format, render};
 
 use super::{ARCHES, after_days, now, package_name, parse_version};
+
+/// Maximum number of consecutive `N.root.json` rotation files walked in one
+/// verification or refresh pass (bounds memory and CPU against endless chains).
+const MAX_TUF_ROOT_CHAIN_LEN: usize = 64;
+
+/// Maximum CycloneDX SBOM sidecar size copied during `bundle export` (16 MiB).
+const MAX_SBOM_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Environment variable holding the base64 PKCS#8 TUF timestamp signing key
 /// for `pal update tuf-refresh` (used by the scheduled refresh workflow).
@@ -223,12 +232,17 @@ pub struct BundleExportArgs {
     pub json: bool,
 }
 
-/// Verified TUF repository state loaded from disk, including its root chain files.
+/// Verified TUF repository state loaded from disk, retaining the exact verified
+/// metadata byte buffers so `bundle export` never re-reads unverified files.
 pub(crate) struct LoadedTufRepo {
-    pub(crate) metadata_dir: PathBuf,
     pub(crate) targets_dir: PathBuf,
     pub(crate) verified: VerifiedTufMetadata,
-    pub(crate) root_chain_files: Vec<(u64, PathBuf)>,
+    pub(crate) trusted_root_version: u64,
+    pub(crate) trusted_root_bytes: Vec<u8>,
+    pub(crate) root_chain: Vec<(u64, Vec<u8>)>,
+    pub(crate) timestamp_bytes: Vec<u8>,
+    pub(crate) snapshot_bytes: Vec<u8>,
+    pub(crate) targets_bytes: Vec<u8>,
 }
 
 /// Parses `--publisher-spki` hex strings into validated [`Sha256Hex`] digests.
@@ -287,7 +301,7 @@ fn resolve_repo_dirs(repo: &Path) -> (PathBuf, PathBuf) {
     }
 }
 
-fn load_trusted_root_metadata(path: &Path) -> Result<RootMetadata, String> {
+fn load_trusted_root_metadata(path: &Path) -> Result<(RootMetadata, Vec<u8>), String> {
     let max = u64::try_from(MAX_TUF_ROOT_BYTES).unwrap_or(u64::MAX);
     let bytes = read_bounded(path, max).map_err(|e| format!("{}: {e}", path.display()))?;
     let env = SignedTufMetadata::decode(TufRole::Root, &bytes)
@@ -298,7 +312,106 @@ fn load_trusted_root_metadata(path: &Path) -> Result<RootMetadata, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     root.verify_role_signatures(TufRole::Root, &env)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(root)
+    Ok((root, bytes))
+}
+
+/// Discovers up to [`MAX_TUF_ROOT_CHAIN_LEN`] consecutive `N.root.json`
+/// rotation files starting after `start_version`, rejecting symlinks and
+/// unbounded chains.
+fn discover_root_chain(
+    metadata_dir: &Path,
+    start_version: u64,
+) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let mut chain: Vec<(u64, Vec<u8>)> = Vec::new();
+    let max_root = u64::try_from(MAX_TUF_ROOT_BYTES).unwrap_or(u64::MAX);
+    let mut next_ver = start_version
+        .checked_add(1)
+        .ok_or_else(|| "TUF root version overflow".to_owned())?;
+    loop {
+        let candidate = metadata_dir.join(format!("{next_ver}.root.json"));
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("{}: {e}", candidate.display())),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "{}: TUF root rotation file must be a regular file (symlinks are not allowed)",
+                candidate.display()
+            ));
+        }
+        if chain.len() >= MAX_TUF_ROOT_CHAIN_LEN {
+            return Err(format!(
+                "TUF root rotation chain exceeds maximum length of {MAX_TUF_ROOT_CHAIN_LEN}"
+            ));
+        }
+        let bytes = read_bounded(&candidate, max_root)
+            .map_err(|e| format!("{}: {e}", candidate.display()))?;
+        chain.push((next_ver, bytes));
+        next_ver = next_ver
+            .checked_add(1)
+            .ok_or_else(|| "TUF root version overflow".to_owned())?;
+    }
+    Ok(chain)
+}
+
+fn check_validity_window(
+    role: &str,
+    issued_at: Timestamp,
+    expires_at: Timestamp,
+    at: Timestamp,
+    skew: SkewTolerance,
+) -> Result<(), String> {
+    let skew_micros = skew.as_micros();
+    if at.unix_micros() < issued_at.unix_micros().saturating_sub(skew_micros) {
+        return Err(format!(
+            "TUF {role} metadata is not yet valid (issued_at {issued_at}, now {at})"
+        ));
+    }
+    if at.unix_micros() > expires_at.unix_micros().saturating_add(skew_micros) {
+        return Err(format!(
+            "TUF {role} metadata is expired (expires_at {expires_at}, now {at})"
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `dest` via a uniquely named temporary file
+/// created with `O_CREAT | O_EXCL` in `dir`, avoiding predictable temp-path
+/// symlink attacks.
+fn write_atomic_unique(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let rng = SystemRandom::new();
+    for _ in 0..16 {
+        let mut raw = [0u8; 16];
+        rng.fill(&mut raw)
+            .map_err(|_| "cannot generate random temporary file name".to_owned())?;
+        let mut hex = String::with_capacity(32);
+        for b in raw {
+            let _ = write!(hex, "{b:02x}");
+        }
+        let tmp = dir.join(format!(".timestamp.json.{hex}.tmp"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let res = file
+                    .write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| {
+                        drop(file);
+                        fs::rename(&tmp, dest)
+                    });
+                if let Err(e) = res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("cannot replace {}: {e}", dest.display()));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create {}: {e}", tmp.display())),
+        }
+    }
+    Err("cannot allocate unique temporary file for timestamp refresh".to_owned())
 }
 
 /// Loads and verifies a local TUF repository directory against `trusted_root_path`
@@ -309,26 +422,11 @@ pub(crate) fn load_and_verify_repo(
     at: Timestamp,
 ) -> Result<LoadedTufRepo, String> {
     let (metadata_dir, targets_dir) = resolve_repo_dirs(repo);
-    let trusted_root = load_trusted_root_metadata(trusted_root_path)?;
+    let (trusted_root, trusted_root_bytes) = load_trusted_root_metadata(trusted_root_path)?;
+    let trusted_root_version = trusted_root.version;
 
     // Discover consecutive rotation files: (trusted_root.version + 1).root.json, ...
-    let mut root_chain_files: Vec<(u64, PathBuf)> = Vec::new();
-    let mut root_chain_bytes: Vec<Vec<u8>> = Vec::new();
-    let max_root = u64::try_from(MAX_TUF_ROOT_BYTES).unwrap_or(u64::MAX);
-    let mut next_ver = trusted_root.version.saturating_add(1);
-    loop {
-        let candidate = metadata_dir.join(format!("{next_ver}.root.json"));
-        if !candidate.is_file() {
-            break;
-        }
-        let bytes = read_bounded(&candidate, max_root)
-            .map_err(|e| format!("{}: {e}", candidate.display()))?;
-        root_chain_files.push((next_ver, candidate));
-        root_chain_bytes.push(bytes);
-        next_ver = next_ver
-            .checked_add(1)
-            .ok_or_else(|| "TUF root version overflow".to_owned())?;
-    }
+    let root_chain = discover_root_chain(&metadata_dir, trusted_root_version)?;
 
     let read_role = |name: &str, max: usize| -> Result<Vec<u8>, String> {
         let path = metadata_dir.join(name);
@@ -339,7 +437,7 @@ pub(crate) fn load_and_verify_repo(
     let snapshot_bytes = read_role("snapshot.json", MAX_TUF_SNAPSHOT_BYTES)?;
     let targets_bytes = read_role("targets.json", MAX_TUF_TARGETS_BYTES)?;
 
-    let chain_slices: Vec<&[u8]> = root_chain_bytes.iter().map(Vec::as_slice).collect();
+    let chain_slices: Vec<&[u8]> = root_chain.iter().map(|(_, b)| b.as_slice()).collect();
     let bundle = TufMetadataBundle {
         root_chain: &chain_slices,
         timestamp: &timestamp_bytes,
@@ -353,10 +451,14 @@ pub(crate) fn load_and_verify_repo(
         .map_err(|e| e.to_string())?;
 
     Ok(LoadedTufRepo {
-        metadata_dir,
         targets_dir,
         verified,
-        root_chain_files,
+        trusted_root_version,
+        trusted_root_bytes,
+        root_chain,
+        timestamp_bytes,
+        snapshot_bytes,
+        targets_bytes,
     })
 }
 
@@ -539,13 +641,39 @@ pub fn run_tuf_refresh(args: TufRefreshArgs) -> Result<(), String> {
         return Err("--expires-days must be at least 1".to_owned());
     }
     let (metadata_dir, _) = resolve_repo_dirs(&args.repo);
-    let trusted_root_path = args
-        .trusted_root
-        .unwrap_or_else(|| metadata_dir.join("root.json"));
-    let trusted_root = load_trusted_root_metadata(&trusted_root_path)?;
+    let trusted_root_path = match args.trusted_root {
+        Some(path) => path,
+        None => {
+            let v1 = metadata_dir.join("1.root.json");
+            if v1.is_file() {
+                v1
+            } else {
+                metadata_dir.join("root.json")
+            }
+        }
+    };
+    let issued_at = now()?;
+    let (start_root, _) = load_trusted_root_metadata(&trusted_root_path)?;
+    let root_chain = discover_root_chain(&metadata_dir, start_root.version)?;
+    let chain_slices: Vec<&[u8]> = root_chain.iter().map(|(_, b)| b.as_slice()).collect();
+    let active_root = verify_root_chain(
+        &start_root,
+        &chain_slices,
+        issued_at,
+        SkewTolerance::DEFAULT,
+    )
+    .map_err(|e| format!("TUF root verification failed: {e}"))?;
 
-    // Read existing snapshot and previous timestamp version (even if expired).
+    // Verify existing snapshot signature and validity window at `issued_at`.
     let snapshot_path = metadata_dir.join("snapshot.json");
+    let snap_meta = fs::symlink_metadata(&snapshot_path)
+        .map_err(|e| format!("{}: {e}", snapshot_path.display()))?;
+    if snap_meta.file_type().is_symlink() || !snap_meta.is_file() {
+        return Err(format!(
+            "{}: snapshot.json must be a regular file (symlinks are not allowed)",
+            snapshot_path.display()
+        ));
+    }
     let snapshot_bytes = read_bounded(
         &snapshot_path,
         u64::try_from(MAX_TUF_SNAPSHOT_BYTES).unwrap_or(u64::MAX),
@@ -553,27 +681,66 @@ pub fn run_tuf_refresh(args: TufRefreshArgs) -> Result<(), String> {
     .map_err(|e| format!("{}: {e}", snapshot_path.display()))?;
     let snapshot_env =
         SignedTufMetadata::decode(TufRole::Snapshot, &snapshot_bytes).map_err(|e| e.to_string())?;
-    trusted_root
+    active_root
         .verify_role_signatures(TufRole::Snapshot, &snapshot_env)
         .map_err(|e| e.to_string())?;
     let snapshot: SnapshotMetadata = serde_json::from_slice(snapshot_env.payload.as_bytes())
         .map_err(|_| "invalid snapshot.json payload".to_owned())?;
     snapshot.validate().map_err(|e| e.to_string())?;
+    check_validity_window(
+        "snapshot",
+        snapshot.issued_at,
+        snapshot.expires_at,
+        issued_at,
+        SkewTolerance::DEFAULT,
+    )?;
+    let snapshot_ref = MetaFileRef::of(TufRole::Snapshot, snapshot.version, &snapshot_bytes)
+        .map_err(|e| e.to_string())?;
 
+    // Verify existing timestamp.json signature (even if expired) and enforce
+    // monotonic snapshot & timestamp versions plus anti-equivocation on same
+    // snapshot version to prevent rollback/substitution/freeze/overflow.
     let ts_path = metadata_dir.join("timestamp.json");
-    let prev_version = if ts_path.is_file() {
-        let prev_bytes = read_bounded(
-            &ts_path,
-            u64::try_from(MAX_TUF_TIMESTAMP_BYTES).unwrap_or(u64::MAX),
-        )
-        .map_err(|e| format!("{}: {e}", ts_path.display()))?;
-        let prev_env = SignedTufMetadata::decode(TufRole::Timestamp, &prev_bytes)
-            .map_err(|e| e.to_string())?;
-        let prev: TimestampMetadata = serde_json::from_slice(prev_env.payload.as_bytes())
-            .map_err(|_| "invalid existing timestamp.json payload".to_owned())?;
-        prev.version
-    } else {
-        0
+    let prev_version = match fs::symlink_metadata(&ts_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "{}: existing timestamp.json must be a regular file",
+                    ts_path.display()
+                ));
+            }
+            let prev_bytes = read_bounded(
+                &ts_path,
+                u64::try_from(MAX_TUF_TIMESTAMP_BYTES).unwrap_or(u64::MAX),
+            )
+            .map_err(|e| format!("{}: {e}", ts_path.display()))?;
+            let prev_env = SignedTufMetadata::decode(TufRole::Timestamp, &prev_bytes)
+                .map_err(|e| e.to_string())?;
+            active_root
+                .verify_role_signatures(TufRole::Timestamp, &prev_env)
+                .map_err(|e| {
+                    format!("existing timestamp.json failed signature verification: {e}")
+                })?;
+            let prev: TimestampMetadata = serde_json::from_slice(prev_env.payload.as_bytes())
+                .map_err(|_| "invalid existing timestamp.json payload".to_owned())?;
+            prev.validate()
+                .map_err(|e| format!("invalid existing timestamp.json: {e}"))?;
+            if snapshot.version < prev.snapshot.version {
+                return Err(format!(
+                    "refusing snapshot rollback: snapshot.json version {} is older than previous timestamp snapshot version {}",
+                    snapshot.version, prev.snapshot.version
+                ));
+            }
+            if snapshot.version == prev.snapshot.version && snapshot_ref != prev.snapshot {
+                return Err(format!(
+                    "refusing same-version snapshot equivocation: snapshot.json v{} digest/length does not match previous timestamp",
+                    snapshot.version
+                ));
+            }
+            prev.version
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("{}: {e}", ts_path.display())),
     };
     let next_version = prev_version
         .checked_add(1)
@@ -584,7 +751,6 @@ pub fn run_tuf_refresh(args: TufRefreshArgs) -> Result<(), String> {
         None => read_tuf_key_env(TUF_TIMESTAMP_KEY_ENV)?,
     };
 
-    let issued_at = now()?;
     let expires_at = after_days(issued_at, args.expires_days)?;
     let new_ts = TimestampMetadata {
         spec_version: TUF_SPEC_VERSION,
@@ -592,21 +758,18 @@ pub fn run_tuf_refresh(args: TufRefreshArgs) -> Result<(), String> {
         version: next_version,
         issued_at,
         expires_at,
-        snapshot: MetaFileRef::of(TufRole::Snapshot, snapshot.version, &snapshot_bytes)
-            .map_err(|e| e.to_string())?,
+        snapshot: snapshot_ref,
     };
     let signed_ts =
         SignedTufMetadata::sign(TufRole::Timestamp, &new_ts, &[&key]).map_err(|e| e.to_string())?;
-    trusted_root
+    active_root
         .verify_role_signatures(TufRole::Timestamp, &signed_ts)
         .map_err(|e| format!("refreshed timestamp does not verify under trusted root: {e}"))?;
     let encoded = signed_ts
         .encode(TufRole::Timestamp)
         .map_err(|e| e.to_string())?;
 
-    let tmp = metadata_dir.join(".timestamp.json.tmp");
-    fs::write(&tmp, &encoded).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &ts_path).map_err(|e| format!("cannot replace {}: {e}", ts_path.display()))?;
+    write_atomic_unique(&metadata_dir, &ts_path, &encoded)?;
 
     println!(
         "pal update: refreshed {} to version {} (snapshot v{}, expires {})",
@@ -647,29 +810,14 @@ pub fn run_tuf_verify(args: TufVerifyArgs) -> Result<(), String> {
             .check_package(&PackageDigests::of(&bytes))
             .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
 
-        let mut combined_pins = Vec::new();
-        for &p in verified.root.publisher_spki_pins.iter() {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
+        let auth_status = match target.effective_publisher_spki_pins(&verified.root, &extra_pins) {
+            None => "unchecked".to_owned(),
+            Some(_) => {
+                let pub_info = target
+                    .verify_package_bytes(&bytes, &verified.root, &extra_pins)
+                    .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
+                format!("verified ({})", pub_info.match_kind.as_str())
             }
-        }
-        for &p in target.publisher_spki_pins.iter() {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-        for &p in &extra_pins {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-
-        let auth_status = if combined_pins.is_empty() {
-            "unchecked".to_owned()
-        } else {
-            let pub_info = verify_authenticode_publisher_pins(&bytes, &combined_pins)
-                .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
-            format!("verified ({})", pub_info.match_kind.as_str())
         };
         target_reports.push(json!({
             "name": target.name.as_str(),
@@ -732,29 +880,32 @@ pub fn run_bundle_export(args: BundleExportArgs) -> Result<(), String> {
     fs::create_dir_all(&out_targets)
         .map_err(|e| format!("cannot create {}: {e}", out_targets.display()))?;
 
-    // Copy the pinned starting root and every verified consecutive root rotation file.
+    // Write the exact verified byte buffers for the starting root, every
+    // verified consecutive root rotation, and timestamp/snapshot/targets
+    // (avoiding verify-then-copy TOCTOU and symlink following).
     let mut exported_roots = Vec::new();
-    let start_root_ver = load_trusted_root_metadata(&args.trusted_root)?.version;
-    let start_root_name = format!("{start_root_ver}.root.json");
-    fs::copy(&args.trusted_root, out_meta.join(&start_root_name))
-        .map_err(|e| format!("cannot copy {}: {e}", args.trusted_root.display()))?;
+    let start_root_name = format!("{}.root.json", loaded.trusted_root_version);
+    fs::write(out_meta.join(&start_root_name), &loaded.trusted_root_bytes)
+        .map_err(|e| format!("cannot write {start_root_name}: {e}"))?;
     exported_roots.push(start_root_name);
 
-    let mut latest_root_src = args.trusted_root.clone();
-    for (ver, path) in &loaded.root_chain_files {
+    let mut latest_root_bytes: &[u8] = &loaded.trusted_root_bytes;
+    for (ver, bytes) in &loaded.root_chain {
         let name = format!("{ver}.root.json");
-        fs::copy(path, out_meta.join(&name))
-            .map_err(|e| format!("cannot copy {}: {e}", path.display()))?;
+        fs::write(out_meta.join(&name), bytes).map_err(|e| format!("cannot write {name}: {e}"))?;
         exported_roots.push(name);
-        latest_root_src = path.clone();
+        latest_root_bytes = bytes.as_slice();
     }
-    fs::copy(&latest_root_src, out_meta.join("root.json"))
-        .map_err(|e| format!("cannot copy latest root: {e}"))?;
+    fs::write(out_meta.join("root.json"), latest_root_bytes)
+        .map_err(|e| format!("cannot write root.json: {e}"))?;
 
-    for role_file in ["timestamp.json", "snapshot.json", "targets.json"] {
-        let src = loaded.metadata_dir.join(role_file);
-        fs::copy(&src, out_meta.join(role_file))
-            .map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
+    for (role_file, bytes) in [
+        ("timestamp.json", loaded.timestamp_bytes.as_slice()),
+        ("snapshot.json", loaded.snapshot_bytes.as_slice()),
+        ("targets.json", loaded.targets_bytes.as_slice()),
+    ] {
+        fs::write(out_meta.join(role_file), bytes)
+            .map_err(|e| format!("cannot write {role_file}: {e}"))?;
     }
 
     // Export matching targets after verifying length, SHA-256, SHA-512, and any SPKI pins.
@@ -779,40 +930,34 @@ pub fn run_bundle_export(args: BundleExportArgs) -> Result<(), String> {
             .check_package(&PackageDigests::of(&bytes))
             .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
 
-        let mut combined_pins = Vec::new();
-        for &p in verified.root.publisher_spki_pins.iter() {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-        for &p in target.publisher_spki_pins.iter() {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-        for &p in &extra_pins {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-        if !combined_pins.is_empty() {
-            verify_authenticode_publisher_pins(&bytes, &combined_pins)
+        if target
+            .effective_publisher_spki_pins(&verified.root, &extra_pins)
+            .is_some()
+        {
+            target
+                .verify_package_bytes(&bytes, &verified.root, &extra_pins)
                 .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
         }
 
         let dest = out_targets.join(target.name.as_str());
         fs::write(&dest, &bytes).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
 
-        // Copy matching CycloneDX SBOM sidecar if present next to the package.
+        // Copy matching CycloneDX SBOM sidecar if present as a bounded regular
+        // file next to the package (skipping symlinks and non-regular entries).
         let arch_label = match target.platform.to_arch() {
             Arch::X86_64 => "x64",
             Arch::Aarch64 => "arm64",
         };
         let sbom_name = format!("palisade-{}-{arch_label}.cdx.json", target.version);
         let sbom_src = loaded.targets_dir.join(&sbom_name);
-        if sbom_src.is_file() {
-            fs::copy(&sbom_src, out_targets.join(&sbom_name))
-                .map_err(|e| format!("cannot copy {}: {e}", sbom_src.display()))?;
+        if let Ok(meta) = fs::symlink_metadata(&sbom_src)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let sbom_bytes = read_bounded(&sbom_src, MAX_SBOM_BYTES)
+                .map_err(|e| format!("{}: {e}", sbom_src.display()))?;
+            fs::write(out_targets.join(&sbom_name), &sbom_bytes)
+                .map_err(|e| format!("cannot write {sbom_name}: {e}"))?;
         }
 
         exported_targets.push(json!({
@@ -853,4 +998,215 @@ pub fn run_bundle_export(args: BundleExportArgs) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pal-tuf-unit-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_b64_key(dir: &Path, name: &str, alg: SignatureAlgorithm) -> (PathBuf, TufKeyPair) {
+        let (pkcs8, kp) = TufKeyPair::generate_with_pkcs8(alg).unwrap();
+        let path = dir.join(name);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&*pkcs8);
+        fs::write(&path, b64).unwrap();
+        (path, kp)
+    }
+
+    fn setup_minimal_repo(
+        dir: &Path,
+        issued_at: Timestamp,
+        snapshot_expires: Timestamp,
+        snapshot_version: u64,
+        timestamp_version: u64,
+        ts_snapshot_version: u64,
+    ) -> (PathBuf, PathBuf, TufKeyPair, TufKeyPair) {
+        let meta = dir.join("metadata");
+        fs::create_dir_all(&meta).unwrap();
+        let (_, root_kp) = write_b64_key(dir, "root.b64", SignatureAlgorithm::Ed25519);
+        let (_, targets_kp) = write_b64_key(dir, "targets.b64", SignatureAlgorithm::Ed25519);
+        let (_, snap_kp) = write_b64_key(dir, "snapshot.b64", SignatureAlgorithm::Ed25519);
+        let (ts_key_path, ts_kp) = write_b64_key(dir, "timestamp.b64", SignatureAlgorithm::Ed25519);
+
+        let all_pub = vec![
+            root_kp.public_key().clone(),
+            targets_kp.public_key().clone(),
+            snap_kp.public_key().clone(),
+            ts_kp.public_key().clone(),
+        ];
+        let roles = RootRoles {
+            root: RoleDelegation::new(&[root_kp.kid()], 1).unwrap(),
+            targets: RoleDelegation::new(&[targets_kp.kid()], 1).unwrap(),
+            snapshot: RoleDelegation::new(&[snap_kp.kid()], 1).unwrap(),
+            timestamp: RoleDelegation::new(&[ts_kp.kid()], 1).unwrap(),
+        };
+        let root_doc = RootMetadata::new(
+            1,
+            issued_at,
+            after_days(issued_at, 365).unwrap(),
+            &all_pub,
+            roles,
+            Vec::new(),
+        )
+        .unwrap();
+        let root_bytes = SignedTufMetadata::sign(TufRole::Root, &root_doc, &[&root_kp])
+            .unwrap()
+            .encode(TufRole::Root)
+            .unwrap();
+        let targets_doc = TargetsMetadata {
+            spec_version: TUF_SPEC_VERSION,
+            role: TufRole::Targets,
+            version: 1,
+            issued_at,
+            expires_at: after_days(issued_at, 30).unwrap(),
+            targets: BoundedVec::default(),
+        };
+        let targets_bytes = SignedTufMetadata::sign(TufRole::Targets, &targets_doc, &[&targets_kp])
+            .unwrap()
+            .encode(TufRole::Targets)
+            .unwrap();
+        let snap_doc = SnapshotMetadata {
+            spec_version: TUF_SPEC_VERSION,
+            role: TufRole::Snapshot,
+            version: snapshot_version,
+            issued_at,
+            expires_at: snapshot_expires,
+            targets: MetaFileRef::of(TufRole::Targets, 1, &targets_bytes).unwrap(),
+        };
+        let snap_bytes = SignedTufMetadata::sign(TufRole::Snapshot, &snap_doc, &[&snap_kp])
+            .unwrap()
+            .encode(TufRole::Snapshot)
+            .unwrap();
+        let ts_doc = TimestampMetadata {
+            spec_version: TUF_SPEC_VERSION,
+            role: TufRole::Timestamp,
+            version: timestamp_version,
+            issued_at,
+            expires_at: after_days(issued_at, 7).unwrap(),
+            snapshot: MetaFileRef::of(TufRole::Snapshot, ts_snapshot_version, &snap_bytes).unwrap(),
+        };
+        let ts_bytes = SignedTufMetadata::sign(TufRole::Timestamp, &ts_doc, &[&ts_kp])
+            .unwrap()
+            .encode(TufRole::Timestamp)
+            .unwrap();
+
+        let root_path = meta.join("1.root.json");
+        fs::write(&root_path, &root_bytes).unwrap();
+        fs::write(meta.join("root.json"), &root_bytes).unwrap();
+        fs::write(meta.join("targets.json"), &targets_bytes).unwrap();
+        fs::write(meta.join("snapshot.json"), &snap_bytes).unwrap();
+        fs::write(meta.join("timestamp.json"), &ts_bytes).unwrap();
+        (root_path, ts_key_path, root_kp, ts_kp)
+    }
+
+    #[test]
+    fn tuf_refresh_rejects_snapshot_rollback_expired_snapshot_and_forged_timestamp() {
+        let current = now().unwrap();
+        let future = after_days(current, 14).unwrap();
+
+        // 1. Snapshot rollback (snapshot v1 < previous timestamp's snapshot v2) is rejected.
+        let dir1 = temp_dir("rollback");
+        let (root1, ts_key1, _, _) = setup_minimal_repo(&dir1, current, future, 1, 3, 2);
+        let err = run_tuf_refresh(TufRefreshArgs {
+            repo: dir1.clone(),
+            trusted_root: Some(root1),
+            expires_days: 7,
+            timestamp_key: Some(ts_key1),
+        })
+        .unwrap_err();
+        assert!(err.contains("rollback"), "{err}");
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. Expired snapshot is rejected.
+        let dir2 = temp_dir("expired-snap");
+        let past_issued =
+            Timestamp::from_unix_micros(current.unix_micros() - 30 * 86_400 * 1_000_000).unwrap();
+        let past_exp =
+            Timestamp::from_unix_micros(current.unix_micros() - 2 * 86_400 * 1_000_000).unwrap();
+        let (root2, ts_key2, _, _) = setup_minimal_repo(&dir2, past_issued, past_exp, 1, 1, 1);
+        let err = run_tuf_refresh(TufRefreshArgs {
+            repo: dir2.clone(),
+            trusted_root: Some(root2),
+            expires_days: 7,
+            timestamp_key: Some(ts_key2),
+        })
+        .unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+        let _ = fs::remove_dir_all(&dir2);
+
+        // 3. Forged/unsigned existing timestamp.json is rejected.
+        let dir3 = temp_dir("forged-ts");
+        let (root3, ts_key3, _, _) = setup_minimal_repo(&dir3, current, future, 1, 1, 1);
+        let (_, rogue_kp) = TufKeyPair::generate_with_pkcs8(SignatureAlgorithm::Ed25519).unwrap();
+        let snap_bytes = fs::read(dir3.join("metadata/snapshot.json")).unwrap();
+        let forged_ts = TimestampMetadata {
+            spec_version: TUF_SPEC_VERSION,
+            role: TufRole::Timestamp,
+            version: u64::MAX,
+            issued_at: current,
+            expires_at: future,
+            snapshot: MetaFileRef::of(TufRole::Snapshot, 1, &snap_bytes).unwrap(),
+        };
+        let forged_bytes = SignedTufMetadata::sign(TufRole::Timestamp, &forged_ts, &[&rogue_kp])
+            .unwrap()
+            .encode(TufRole::Timestamp)
+            .unwrap();
+        fs::write(dir3.join("metadata/timestamp.json"), forged_bytes).unwrap();
+        let err = run_tuf_refresh(TufRefreshArgs {
+            repo: dir3.clone(),
+            trusted_root: Some(root3),
+            expires_days: 7,
+            timestamp_key: Some(ts_key3),
+        })
+        .unwrap_err();
+        assert!(err.contains("signature verification"), "{err}");
+        let _ = fs::remove_dir_all(&dir3);
+
+        // 4. Same-version snapshot equivocation (validly-signed different snapshot at same version)
+        //    is rejected.
+        let dir4 = temp_dir("equivocation");
+        let (root4, ts_key4, _, _) = setup_minimal_repo(&dir4, current, future, 1, 1, 1);
+        let snap_key4 = read_tuf_key_file(&dir4.join("snapshot.b64")).unwrap();
+        let targets_bytes = fs::read(dir4.join("metadata/targets.json")).unwrap();
+        let equivocating_snap = SnapshotMetadata {
+            spec_version: TUF_SPEC_VERSION,
+            role: TufRole::Snapshot,
+            version: 1,
+            issued_at: current,
+            expires_at: after_days(current, 15).unwrap(),
+            targets: MetaFileRef::of(TufRole::Targets, 1, &targets_bytes).unwrap(),
+        };
+        let equivocating_bytes =
+            SignedTufMetadata::sign(TufRole::Snapshot, &equivocating_snap, &[&snap_key4])
+                .unwrap()
+                .encode(TufRole::Snapshot)
+                .unwrap();
+        fs::write(dir4.join("metadata/snapshot.json"), equivocating_bytes).unwrap();
+        let err = run_tuf_refresh(TufRefreshArgs {
+            repo: dir4.clone(),
+            trusted_root: Some(root4),
+            expires_days: 7,
+            timestamp_key: Some(ts_key4),
+        })
+        .unwrap_err();
+        assert!(err.contains("equivocation"), "{err}");
+        let _ = fs::remove_dir_all(&dir4);
+    }
+
+    #[test]
+    fn discover_root_chain_caps_length_at_64() {
+        let dir = temp_dir("root-chain-cap");
+        for ver in 2..=(u64::try_from(MAX_TUF_ROOT_CHAIN_LEN).unwrap() + 2) {
+            fs::write(dir.join(format!("{ver}.root.json")), b"{}").unwrap();
+        }
+        let err = discover_root_chain(&dir, 1).unwrap_err();
+        assert!(err.contains("exceeds maximum length"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

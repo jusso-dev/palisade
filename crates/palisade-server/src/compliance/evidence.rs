@@ -61,10 +61,49 @@ pub const MAX_AUDIT_EXCERPT: usize = 1_000;
 pub const MAX_LISTED_HOSTS: usize = 200;
 /// Default pack retention: 13 months.
 pub const DEFAULT_RETENTION_DAYS: u32 = 395;
+/// Maximum unexpired evidence packs retained per tenant.
+pub const MAX_PACKS_PER_TENANT: usize = 64;
 /// Largest total size of one attestation's documents.
 pub const MAX_ATTESTATION_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum manual attestations stored per tenant.
+pub const MAX_ATTESTATIONS_PER_TENANT: usize = 256;
+/// Maximum total attestation document bytes stored per tenant (64 MiB).
+pub const MAX_TENANT_ATTESTATION_BYTES: usize = 64 * 1024 * 1024;
 /// Longest attestation document name.
 pub const MAX_DOCUMENT_NAME_LEN: usize = 100;
+
+/// Error returned when a tenant exceeds its evidence storage quota.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvidenceQuotaError {
+    /// Tenant already holds [`MAX_ATTESTATIONS_PER_TENANT`] attestations.
+    TooManyAttestations {
+        /// Per-tenant attestation limit.
+        max: usize,
+    },
+    /// Tenant attestation documents would exceed [`MAX_TENANT_ATTESTATION_BYTES`].
+    AttestationBytesExceeded {
+        /// Per-tenant total document byte limit.
+        max_bytes: usize,
+    },
+}
+
+impl fmt::Display for EvidenceQuotaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyAttestations { max } => {
+                write!(f, "tenant already has the maximum of {max} attestations")
+            }
+            Self::AttestationBytesExceeded { max_bytes } => {
+                write!(
+                    f,
+                    "tenant attestation documents would exceed the {max_bytes}-byte quota"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for EvidenceQuotaError {}
 
 const DAY: i64 = 86_400;
 const YEAR: i64 = 365 * DAY;
@@ -2377,6 +2416,19 @@ impl EvidenceStore {
         };
         let mut packs = lock_tracked(&self.packs);
         packs.retain(|_, p| p.info.expires_at_secs > now_secs);
+        // Enforce a hard per-tenant bound on stored packs even under races.
+        let mut tenant_packs: Vec<(i64, String)> = packs
+            .values()
+            .filter(|p| p.info.tenant_id == tenant_id && p.info.id != id)
+            .map(|p| (p.info.created_at_secs, p.info.id.clone()))
+            .collect();
+        if tenant_packs.len() >= MAX_PACKS_PER_TENANT {
+            tenant_packs.sort();
+            let evict = tenant_packs.len() - MAX_PACKS_PER_TENANT + 1;
+            for (_, old_id) in tenant_packs.into_iter().take(evict) {
+                packs.remove(&old_id);
+            }
+        }
         packs.insert(
             id,
             StoredPack {
@@ -2385,6 +2437,15 @@ impl EvidenceStore {
             },
         );
         info
+    }
+
+    /// Number of unexpired evidence packs currently stored for `tenant_id`.
+    #[must_use]
+    pub fn active_pack_count(&self, tenant_id: &str, now_secs: i64) -> usize {
+        lock_tracked(&self.packs)
+            .values()
+            .filter(|p| p.info.tenant_id == tenant_id && p.info.expires_at_secs > now_secs)
+            .count()
     }
 
     /// Lets go of a pack's file, once the database holds it.
@@ -2433,9 +2494,82 @@ impl EvidenceStore {
             .and_then(|p| Some((p.info.clone(), Arc::clone(p.zip.as_ref()?))))
     }
 
-    /// Records a manual attestation.
+    /// Checks whether adding an attestation with `incoming_bytes` of document
+    /// data fits within the tenant's per-tenant count and byte limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvidenceQuotaError`] when the tenant has reached
+    /// [`MAX_ATTESTATIONS_PER_TENANT`] or would exceed
+    /// [`MAX_TENANT_ATTESTATION_BYTES`].
+    pub fn check_attestation_quota(
+        &self,
+        tenant_id: &str,
+        incoming_bytes: usize,
+    ) -> Result<(), EvidenceQuotaError> {
+        let guard = lock_tracked(&self.attestations);
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+        for existing in guard.values().filter(|a| a.tenant_id == tenant_id) {
+            count = count.saturating_add(1);
+            for doc in &existing.documents {
+                total_bytes = total_bytes.saturating_add(doc.content.len());
+            }
+        }
+        if count >= MAX_ATTESTATIONS_PER_TENANT {
+            return Err(EvidenceQuotaError::TooManyAttestations {
+                max: MAX_ATTESTATIONS_PER_TENANT,
+            });
+        }
+        if total_bytes.saturating_add(incoming_bytes) > MAX_TENANT_ATTESTATION_BYTES {
+            return Err(EvidenceQuotaError::AttestationBytesExceeded {
+                max_bytes: MAX_TENANT_ATTESTATION_BYTES,
+            });
+        }
+        Ok(())
+    }
+
+    /// Records a manual attestation, enforcing [`MAX_ATTESTATIONS_PER_TENANT`]
+    /// and [`MAX_TENANT_ATTESTATION_BYTES`] atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvidenceQuotaError`] when adding `attestation` would exceed
+    /// either per-tenant quota.
+    pub fn try_add_attestation(&self, attestation: Attestation) -> Result<(), EvidenceQuotaError> {
+        let mut guard = lock_tracked(&self.attestations);
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+        for existing in guard
+            .values()
+            .filter(|a| a.tenant_id == attestation.tenant_id)
+        {
+            count = count.saturating_add(1);
+            for doc in &existing.documents {
+                total_bytes = total_bytes.saturating_add(doc.content.len());
+            }
+        }
+        if count >= MAX_ATTESTATIONS_PER_TENANT {
+            return Err(EvidenceQuotaError::TooManyAttestations {
+                max: MAX_ATTESTATIONS_PER_TENANT,
+            });
+        }
+        let incoming_bytes: usize = attestation
+            .documents
+            .iter()
+            .fold(0usize, |acc, d| acc.saturating_add(d.content.len()));
+        if total_bytes.saturating_add(incoming_bytes) > MAX_TENANT_ATTESTATION_BYTES {
+            return Err(EvidenceQuotaError::AttestationBytesExceeded {
+                max_bytes: MAX_TENANT_ATTESTATION_BYTES,
+            });
+        }
+        guard.insert(attestation.id.clone(), attestation);
+        Ok(())
+    }
+
+    /// Records a manual attestation if within per-tenant count and byte limits.
     pub fn add_attestation(&self, attestation: Attestation) {
-        lock_tracked(&self.attestations).insert(attestation.id.clone(), attestation);
+        let _ = self.try_add_attestation(attestation);
     }
 
     /// Every attestation of `tenant_id`, by ID.

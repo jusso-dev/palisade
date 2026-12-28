@@ -12,11 +12,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::branding::{WCAG_AA_NORMAL_RATIO, contrast_ratio, is_valid_asset_uri};
 use crate::html::{
-    Html, MAX_MARKDOWN_CHARS, render_restricted_markdown, sanitize_markdown_url, url_encode,
+    Html, MAX_MARKDOWN_CHARS, expand_url_template, is_trusted_url_placeholder,
+    render_restricted_markdown_with_vars, sanitize_markdown_url, strip_ascii_prefix_ignore_case,
+    url_encode,
 };
 
 /// Maximum number of action buttons allowed on a single message dialog (#147).
 pub const MAX_ACTION_BUTTONS: usize = 4;
+
+/// Maximum number of language variants allowed on a single message template.
+pub const MAX_TEMPLATE_LANGUAGES: usize = 32;
+
+/// Maximum template name length in Unicode scalar values.
+pub const MAX_TEMPLATE_NAME_CHARS: usize = 128;
+
+/// Maximum localised dialog title length in Unicode scalar values.
+pub const MAX_TEMPLATE_TITLE_CHARS: usize = 256;
+
+/// Maximum unsigned-publisher label length in Unicode scalar values.
+pub const MAX_UNSIGNED_PUBLISHER_LABEL_CHARS: usize = 128;
+
+/// Maximum action button label length in Unicode scalar values.
+pub const MAX_BUTTON_LABEL_CHARS: usize = 64;
+
+/// Maximum action button target template length in Unicode scalar values.
+pub const MAX_BUTTON_TARGET_CHARS: usize = 2_048;
+
+/// Maximum `mailto:` subject template length in Unicode scalar values.
+pub const MAX_MAILTO_SUBJECT_CHARS: usize = 256;
+
+/// Maximum `mailto:` body template length in Unicode scalar values.
+pub const MAX_MAILTO_BODY_CHARS: usize = 2_000;
+
+/// Maximum number of diagnostics emitted by [`lint_template`].
+pub const MAX_LINT_DIAGNOSTICS: usize = 64;
 
 /// Maximum substituted variable value length before truncation with `…` (#147).
 pub const MAX_VAR_VALUE_CHARS: usize = 260;
@@ -1503,7 +1532,7 @@ impl PreviewScenario {
 /// Escaping context applied when substituting variables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscapeContext {
-    /// Plain text / Markdown source (later HTML-escaped by [`render_restricted_markdown`]).
+    /// Plain text / Markdown source (later HTML-escaped by [`crate::html::render_restricted_markdown`]).
     PlainText,
     /// URL query parameter / `mailto:` subject or body (percent-encoded).
     UrlParam,
@@ -1561,9 +1590,16 @@ pub fn render_message(
         None => (tpl.name.as_str(), ""),
     };
 
-    let title = render_template(raw_title, ctx, EscapeContext::PlainText);
-    let expanded_body = render_template(raw_body, ctx, EscapeContext::PlainText);
-    let body_html = render_restricted_markdown(&expanded_body);
+    let bounded_title: String = raw_title.chars().take(MAX_TEMPLATE_TITLE_CHARS).collect();
+    let title = render_template(&bounded_title, ctx, EscapeContext::PlainText);
+    // Evaluate conditional template blocks first, then parse Markdown structure
+    // BEFORE substituting untrusted variables ({file.name}, {file.path},
+    // {process.cmdline}) so endpoint-controlled values can never inject
+    // phishing links or break out of code/emphasis spans.
+    let bounded_body: String = raw_body.chars().take(MAX_MARKDOWN_CHARS * 2).collect();
+    let evaluated_body = eval_blocks(&bounded_body, ctx, 0);
+    let resolver = |key: &str| ctx.get(key);
+    let body_html = render_restricted_markdown_with_vars(&evaluated_body, Some(&resolver));
 
     let mut buttons = Vec::new();
     for btn in tpl.buttons.iter().take(MAX_ACTION_BUTTONS) {
@@ -1574,7 +1610,8 @@ pub fn render_message(
         if !requests_enabled && btn.kind == ButtonKind::Request {
             continue;
         }
-        let label = render_template(&btn.label, ctx, EscapeContext::PlainText);
+        let bounded_label: String = btn.label.chars().take(MAX_BUTTON_LABEL_CHARS).collect();
+        let label = render_template(&bounded_label, ctx, EscapeContext::PlainText);
         let href = build_button_href(btn, ctx);
         buttons.push(RenderedButton {
             kind: btn.kind,
@@ -1593,33 +1630,53 @@ pub fn render_message(
 }
 
 fn build_button_href(btn: &ActionButton, ctx: &VariableContext) -> Option<String> {
+    let resolver = |key: &str| ctx.get(key);
     match btn.kind {
         ButtonKind::Link => {
             let target = btn.target_template.as_deref()?;
-            let expanded = render_template(target, ctx, EscapeContext::UrlParam);
-            sanitize_markdown_url(&expanded).map(str::to_owned)
+            let bounded: String = target.chars().take(MAX_BUTTON_TARGET_CHARS).collect();
+            let evaluated = eval_blocks(&bounded, ctx, 0);
+            let expanded = expand_url_template(&evaluated, Some(&resolver))?;
+            strip_ascii_prefix_ignore_case(&expanded, "https://")
+                .is_some()
+                .then_some(expanded)
         }
         ButtonKind::Mailto => {
             let target = btn.target_template.as_deref()?;
-            let raw_addr = render_template(target, ctx, EscapeContext::PlainText);
-            let base = if raw_addr.to_ascii_lowercase().starts_with("mailto:") {
-                raw_addr
+            let bounded: String = target.chars().take(MAX_BUTTON_TARGET_CHARS).collect();
+            let evaluated = eval_blocks(&bounded, ctx, 0);
+            let trimmed = evaluated.trim();
+            let mailto_tpl = if strip_ascii_prefix_ignore_case(trimmed, "mailto:").is_some() {
+                trimmed.to_owned()
             } else {
-                format!("mailto:{raw_addr}")
+                format!("mailto:{trimmed}")
             };
+            let base = expand_url_template(&mailto_tpl, Some(&resolver))?;
+            strip_ascii_prefix_ignore_case(&base, "mailto:")?;
             let mut query_parts = Vec::new();
             if let Some(subj) = &btn.mailto_subject_template {
-                let s = url_encode(&render_template(subj, ctx, EscapeContext::PlainText));
+                let bounded_subj: String = subj.chars().take(MAX_MAILTO_SUBJECT_CHARS).collect();
+                let s = url_encode(&render_template(
+                    &bounded_subj,
+                    ctx,
+                    EscapeContext::PlainText,
+                ));
                 query_parts.push(format!("subject={s}"));
             }
             if let Some(body) = &btn.mailto_body_template {
-                let b = url_encode(&render_template(body, ctx, EscapeContext::PlainText));
+                let bounded_body: String = body.chars().take(MAX_MAILTO_BODY_CHARS).collect();
+                let b = url_encode(&render_template(
+                    &bounded_body,
+                    ctx,
+                    EscapeContext::PlainText,
+                ));
                 query_parts.push(format!("body={b}"));
             }
             let full = if query_parts.is_empty() {
                 base
             } else {
-                format!("{base}?{}", query_parts.join("&"))
+                let sep = if base.contains('?') { '&' } else { '?' };
+                format!("{base}{sep}{}", query_parts.join("&"))
             };
             sanitize_markdown_url(&full).map(str::to_owned)
         }
@@ -1648,6 +1705,22 @@ pub struct TemplateLintDiagnostic {
     pub message: String,
 }
 
+fn exceeds_max_chars(s: &str, max_chars: usize) -> bool {
+    s.chars().nth(max_chars).is_some()
+}
+
+fn push_diag(diags: &mut Vec<TemplateLintDiagnostic>, diag: TemplateLintDiagnostic) {
+    if diags.len() < MAX_LINT_DIAGNOSTICS {
+        diags.push(diag);
+    } else if diag.severity == LintSeverity::Error
+        && let Some(pos) = diags
+            .iter()
+            .rposition(|d| d.severity == LintSeverity::Warning)
+    {
+        diags[pos] = diag;
+    }
+}
+
 /// Lints a [`MessageTemplate`] for unknown variables, disallowed URL schemes,
 /// contrast failures, missing required fields, oversized banner images, and
 /// button/body constraints (#147).
@@ -1656,19 +1729,45 @@ pub fn lint_template(tpl: &MessageTemplate) -> Vec<TemplateLintDiagnostic> {
     let mut diags = Vec::new();
 
     if tpl.name.trim().is_empty() {
-        diags.push(TemplateLintDiagnostic {
-            severity: LintSeverity::Error,
-            code: "missing_name",
-            message: "Template name is required".to_owned(),
-        });
+        push_diag(
+            &mut diags,
+            TemplateLintDiagnostic {
+                severity: LintSeverity::Error,
+                code: "missing_name",
+                message: "Template name is required".to_owned(),
+            },
+        );
+    } else if exceeds_max_chars(&tpl.name, MAX_TEMPLATE_NAME_CHARS) {
+        push_diag(
+            &mut diags,
+            TemplateLintDiagnostic {
+                severity: LintSeverity::Error,
+                code: "name_too_long",
+                message: format!("Template name exceeds {MAX_TEMPLATE_NAME_CHARS} characters"),
+            },
+        );
     }
 
     if tpl.languages.is_empty() {
-        diags.push(TemplateLintDiagnostic {
-            severity: LintSeverity::Error,
-            code: "missing_languages",
-            message: "Template must include at least one language variant".to_owned(),
-        });
+        push_diag(
+            &mut diags,
+            TemplateLintDiagnostic {
+                severity: LintSeverity::Error,
+                code: "missing_languages",
+                message: "Template must include at least one language variant".to_owned(),
+            },
+        );
+    } else if tpl.languages.len() > MAX_TEMPLATE_LANGUAGES {
+        push_diag(
+            &mut diags,
+            TemplateLintDiagnostic {
+                severity: LintSeverity::Error,
+                code: "too_many_languages",
+                message: format!(
+                    "At most {MAX_TEMPLATE_LANGUAGES} language variants are permitted"
+                ),
+            },
+        );
     }
 
     // Banner checks
@@ -1677,19 +1776,25 @@ pub fn lint_template(tpl: &MessageTemplate) -> Vec<TemplateLintDiagnostic> {
             background_hex,
             text_hex,
         } => match contrast_ratio(text_hex, background_hex) {
-            None => diags.push(TemplateLintDiagnostic {
-                severity: LintSeverity::Error,
-                code: "invalid_colour",
-                message: "Banner background and text colours must be valid #RRGGBB hex codes"
-                    .to_owned(),
-            }),
-            Some(ratio) if ratio < WCAG_AA_NORMAL_RATIO => diags.push(TemplateLintDiagnostic {
-                severity: LintSeverity::Error,
-                code: "contrast_too_low",
-                message: format!(
-                    "Banner contrast ratio {ratio:.2}:1 is below WCAG AA ({WCAG_AA_NORMAL_RATIO:.1}:1)"
-                ),
-            }),
+            None => push_diag(
+                &mut diags,
+                TemplateLintDiagnostic {
+                    severity: LintSeverity::Error,
+                    code: "invalid_colour",
+                    message: "Banner background and text colours must be valid #RRGGBB hex codes"
+                        .to_owned(),
+                },
+            ),
+            Some(ratio) if ratio < WCAG_AA_NORMAL_RATIO => push_diag(
+                &mut diags,
+                TemplateLintDiagnostic {
+                    severity: LintSeverity::Error,
+                    code: "contrast_too_low",
+                    message: format!(
+                        "Banner contrast ratio {ratio:.2}:1 is below WCAG AA ({WCAG_AA_NORMAL_RATIO:.1}:1)"
+                    ),
+                },
+            ),
             Some(_) => {}
         },
         BannerConfig::Image {
@@ -1700,121 +1805,267 @@ pub fn lint_template(tpl: &MessageTemplate) -> Vec<TemplateLintDiagnostic> {
             text_hex,
         } => {
             if !is_valid_asset_uri(uri) {
-                diags.push(TemplateLintDiagnostic {
-                    severity: LintSeverity::Error,
-                    code: "invalid_banner_uri",
-                    message: "Banner image URI must be /assets/... or https://".to_owned(),
-                });
+                push_diag(
+                    &mut diags,
+                    TemplateLintDiagnostic {
+                        severity: LintSeverity::Error,
+                        code: "invalid_banner_uri",
+                        message: "Banner image URI must be /assets/... or https://".to_owned(),
+                    },
+                );
             }
             if *width_px > MAX_BANNER_IMAGE_WIDTH || *height_px > MAX_BANNER_IMAGE_HEIGHT {
-                diags.push(TemplateLintDiagnostic {
-                    severity: LintSeverity::Error,
-                    code: "banner_dimensions_exceeded",
-                    message: format!(
-                        "Banner image {width_px}x{height_px} exceeds {MAX_BANNER_IMAGE_WIDTH}x{MAX_BANNER_IMAGE_HEIGHT} px limit"
-                    ),
-                });
+                push_diag(
+                    &mut diags,
+                    TemplateLintDiagnostic {
+                        severity: LintSeverity::Error,
+                        code: "banner_dimensions_exceeded",
+                        message: format!(
+                            "Banner image {width_px}x{height_px} exceeds {MAX_BANNER_IMAGE_WIDTH}x{MAX_BANNER_IMAGE_HEIGHT} px limit"
+                        ),
+                    },
+                );
             }
             if *size_bytes > MAX_BANNER_IMAGE_BYTES {
-                diags.push(TemplateLintDiagnostic {
-                    severity: LintSeverity::Error,
-                    code: "banner_size_exceeded",
-                    message: format!(
-                        "Banner image size ({size_bytes} bytes) exceeds {MAX_BANNER_IMAGE_BYTES} byte limit"
-                    ),
-                });
+                push_diag(
+                    &mut diags,
+                    TemplateLintDiagnostic {
+                        severity: LintSeverity::Error,
+                        code: "banner_size_exceeded",
+                        message: format!(
+                            "Banner image size ({size_bytes} bytes) exceeds {MAX_BANNER_IMAGE_BYTES} byte limit"
+                        ),
+                    },
+                );
             }
             if crate::branding::parse_hex_color(text_hex).is_none() {
-                diags.push(TemplateLintDiagnostic {
-                    severity: LintSeverity::Error,
-                    code: "invalid_colour",
-                    message: "Header text colour must be a valid #RRGGBB hex code".to_owned(),
-                });
+                push_diag(
+                    &mut diags,
+                    TemplateLintDiagnostic {
+                        severity: LintSeverity::Error,
+                        code: "invalid_colour",
+                        message: "Header text colour must be a valid #RRGGBB hex code".to_owned(),
+                    },
+                );
             }
         }
     }
 
     // Buttons checks
     if tpl.buttons.len() > MAX_ACTION_BUTTONS {
-        diags.push(TemplateLintDiagnostic {
-            severity: LintSeverity::Error,
-            code: "too_many_buttons",
-            message: format!("At most {MAX_ACTION_BUTTONS} action buttons are permitted"),
-        });
+        push_diag(
+            &mut diags,
+            TemplateLintDiagnostic {
+                severity: LintSeverity::Error,
+                code: "too_many_buttons",
+                message: format!("At most {MAX_ACTION_BUTTONS} action buttons are permitted"),
+            },
+        );
     }
     let default_count = tpl
         .buttons
         .iter()
+        .take(MAX_ACTION_BUTTONS)
         .filter(|b| b.visible && b.is_default)
         .count();
     if default_count > 1 {
-        diags.push(TemplateLintDiagnostic {
-            severity: LintSeverity::Error,
-            code: "multiple_default_buttons",
-            message: "At most one visible button may be marked as default".to_owned(),
-        });
-    }
-    for btn in &tpl.buttons {
-        if btn.visible && btn.label.trim().is_empty() {
-            diags.push(TemplateLintDiagnostic {
+        push_diag(
+            &mut diags,
+            TemplateLintDiagnostic {
                 severity: LintSeverity::Error,
-                code: "empty_button_label",
-                message: "Visible action buttons must have a non-empty label".to_owned(),
-            });
-        }
-        if matches!(btn.kind, ButtonKind::Link | ButtonKind::Mailto) {
-            match btn.target_template.as_deref().map(str::trim) {
-                None | Some("") => diags.push(TemplateLintDiagnostic {
+                code: "multiple_default_buttons",
+                message: "At most one visible button may be marked as default".to_owned(),
+            },
+        );
+    }
+    for btn in tpl.buttons.iter().take(MAX_ACTION_BUTTONS) {
+        if btn.visible && btn.label.trim().is_empty() {
+            push_diag(
+                &mut diags,
+                TemplateLintDiagnostic {
                     severity: LintSeverity::Error,
-                    code: "missing_button_target",
-                    message: format!(
-                        "Button '{}' ({:?}) requires a target URL or email",
-                        btn.label, btn.kind
-                    ),
-                }),
-                Some(target) => {
-                    check_target_scheme(target, btn.kind, &mut diags);
-                    check_unknown_vars(target, &mut diags);
+                    code: "empty_button_label",
+                    message: "Visible action buttons must have a non-empty label".to_owned(),
+                },
+            );
+        } else if exceeds_max_chars(&btn.label, MAX_BUTTON_LABEL_CHARS) {
+            push_diag(
+                &mut diags,
+                TemplateLintDiagnostic {
+                    severity: LintSeverity::Error,
+                    code: "button_label_too_long",
+                    message: format!("Button label exceeds {MAX_BUTTON_LABEL_CHARS} characters"),
+                },
+            );
+        } else {
+            check_unknown_vars(&btn.label, &mut diags);
+        }
+
+        if matches!(btn.kind, ButtonKind::Link | ButtonKind::Mailto) {
+            match btn.target_template.as_deref() {
+                None => push_diag(
+                    &mut diags,
+                    TemplateLintDiagnostic {
+                        severity: LintSeverity::Error,
+                        code: "missing_button_target",
+                        message: format!(
+                            "Button '{}' ({:?}) requires a target URL or email",
+                            truncate_with_ellipsis(&btn.label, MAX_BUTTON_LABEL_CHARS),
+                            btn.kind
+                        ),
+                    },
+                ),
+                Some(raw_target) if exceeds_max_chars(raw_target, MAX_BUTTON_TARGET_CHARS) => {
+                    push_diag(
+                        &mut diags,
+                        TemplateLintDiagnostic {
+                            severity: LintSeverity::Error,
+                            code: "button_target_too_long",
+                            message: format!(
+                                "Button target template exceeds {MAX_BUTTON_TARGET_CHARS} characters"
+                            ),
+                        },
+                    );
+                }
+                Some(raw_target) => {
+                    let target = raw_target.trim();
+                    if target.is_empty() {
+                        push_diag(
+                            &mut diags,
+                            TemplateLintDiagnostic {
+                                severity: LintSeverity::Error,
+                                code: "missing_button_target",
+                                message: format!(
+                                    "Button '{}' ({:?}) requires a target URL or email",
+                                    truncate_with_ellipsis(&btn.label, MAX_BUTTON_LABEL_CHARS),
+                                    btn.kind
+                                ),
+                            },
+                        );
+                    } else {
+                        check_target_scheme(target, btn.kind, &mut diags);
+                        check_unknown_vars(target, &mut diags);
+                    }
                 }
             }
+        } else if let Some(t) = &btn.target_template
+            && exceeds_max_chars(t, MAX_BUTTON_TARGET_CHARS)
+        {
+            push_diag(
+                &mut diags,
+                TemplateLintDiagnostic {
+                    severity: LintSeverity::Error,
+                    code: "button_target_too_long",
+                    message: format!(
+                        "Button target template exceeds {MAX_BUTTON_TARGET_CHARS} characters"
+                    ),
+                },
+            );
         }
+
         if let Some(s) = &btn.mailto_subject_template {
-            check_unknown_vars(s, &mut diags);
+            if exceeds_max_chars(s, MAX_MAILTO_SUBJECT_CHARS) {
+                push_diag(
+                    &mut diags,
+                    TemplateLintDiagnostic {
+                        severity: LintSeverity::Error,
+                        code: "mailto_subject_too_long",
+                        message: format!(
+                            "Mailto subject template exceeds {MAX_MAILTO_SUBJECT_CHARS} characters"
+                        ),
+                    },
+                );
+            } else {
+                check_unknown_vars(s, &mut diags);
+            }
         }
         if let Some(b) = &btn.mailto_body_template {
-            check_unknown_vars(b, &mut diags);
+            if exceeds_max_chars(b, MAX_MAILTO_BODY_CHARS) {
+                push_diag(
+                    &mut diags,
+                    TemplateLintDiagnostic {
+                        severity: LintSeverity::Error,
+                        code: "mailto_body_too_long",
+                        message: format!(
+                            "Mailto body template exceeds {MAX_MAILTO_BODY_CHARS} characters"
+                        ),
+                    },
+                );
+            } else {
+                check_unknown_vars(b, &mut diags);
+            }
         }
     }
 
-    // Per-language copy checks
-    for (lang, copy) in &tpl.languages {
+    // Per-language copy checks (bounded to MAX_TEMPLATE_LANGUAGES)
+    for (lang, copy) in tpl.languages.iter().take(MAX_TEMPLATE_LANGUAGES) {
+        let safe_lang = truncate_with_ellipsis(lang, 35);
         if copy.title.trim().is_empty() {
-            diags.push(TemplateLintDiagnostic {
-                severity: LintSeverity::Error,
-                code: "missing_title",
-                message: format!("Title is required for locale '{lang}'"),
-            });
+            push_diag(
+                &mut diags,
+                TemplateLintDiagnostic {
+                    severity: LintSeverity::Error,
+                    code: "missing_title",
+                    message: format!("Title is required for locale '{safe_lang}'"),
+                },
+            );
+        } else if exceeds_max_chars(&copy.title, MAX_TEMPLATE_TITLE_CHARS) {
+            push_diag(
+                &mut diags,
+                TemplateLintDiagnostic {
+                    severity: LintSeverity::Error,
+                    code: "title_too_long",
+                    message: format!(
+                        "Title for locale '{safe_lang}' exceeds {MAX_TEMPLATE_TITLE_CHARS} characters"
+                    ),
+                },
+            );
+        } else {
+            check_unknown_vars(&copy.title, &mut diags);
         }
-        if copy.body_markdown.chars().count() > MAX_MARKDOWN_CHARS {
-            diags.push(TemplateLintDiagnostic {
-                severity: LintSeverity::Error,
-                code: "body_too_long",
-                message: format!(
-                    "Body for locale '{lang}' exceeds {MAX_MARKDOWN_CHARS} characters"
-                ),
-            });
+
+        if exceeds_max_chars(
+            &copy.unsigned_publisher_label,
+            MAX_UNSIGNED_PUBLISHER_LABEL_CHARS,
+        ) {
+            push_diag(
+                &mut diags,
+                TemplateLintDiagnostic {
+                    severity: LintSeverity::Error,
+                    code: "unsigned_publisher_label_too_long",
+                    message: format!(
+                        "Unsigned publisher label for locale '{safe_lang}' exceeds {MAX_UNSIGNED_PUBLISHER_LABEL_CHARS} characters"
+                    ),
+                },
+            );
         }
-        check_unknown_vars(&copy.title, &mut diags);
-        check_unknown_vars(&copy.body_markdown, &mut diags);
-        check_markdown_links(&copy.body_markdown, &mut diags);
+
+        if exceeds_max_chars(&copy.body_markdown, MAX_MARKDOWN_CHARS) {
+            push_diag(
+                &mut diags,
+                TemplateLintDiagnostic {
+                    severity: LintSeverity::Error,
+                    code: "body_too_long",
+                    message: format!(
+                        "Body for locale '{safe_lang}' exceeds {MAX_MARKDOWN_CHARS} characters"
+                    ),
+                },
+            );
+        } else {
+            check_unknown_vars(&copy.body_markdown, &mut diags);
+            check_markdown_links(&copy.body_markdown, &mut diags);
+        }
     }
 
     if tpl.options.silent_ui_only {
-        diags.push(TemplateLintDiagnostic {
-            severity: LintSeverity::Warning,
-            code: "silent_ui_notice",
-            message: "Silent mode suppresses endpoint UI only; audit and execution events are always logged (ISM-1660).".to_owned(),
-        });
+        push_diag(
+            &mut diags,
+            TemplateLintDiagnostic {
+                severity: LintSeverity::Warning,
+                code: "silent_ui_notice",
+                message: "Silent mode suppresses endpoint UI only; audit and execution events are always logged (ISM-1660).".to_owned(),
+            },
+        );
     }
 
     diags
@@ -1827,19 +2078,33 @@ fn check_target_scheme(target: &str, kind: ButtonKind, diags: &mut Vec<TemplateL
         || lower.starts_with("file:")
         || lower.starts_with("vbscript:")
     {
-        diags.push(TemplateLintDiagnostic {
-            severity: LintSeverity::Error,
-            code: "disallowed_url_scheme",
-            message: format!("Disallowed URL scheme in button target: {target}"),
-        });
+        push_diag(
+            diags,
+            TemplateLintDiagnostic {
+                severity: LintSeverity::Error,
+                code: "disallowed_url_scheme",
+                message: format!(
+                    "Disallowed URL scheme in button target: {}",
+                    truncate_with_ellipsis(target, 128)
+                ),
+            },
+        );
         return;
     }
-    if kind == ButtonKind::Link && !lower.starts_with("https://") && !target.starts_with('{') {
-        diags.push(TemplateLintDiagnostic {
-            severity: LintSeverity::Error,
-            code: "disallowed_url_scheme",
-            message: "Link button targets must start with https://".to_owned(),
-        });
+    if kind == ButtonKind::Link
+        && !lower.starts_with("https://")
+        && !is_trusted_url_placeholder(target)
+    {
+        push_diag(
+            diags,
+            TemplateLintDiagnostic {
+                severity: LintSeverity::Error,
+                code: "disallowed_url_scheme",
+                message:
+                    "Link button targets must start with https:// or be a trusted URL variable"
+                        .to_owned(),
+            },
+        );
     }
 }
 
@@ -1852,16 +2117,21 @@ fn check_markdown_links(body: &str, diags: &mut Vec<TemplateLintDiagnostic>) {
         };
         let url = after[..close].trim();
         let lower = url.to_ascii_lowercase();
-        let allowed =
-            lower.starts_with("https://") || lower.starts_with("mailto:") || url.starts_with('{');
+        let allowed = lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+            || is_trusted_url_placeholder(url);
         if !allowed {
-            diags.push(TemplateLintDiagnostic {
-                severity: LintSeverity::Error,
-                code: "disallowed_url_scheme",
-                message: format!(
-                    "Disallowed link scheme in Markdown body (only https: and mailto: allowed): {url}"
-                ),
-            });
+            push_diag(
+                diags,
+                TemplateLintDiagnostic {
+                    severity: LintSeverity::Error,
+                    code: "disallowed_url_scheme",
+                    message: format!(
+                        "Disallowed link scheme in Markdown body (only https: and mailto: allowed): {}",
+                        truncate_with_ellipsis(url, 128)
+                    ),
+                },
+            );
         }
         rest = &after[close + 1..];
     }
@@ -1870,7 +2140,7 @@ fn check_markdown_links(body: &str, diags: &mut Vec<TemplateLintDiagnostic>) {
 fn check_unknown_vars(text: &str, diags: &mut Vec<TemplateLintDiagnostic>) {
     let mut i = 0usize;
     let bytes = text.as_bytes();
-    while i < bytes.len() {
+    while i < bytes.len() && diags.len() < MAX_LINT_DIAGNOSTICS {
         let rest = &text[i..];
         if rest.starts_with("{{") {
             if let Some(end) = rest.find("}}") {
@@ -1879,25 +2149,35 @@ fn check_unknown_vars(text: &str, diags: &mut Vec<TemplateLintDiagnostic>) {
             }
             break;
         }
-        if let Some(after) = rest.strip_prefix('{')
-            && let Some(end) = after.find('}')
-        {
+        if let Some(after) = rest.strip_prefix('{') {
+            let Some(end) = after.find('}') else {
+                break;
+            };
             let key = after[..end].trim();
             if !key.is_empty() && !key.starts_with('#') && !key.starts_with('/') {
                 if !is_known_variable(key) {
-                    diags.push(TemplateLintDiagnostic {
-                        severity: LintSeverity::Warning,
-                        code: "unknown_variable",
-                        message: format!("Unknown template variable '{{{key}}}' renders as empty"),
-                    });
+                    push_diag(
+                        diags,
+                        TemplateLintDiagnostic {
+                            severity: LintSeverity::Warning,
+                            code: "unknown_variable",
+                            message: format!(
+                                "Unknown template variable '{{{}}}' renders as empty",
+                                truncate_with_ellipsis(key, 64)
+                            ),
+                        },
+                    );
                 } else if is_sensitive_variable(key) {
-                    diags.push(TemplateLintDiagnostic {
-                        severity: LintSeverity::Warning,
-                        code: "sensitive_variable",
-                        message: format!(
-                            "Sensitive variable '{{{key}}}' renders only when tenant enables allow_sensitive_vars"
-                        ),
-                    });
+                    push_diag(
+                        diags,
+                        TemplateLintDiagnostic {
+                            severity: LintSeverity::Warning,
+                            code: "sensitive_variable",
+                            message: format!(
+                                "Sensitive variable '{{{key}}}' renders only when tenant enables allow_sensitive_vars"
+                            ),
+                        },
+                    );
                 }
             }
             i += 1 + end + 1;
@@ -2071,8 +2351,11 @@ fn substitute_variables(input: &str, ctx: &VariableContext, escape: EscapeContex
         let rest = &input[i..];
         if let Some(after) = rest.strip_prefix('{')
             && !after.starts_with('{')
-            && let Some(end) = after.find('}')
         {
+            let Some(end) = after.find('}') else {
+                out.push_str(rest);
+                break;
+            };
             let key = after[..end].trim();
             if !key.is_empty() && !key.contains(char::is_whitespace) {
                 let val = ctx.get(key);

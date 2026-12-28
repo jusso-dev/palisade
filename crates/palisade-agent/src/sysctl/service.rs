@@ -119,36 +119,234 @@ pub fn parse_service_command(command_line: &str) -> Vec<ServiceCommand> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PsToken {
+    Word(String),
+    Comma,
+    Sep,
+}
+
+fn extract_ps_script(command_line: &str) -> String {
+    let args = split_args(command_line);
+    let mut i = 1;
+    while i < args.len() {
+        let lower = args[i].to_ascii_lowercase();
+        if let Some((flag, inline)) = args[i].split_once(':')
+            && matches!(flag.to_ascii_lowercase().as_str(), "-c" | "-command")
+            && i + 1 == args.len()
+        {
+            return inline.to_owned();
+        }
+        if matches!(lower.as_str(), "-c" | "-command") {
+            if i + 2 == args.len() {
+                return args[i + 1].clone();
+            }
+            break;
+        }
+        if matches!(
+            lower.as_str(),
+            "-executionpolicy" | "-ep" | "-windowstyle" | "-w" | "-inputformat" | "-outputformat"
+        ) {
+            i += 2;
+            continue;
+        }
+        if lower.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if i + 1 == args.len() {
+            return args[i].clone();
+        }
+        break;
+    }
+    command_line.to_owned()
+}
+
+fn lex_ps_tokens(script: &str) -> Vec<PsToken> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == ' ' || ch == '\t' {
+            i += 1;
+            continue;
+        }
+        if matches!(ch, ';' | '|' | '\n' | '\r' | '{' | '}' | '(' | ')') {
+            tokens.push(PsToken::Sep);
+            i += 1;
+            continue;
+        }
+        if ch == '&' && chars.get(i + 1) == Some(&'&') {
+            tokens.push(PsToken::Sep);
+            i += 2;
+            continue;
+        }
+        if ch == ',' {
+            tokens.push(PsToken::Comma);
+            i += 1;
+            continue;
+        }
+        let mut word = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            if matches!(
+                c,
+                ' ' | '\t' | ';' | '|' | '\n' | '\r' | '{' | '}' | '(' | ')' | ','
+            ) || (c == '&' && chars.get(i + 1) == Some(&'&'))
+            {
+                break;
+            }
+            if c == '\'' {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            word.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        word.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            } else if c == '"' {
+                i += 1;
+                while i < chars.len() {
+                    if matches!(chars[i], '\\' | '`') && chars.get(i + 1) == Some(&'"') {
+                        word.push('"');
+                        i += 2;
+                    } else if chars[i] == '"' {
+                        if chars.get(i + 1) == Some(&'"') {
+                            word.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        word.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            } else {
+                word.push(c);
+                i += 1;
+            }
+        }
+        if !word.is_empty() {
+            tokens.push(PsToken::Word(word));
+        }
+    }
+    tokens
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PsParamState {
+    Ready,
+    CollectingTarget { expect_next: bool },
+    SkippingValue { expect_next: bool },
+}
+
 fn parse_powershell(command_line: &str) -> Vec<ServiceCommand> {
+    let script = extract_ps_script(command_line);
+    let tokens = lex_ps_tokens(&script);
     let mut out = Vec::new();
-    for statement in command_line.split([';', '\n', '|']) {
-        let tokens: Vec<&str> = statement
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .map(|t| t.trim_matches(['"', '\'']))
-            .filter(|t| !t.is_empty())
-            .collect();
-        let Some(at) = tokens
-            .iter()
-            .position(|t| cmdlet_operation(&t.to_ascii_lowercase()).is_some())
-        else {
+    for statement in tokens.split(|t| *t == PsToken::Sep) {
+        let Some(at) = statement.iter().position(|t| {
+            matches!(t, PsToken::Word(w) if cmdlet_operation(&w.to_ascii_lowercase()).is_some())
+        }) else {
             continue;
         };
-        let Some(operation) = cmdlet_operation(&tokens[at].to_ascii_lowercase()) else {
+        let PsToken::Word(cmd_word) = &statement[at] else {
             continue;
         };
-        let mut named = false;
-        let mut positional = true;
-        for t in &tokens[at + 1..] {
-            if t.starts_with('-') {
-                let l = t.to_ascii_lowercase();
-                named = l == "-name" || l == "-displayname" || l == "-servicename";
-                positional = false;
-            } else if named || positional {
-                out.push(ServiceCommand {
-                    service: (*t).to_owned(),
-                    operation,
-                });
-                positional = false;
+        let Some(operation) = cmdlet_operation(&cmd_word.to_ascii_lowercase()) else {
+            continue;
+        };
+        let mut positional_taken = false;
+        let mut state = PsParamState::Ready;
+        for token in &statement[at + 1..] {
+            match token {
+                PsToken::Sep => break,
+                PsToken::Comma => match state {
+                    PsParamState::CollectingTarget { .. } => {
+                        state = PsParamState::CollectingTarget { expect_next: true };
+                    }
+                    PsParamState::SkippingValue { .. } => {
+                        state = PsParamState::SkippingValue { expect_next: true };
+                    }
+                    PsParamState::Ready => {}
+                },
+                PsToken::Word(w) => {
+                    if w.starts_with('-') && w.len() > 1 {
+                        let (flag, colon_val) = match w.split_once(':') {
+                            Some((f, v)) => (f, Some(v)),
+                            None => (w.as_str(), None),
+                        };
+                        let flag_lower = flag.to_ascii_lowercase();
+                        if matches!(
+                            flag_lower.as_str(),
+                            "-name" | "-displayname" | "-servicename"
+                        ) {
+                            positional_taken = true;
+                            if let Some(val) = colon_val {
+                                if !val.is_empty() {
+                                    out.push(ServiceCommand {
+                                        service: val.to_owned(),
+                                        operation,
+                                    });
+                                }
+                                state = PsParamState::CollectingTarget { expect_next: false };
+                            } else {
+                                state = PsParamState::CollectingTarget { expect_next: true };
+                            }
+                        } else if colon_val.is_some() {
+                            state = PsParamState::SkippingValue { expect_next: false };
+                        } else if matches!(
+                            flag_lower.as_str(),
+                            "-force"
+                                | "-passthru"
+                                | "-nowait"
+                                | "-confirm"
+                                | "-whatif"
+                                | "-verbose"
+                                | "-debug"
+                        ) {
+                            state = PsParamState::Ready;
+                        } else {
+                            state = PsParamState::SkippingValue { expect_next: true };
+                        }
+                    } else {
+                        match state {
+                            PsParamState::CollectingTarget { expect_next: true } => {
+                                out.push(ServiceCommand {
+                                    service: w.clone(),
+                                    operation,
+                                });
+                                state = PsParamState::CollectingTarget { expect_next: false };
+                            }
+                            PsParamState::SkippingValue { expect_next: true } => {
+                                state = PsParamState::SkippingValue { expect_next: false };
+                            }
+                            PsParamState::Ready
+                            | PsParamState::CollectingTarget { expect_next: false }
+                            | PsParamState::SkippingValue { expect_next: false } => {
+                                if !positional_taken {
+                                    out.push(ServiceCommand {
+                                        service: w.clone(),
+                                        operation,
+                                    });
+                                    positional_taken = true;
+                                    state = PsParamState::CollectingTarget { expect_next: false };
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

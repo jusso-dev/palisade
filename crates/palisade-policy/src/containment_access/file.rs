@@ -758,7 +758,7 @@ impl FileSection {
             }
         }
         if let (Some(t), Some((_, kinds)), true) = (&dest_target, &dest, dst_monitored) {
-            let r = self.check(t, kinds, user, false, env);
+            let r = self.check(t, kinds, user, req.is_directory, env);
             if !src_monitored || matches!(decision.matched, MatchedBy::Default) {
                 decision.matched = r.matched;
             }
@@ -1154,5 +1154,71 @@ mod tests {
         let m = MonitoredLocations::merge([&tenant, &computer]);
         assert_eq!(m.paths, vec![r"C:\Users".to_owned(), r"D:\Data".to_owned()]);
         assert_eq!(m.extensions, vec!["*.docx".to_owned(), "*.pdf".to_owned()]);
+    }
+
+    #[test]
+    fn rename_and_hard_link_preserve_is_directory_for_destination_extension_filters() {
+        // Default deny on C:\Docs, with an extension-filtered Allow for *.docx only.
+        let mut s = FileSection {
+            default_action: ExceptionAction::Deny,
+            ..FileSection::default()
+        };
+        s.exceptions.push(FileException::new(
+            ExceptionAction::Allow,
+            FileAccess::Any,
+            r"C:\Work",
+        ));
+        s.exceptions.push(FileException {
+            extension_filter: vec!["docx".to_owned()],
+            ..FileException::new(ExceptionAction::Allow, FileAccess::Write, r"C:\Docs")
+        });
+
+        // Renaming a directory to `C:\Docs\dir.docx` must NOT match the file-only extension filter.
+        let mut dir_rename = FileRequest {
+            actor: Actor::new(r"C:\Tools\remote.exe"),
+            operation: FileOperation::Rename {
+                destination: r"C:\Docs\dir.docx".to_owned(),
+            },
+            path: r"C:\Work\staging".to_owned(),
+            is_directory: true,
+        };
+        let d_dir = s.evaluate(&dir_rename, &all_monitored(), &env(), &NoResolve);
+        assert_eq!(d_dir.verdict, Verdict::Deny);
+        assert_eq!(d_dir.denied.as_deref(), Some("destination_write"));
+
+        // Renaming a regular file to `C:\Docs\report.docx` DOES match the extension filter.
+        dir_rename.is_directory = false;
+        dir_rename.operation = FileOperation::Rename {
+            destination: r"C:\Docs\report.docx".to_owned(),
+        };
+        assert_eq!(verdict(&s, &dir_rename), Verdict::Allow);
+
+        // HardLink destination also honors `req.is_directory`.
+        let mut dir_link = FileRequest {
+            actor: Actor::new(r"C:\Tools\remote.exe"),
+            operation: FileOperation::HardLink {
+                destination: r"C:\Docs\dir.docx".to_owned(),
+            },
+            path: r"C:\Work\staging".to_owned(),
+            is_directory: true,
+        };
+        assert_eq!(verdict(&s, &dir_link), Verdict::Deny);
+        dir_link.is_directory = false;
+        assert_eq!(verdict(&s, &dir_link), Verdict::Allow);
+
+        // Shortcut write block (Deny + extension_filter) does not falsely block a directory rename.
+        let mut s_lnk = FileSection::default();
+        s_lnk.exceptions.push(FileException::shortcut_write_block());
+        let mut lnk_rename = FileRequest {
+            actor: Actor::new(r"C:\Tools\remote.exe"),
+            operation: FileOperation::Rename {
+                destination: r"C:\Users\alice\Desktop\folder.lnk".to_owned(),
+            },
+            path: r"C:\Work\folder".to_owned(),
+            is_directory: true,
+        };
+        assert_eq!(verdict(&s_lnk, &lnk_rename), Verdict::Allow);
+        lnk_rename.is_directory = false;
+        assert_eq!(verdict(&s_lnk, &lnk_rename), Verdict::Deny);
     }
 }

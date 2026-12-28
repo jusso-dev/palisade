@@ -91,8 +91,7 @@ async fn renewal_recovers_from_failed_identity_write_after_restart_over_mtls() {
     let old = ctx.current_leaf_der.clone();
     let tmp = config
         .data_dir
-        .join(identity::IDENTITY_FILE)
-        .with_extension("tmp");
+        .join(format!("{}.tmp", identity::IDENTITY_FILE));
 
     // A failed staging write must never reach the authority.
     std::fs::create_dir(&tmp).unwrap();

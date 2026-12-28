@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::auth::{random_token_256, sha256_hex};
 use crate::mgmt::tracked::{Part, Tracked, hidden, part, part_value};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -21,8 +22,8 @@ use super::licence::{
     Assignee, KeyError, KeyVault, SealedKey, SeatLedger, SeatOutcome, SeatReport,
 };
 use super::model::{
-    CatalogueItem, DEFAULT_CATEGORIES, DetectionRule, Elevation, InstallSource, ItemError, Viewer,
-    check_id, is_sha256_hex,
+    CatalogueItem, DEFAULT_CATEGORIES, DetectionRule, Elevation, InstallSource, ItemError,
+    SeatAssignment, Viewer, check_id, is_sha256_hex,
 };
 
 /// Most alternatives a block dialog shows.
@@ -31,6 +32,10 @@ pub const MAX_ALTERNATIVES: usize = 3;
 pub const MAX_LOG_ENTRIES: usize = 100_000;
 /// Most open requests per tenant.
 pub const MAX_REQUESTS: usize = 10_000;
+/// Lifetime of a single-use install grant token, in seconds (4 hours).
+pub const INSTALL_GRANT_TTL_SECS: i64 = 4 * 60 * 60;
+/// Most pending install grants kept per tenant at once.
+pub const MAX_PENDING_GRANTS: usize = 10_000;
 /// The import/export format identifier.
 pub const EXPORT_FORMAT: &str = "palisade.self_service_catalogue.v1";
 /// What the item shows when every seat is taken.
@@ -54,6 +59,11 @@ pub enum StoreError {
     NotFound,
     /// This version is already published.
     Conflict(String),
+    /// The install grant token is missing, unknown, expired, already used, or
+    /// bound to a different item, version, user or device.
+    InvalidGrant(String),
+    /// The caller is not permitted to act for another user or release their seat.
+    Forbidden(String),
     /// Licence key sealing failed.
     Key(KeyError),
 }
@@ -64,7 +74,7 @@ impl fmt::Display for StoreError {
             Self::Invalid(e) => write!(f, "{e}"),
             Self::Blocklisted { explanation, .. } => f.write_str(explanation),
             Self::NotFound => f.write_str("not found"),
-            Self::Conflict(m) => f.write_str(m),
+            Self::Conflict(m) | Self::InvalidGrant(m) | Self::Forbidden(m) => f.write_str(m),
             Self::Key(e) => write!(f, "{e}"),
         }
     }
@@ -371,6 +381,10 @@ pub struct GrantScope {
 /// applies and everything it needs to fetch, verify and detect the item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Grant {
+    /// Single-use server-tracked install grant token, presented to `/install/result`.
+    pub grant_token: String,
+    /// Unix seconds after which `grant_token` expires.
+    pub grant_expires_at: i64,
     /// Item identifier.
     pub item_id: String,
     /// Version.
@@ -438,6 +452,18 @@ pub struct Entitlement {
     pub expires_at: i64,
 }
 
+/// A server-tracked single-use install grant bound to one item version, user
+/// and device within a tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingGrant {
+    item_id: String,
+    version: String,
+    user_id: String,
+    device_id: String,
+    issued_at: i64,
+    expires_at: i64,
+}
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Tenant {
     settings: Settings,
@@ -448,9 +474,87 @@ struct Tenant {
     log: Vec<LogEntry>,
     next_seq: u64,
     seats: SeatLedger,
+    /// Pending single-use install grants, keyed by SHA-256 hex of `grant_token`.
+    #[serde(default)]
+    pending_grants: BTreeMap<String, PendingGrant>,
+    /// Owning `user_id` of a `per_device` seat for `(item_id, device_id)`.
+    #[serde(default)]
+    device_seat_owners: BTreeMap<(String, String), String>,
 }
 
 impl Tenant {
+    fn store_grant(
+        &mut self,
+        grant_token: &str,
+        item_id: &str,
+        version: &str,
+        viewer: &Viewer,
+        now: i64,
+    ) -> i64 {
+        self.pending_grants.retain(|_, g| g.expires_at > now);
+        while self.pending_grants.len() >= MAX_PENDING_GRANTS {
+            let Some(oldest) = self
+                .pending_grants
+                .iter()
+                .min_by_key(|(k, g)| (g.issued_at, k.as_str()))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.pending_grants.remove(&oldest);
+        }
+        let expires_at = now.saturating_add(INSTALL_GRANT_TTL_SECS);
+        self.pending_grants.insert(
+            sha256_hex(grant_token),
+            PendingGrant {
+                item_id: item_id.to_owned(),
+                version: version.to_owned(),
+                user_id: viewer.user_id.clone(),
+                device_id: viewer.device_id.clone(),
+                issued_at: now,
+                expires_at,
+            },
+        );
+        expires_at
+    }
+
+    fn consume_grant(
+        &mut self,
+        grant_token: &str,
+        item_id: &str,
+        version: &str,
+        viewer: &Viewer,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        if grant_token.is_empty() {
+            return Err(StoreError::InvalidGrant(
+                "missing install grant token".to_owned(),
+            ));
+        }
+        let hash = sha256_hex(grant_token);
+        let Some(grant) = self.pending_grants.get(&hash) else {
+            return Err(StoreError::InvalidGrant(
+                "unknown or already-used install grant".to_owned(),
+            ));
+        };
+        if now >= grant.expires_at {
+            self.pending_grants.remove(&hash);
+            return Err(StoreError::InvalidGrant(
+                "install grant has expired".to_owned(),
+            ));
+        }
+        if grant.item_id != item_id
+            || grant.version != version
+            || grant.user_id != viewer.user_id
+            || grant.device_id != viewer.device_id
+        {
+            return Err(StoreError::InvalidGrant(
+                "install grant does not match request".to_owned(),
+            ));
+        }
+        self.pending_grants.remove(&hash);
+        Ok(())
+    }
     fn log(&mut self, at: i64, kind: LogKind, user_id: &str, rest: LogRest<'_>) {
         self.next_seq += 1;
         self.log.push(LogEntry {
@@ -643,13 +747,19 @@ pub enum InstallResult {
 #[derive(Debug)]
 pub struct SelfServiceStore {
     tenants: Tracked<BTreeMap<String, Tenant>>,
-    vault: Option<KeyVault>,
+    vault: Tracked<Option<KeyVault>>,
+    allow_key_gen: bool,
     ids: Tracked<u64>,
 }
 
 impl Default for SelfServiceStore {
     fn default() -> Self {
-        Self::new(KeyVault::random().ok())
+        Self {
+            tenants: Tracked::new(BTreeMap::new()),
+            vault: Tracked::new(KeyVault::random().ok()),
+            allow_key_gen: true,
+            ids: Tracked::new(0),
+        }
     }
 }
 
@@ -659,6 +769,7 @@ impl SelfServiceStore {
         vec![
             part!(self.tenants, "self_service", self, |k, _| Some(k.clone())),
             part_value!(self.ids, "self_service_ids", self),
+            part_value!(self.vault, "self_service_vault_key", self),
         ]
     }
 
@@ -666,11 +777,45 @@ impl SelfServiceStore {
     /// with keys).
     #[must_use]
     pub fn new(vault: Option<KeyVault>) -> Self {
+        let allow_key_gen = vault.is_some();
         Self {
             tenants: Tracked::new(BTreeMap::new()),
-            vault,
+            vault: Tracked::new(vault),
+            allow_key_gen,
             ids: Tracked::new(0),
         }
+    }
+
+    fn seal_key(
+        &self,
+        tenant: &str,
+        item_id: &str,
+        plaintext: &str,
+    ) -> Result<SealedKey, KeyError> {
+        let mut guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            if !self.allow_key_gen {
+                return Err(KeyError::Crypto);
+            }
+            *guard = Some(KeyVault::random()?);
+        }
+        let vault = guard.as_ref().ok_or(KeyError::Crypto)?;
+        vault.seal(tenant, item_id, plaintext)
+    }
+
+    fn open_key(
+        &self,
+        tenant: &str,
+        item_id: &str,
+        sealed: &SealedKey,
+    ) -> Result<Zeroizing<String>, KeyError> {
+        let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
+        let vault = guard.as_ref().ok_or(if self.allow_key_gen {
+            KeyError::Invalid
+        } else {
+            KeyError::Crypto
+        })?;
+        vault.open(tenant, item_id, sealed)
     }
 
     fn next_id(&self, prefix: &str, now: i64) -> String {
@@ -749,17 +894,10 @@ impl SelfServiceStore {
             let sealed_key = match item.licence.as_mut() {
                 Some(l) => {
                     let sealed = match l.key.take() {
-                        Some(k) => {
-                            let vault = self
-                                .vault
-                                .as_ref()
-                                .ok_or(StoreError::Key(KeyError::Crypto))?;
-                            Some(
-                                vault
-                                    .seal(tenant, &item.id, &k.0)
-                                    .map_err(StoreError::Key)?,
-                            )
-                        }
+                        Some(k) => Some(
+                            self.seal_key(tenant, &item.id, &k.0)
+                                .map_err(StoreError::Key)?,
+                        ),
                         // Keep the previous version's key when none is given.
                         None if l.has_key => previous_key,
                         None => None,
@@ -967,7 +1105,8 @@ impl SelfServiceStore {
     /// # Errors
     ///
     /// [`StoreError::NotFound`] when the item or version is not installable
-    /// by this viewer.
+    /// by this viewer, or [`StoreError::Forbidden`] when a per-device seat on
+    /// `viewer.device_id` is held by another user.
     pub fn request_install(
         &self,
         tenant: &str,
@@ -976,7 +1115,28 @@ impl SelfServiceStore {
         viewer: &Viewer,
         now: i64,
     ) -> Result<InstallDecision, StoreError> {
+        self.request_install_with_override(tenant, item_id, version, viewer, false, now)
+    }
+
+    /// Brokers an install for `viewer`, allowing an admin or endpoint agent
+    /// override when `allow_override` is set.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] when the item or version is not installable
+    /// by this viewer, or [`StoreError::Forbidden`] when a per-device seat is
+    /// held by another user and `allow_override` is `false`.
+    pub(crate) fn request_install_with_override(
+        &self,
+        tenant: &str,
+        item_id: &str,
+        version: Option<&str>,
+        viewer: &Viewer,
+        allow_override: bool,
+        now: i64,
+    ) -> Result<InstallDecision, StoreError> {
         let request_id = self.next_id("req", now);
+        let grant_token = random_token_256().map_err(|_| StoreError::Key(KeyError::Crypto))?;
         self.with_tenant(tenant, |t| {
             let item = t
                 .version(item_id, version)
@@ -999,6 +1159,20 @@ impl SelfServiceStore {
                     now,
                 )?;
                 return Ok(InstallDecision::ApprovalRequired { request_id: r.id });
+            }
+            let per_device_counted = item
+                .licence
+                .as_ref()
+                .is_some_and(|l| l.assignment == SeatAssignment::PerDevice && l.count.is_some());
+            if !allow_override
+                && per_device_counted
+                && t.device_seat_owners
+                    .get(&(item.id.clone(), viewer.device_id.clone()))
+                    .is_some_and(|owner| owner != &viewer.user_id)
+            {
+                return Err(StoreError::Forbidden(
+                    "device seat is held by another user".to_owned(),
+                ));
             }
             let seat = match &item.licence {
                 Some(l) => {
@@ -1028,6 +1202,13 @@ impl SelfServiceStore {
                     message: NO_LICENCES_MESSAGE.to_owned(),
                 });
             }
+            if per_device_counted
+                && matches!(seat, SeatOutcome::Assigned | SeatOutcome::AlreadyHeld)
+            {
+                t.device_seat_owners
+                    .entry((item.id.clone(), viewer.device_id.clone()))
+                    .or_insert_with(|| viewer.user_id.clone());
+            }
             if seat == SeatOutcome::Assigned {
                 t.log(
                     now,
@@ -1039,6 +1220,8 @@ impl SelfServiceStore {
                     },
                 );
             }
+            let grant_expires_at =
+                t.store_grant(&grant_token, &item.id, &item.version, viewer, now);
             t.log(
                 now,
                 LogKind::InstallStart,
@@ -1049,6 +1232,8 @@ impl SelfServiceStore {
                 },
             );
             Ok(InstallDecision::Granted(Box::new(Grant {
+                grant_token,
+                grant_expires_at,
                 item_id: item.id.clone(),
                 version: item.version.clone(),
                 sha256: item.install_source.sha256().map(str::to_owned),
@@ -1063,16 +1248,22 @@ impl SelfServiceStore {
         })
     }
 
-    /// Records the device's install result. On success, returns the
-    /// licence key when the item shows it after install. On failure the
-    /// seat is released; a hash mismatch is logged as a tamper alert.
+    /// Records the device's install result, atomically consuming `grant_token`.
+    /// On success, returns the licence key only when the item is still enabled,
+    /// not retired, visible to `viewer`, holds an active seat (or unlimited
+    /// seats), and shows its key after install. On failure the seat is
+    /// released; a hash mismatch is logged as a tamper alert.
     ///
     /// # Errors
     ///
-    /// [`StoreError::NotFound`] for an unknown item version.
+    /// [`StoreError::InvalidGrant`] when `grant_token` is missing, unknown,
+    /// expired, already consumed, or bound to a different item, version, user
+    /// or device; [`StoreError::NotFound`] for an unknown item version.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_result(
         &self,
         tenant: &str,
+        grant_token: &str,
         item_id: &str,
         version: &str,
         viewer: &Viewer,
@@ -1080,6 +1271,7 @@ impl SelfServiceStore {
         now: i64,
     ) -> Result<Option<Zeroizing<String>>, StoreError> {
         self.with_tenant(tenant, |t| {
+            t.consume_grant(grant_token, item_id, version, viewer, now)?;
             let pv = t
                 .items
                 .get(item_id)
@@ -1097,6 +1289,11 @@ impl SelfServiceStore {
                 pv.item.licence.as_ref().map(|l| {
                     Assignee::for_install(l.assignment, &viewer.device_id, &viewer.user_id)
                 });
+            let is_per_device = pv
+                .item
+                .licence
+                .as_ref()
+                .is_some_and(|l| l.assignment == SeatAssignment::PerDevice);
             match result {
                 InstallResult::Success => {
                     t.installs.insert(
@@ -1112,15 +1309,18 @@ impl SelfServiceStore {
                             ..rest
                         },
                     );
-                    let show = pv
-                        .item
-                        .licence
-                        .as_ref()
-                        .is_some_and(|l| l.show_key_after_install);
-                    match (&pv.sealed_key, show, &self.vault) {
-                        (Some(sealed), true, Some(vault)) => {
-                            let key = vault
-                                .open(tenant, item_id, sealed)
+                    let key_allowed = pv.item.enabled
+                        && !pv.retired
+                        && pv.item.visibility.admits(viewer)
+                        && pv.item.licence.as_ref().is_some_and(|l| {
+                            l.show_key_after_install
+                                && (l.count.is_none()
+                                    || assignee.as_ref().is_some_and(|a| t.seats.holds(item_id, a)))
+                        });
+                    match (&pv.sealed_key, key_allowed) {
+                        (Some(sealed), true) => {
+                            let key = self
+                                .open_key(tenant, item_id, sealed)
                                 .map_err(StoreError::Key)?;
                             t.log(
                                 now,
@@ -1158,6 +1358,10 @@ impl SelfServiceStore {
                     if let Some(a) = &assignee
                         && t.seats.release(item_id, a)
                     {
+                        if is_per_device {
+                            t.device_seat_owners
+                                .remove(&(item_id.to_owned(), viewer.device_id.clone()));
+                        }
                         t.log(
                             now,
                             LogKind::LicenceReclaim,
@@ -1184,6 +1388,10 @@ impl SelfServiceStore {
                     if let Some(a) = &assignee
                         && t.seats.release(item_id, a)
                     {
+                        if is_per_device {
+                            t.device_seat_owners
+                                .remove(&(item_id.to_owned(), viewer.device_id.clone()));
+                        }
                         t.log(
                             now,
                             LogKind::LicenceReclaim,
@@ -1204,12 +1412,33 @@ impl SelfServiceStore {
     ///
     /// # Errors
     ///
-    /// [`StoreError::NotFound`] for an unknown item.
+    /// [`StoreError::NotFound`] for an unknown item, or
+    /// [`StoreError::Forbidden`] when a per-device seat on `viewer.device_id`
+    /// is held by another user.
     pub fn record_uninstall(
         &self,
         tenant: &str,
         item_id: &str,
         viewer: &Viewer,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.record_uninstall_with_override(tenant, item_id, viewer, false, now)
+    }
+
+    /// Records an uninstall and releases the seat, allowing an admin or
+    /// endpoint agent override when `allow_override` is set.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for an unknown item, or
+    /// [`StoreError::Forbidden`] when a per-device seat is held by another
+    /// user and `allow_override` is `false`.
+    pub(crate) fn record_uninstall_with_override(
+        &self,
+        tenant: &str,
+        item_id: &str,
+        viewer: &Viewer,
+        allow_override: bool,
         now: i64,
     ) -> Result<(), StoreError> {
         self.with_tenant(tenant, |t| {
@@ -1219,6 +1448,20 @@ impl SelfServiceStore {
                 .and_then(|vs| vs.last())
                 .map(|v| v.item.clone())
                 .ok_or(StoreError::NotFound)?;
+            let is_per_device = item
+                .licence
+                .as_ref()
+                .is_some_and(|l| l.assignment == SeatAssignment::PerDevice);
+            if !allow_override
+                && is_per_device
+                && t.device_seat_owners
+                    .get(&(item_id.to_owned(), viewer.device_id.clone()))
+                    .is_some_and(|owner| owner != &viewer.user_id)
+            {
+                return Err(StoreError::Forbidden(
+                    "cannot release another user's seat".to_owned(),
+                ));
+            }
             let version = t
                 .installs
                 .remove(&(item_id.to_owned(), viewer.device_id.clone()));
@@ -1240,6 +1483,10 @@ impl SelfServiceStore {
             if let Some(l) = &item.licence {
                 let a = Assignee::for_install(l.assignment, &viewer.device_id, &viewer.user_id);
                 if t.seats.release(item_id, &a) {
+                    if is_per_device {
+                        t.device_seat_owners
+                            .remove(&(item_id.to_owned(), viewer.device_id.clone()));
+                    }
                     t.log(
                         now,
                         LogKind::LicenceReclaim,
@@ -1292,6 +1539,10 @@ impl SelfServiceStore {
             };
             let reclaimed = t.seats.reclaim_unused(item_id, days, now);
             for a in &reclaimed {
+                if let Some(dev) = a.0.strip_prefix("device:") {
+                    t.device_seat_owners
+                        .remove(&(item_id.to_owned(), dev.to_owned()));
+                }
                 t.log(
                     now,
                     LogKind::LicenceReclaim,
@@ -1341,12 +1592,8 @@ impl SelfServiceStore {
                 .get(item_id)
                 .and_then(|vs| vs.iter().rev().find_map(|v| v.sealed_key.clone()))
                 .ok_or(StoreError::NotFound)?;
-            let vault = self
-                .vault
-                .as_ref()
-                .ok_or(StoreError::Key(KeyError::Crypto))?;
-            let key = vault
-                .open(tenant, item_id, &sealed)
+            let key = self
+                .open_key(tenant, item_id, &sealed)
                 .map_err(StoreError::Key)?;
             t.log(
                 now,

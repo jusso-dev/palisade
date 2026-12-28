@@ -24,6 +24,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::context::normalize_sid;
+
 use super::TrustValidationIssue;
 
 /// `NT AUTHORITY\SYSTEM` (`S-1-5-18`).
@@ -71,41 +73,20 @@ pub fn is_valid_exact_sid(sid: &str, allow_machine_template: bool) -> bool {
             && rid.bytes().all(|b| b.is_ascii_digit())
             && rid.parse::<u32>().is_ok();
     }
-    let mut parts = trimmed.split('-');
-    if !matches!(parts.next(), Some("S" | "s")) {
-        return false;
-    }
-    if parts.next() != Some("1") {
-        return false;
-    }
-    let Some(auth) = parts.next() else {
-        return false;
-    };
-    if auth.is_empty() || !auth.bytes().all(|b| b.is_ascii_digit()) || auth.parse::<u64>().is_err()
-    {
-        return false;
-    }
-    let mut sub_count = 0usize;
-    for sub in parts {
-        sub_count += 1;
-        if sub_count > 15
-            || sub.is_empty()
-            || !sub.bytes().all(|b| b.is_ascii_digit())
-            || sub.parse::<u32>().is_err()
-        {
-            return false;
-        }
-    }
-    sub_count >= 1
+    normalize_sid(trimmed).is_some()
 }
 
-/// Returns the forbidden principal name if `sid` is a broad/non-privileged well-known SID.
+/// Returns the forbidden principal name if `sid` (after canonicalization via
+/// [`crate::context::normalize_sid`]) is a broad/non-privileged well-known SID.
+///
+/// Canonicalizing first closes leading-zero and hex-authority bypasses such as
+/// `S-1-1-00` or `S-1-5-32-0545`.
 #[must_use]
 pub fn forbidden_broad_sid_name(sid: &str) -> Option<&'static str> {
-    let trimmed = sid.trim();
+    let canonical = normalize_sid(sid.trim())?;
     FORBIDDEN_BROAD_SIDS
         .iter()
-        .find(|(forbidden, _)| trimmed.eq_ignore_ascii_case(forbidden))
+        .find(|(forbidden, _)| canonical.eq_ignore_ascii_case(forbidden))
         .map(|(_, label)| *label)
 }
 
@@ -242,21 +223,32 @@ impl OwnerTrustPolicy {
         if !is_local_ntfs || is_removable_or_network {
             return OwnerTrustVerdict::LocationIneligible;
         }
-        let target = file_owner_sid.trim();
-        if !is_valid_exact_sid(target, false) {
+        let Some(target) = normalize_sid(file_owner_sid.trim()) else {
+            return OwnerTrustVerdict::Untrusted;
+        };
+        if forbidden_broad_sid_name(&target).is_some() {
             return OwnerTrustVerdict::Untrusted;
         }
 
         for entry in &self.trusted_owners {
             let expected = if let Some(rid) = entry.sid.trim().strip_prefix("%MACHINE%-") {
-                match machine_sid {
-                    Some(msid) if is_valid_exact_sid(msid, false) => format!("{msid}-{rid}"),
-                    _ => continue,
+                let Ok(rid_num) = rid.parse::<u32>() else {
+                    continue;
+                };
+                match machine_sid.and_then(|msid| normalize_sid(msid.trim())) {
+                    Some(msid) => format!("{msid}-{rid_num}"),
+                    None => continue,
                 }
             } else {
-                entry.sid.trim().to_owned()
+                let Some(canon) = normalize_sid(entry.sid.trim()) else {
+                    continue;
+                };
+                if forbidden_broad_sid_name(&canon).is_some() {
+                    continue;
+                }
+                canon
             };
-            if target.eq_ignore_ascii_case(&expected) {
+            if target == expected {
                 return OwnerTrustVerdict::Trusted {
                     matched_sid: expected,
                 };
@@ -367,8 +359,12 @@ mod tests {
     fn rejects_wildcards_and_broad_sids() {
         for bad_sid in [
             "S-1-1-0",
+            "S-1-1-00",
+            "S-1-0x000000000001-0",
             "S-1-5-11",
+            "S-1-05-0011",
             "S-1-5-32-545",
+            "S-1-5-32-0545",
             "S-1-5-4",
             "S-1-5-7",
             "S-1-5-32-546",
@@ -387,6 +383,34 @@ mod tests {
                 "expected error for forbidden/invalid SID {bad_sid:?}, got {issues:?}"
             );
         }
+
+        // Defense in depth: evaluate_owner rejects broad SIDs even if forced into trusted_owners
+        // and canonicalizes non-canonical valid SIDs.
+        let mut forced = OwnerTrustPolicy::default_baseline();
+        forced.trusted_owners.push(TrustedOwnerEntry {
+            sid: "S-1-1-00".to_owned(),
+            display_name: "Forced Everyone".to_owned(),
+        });
+        forced.trusted_owners.push(TrustedOwnerEntry {
+            sid: "invalid-entry".to_owned(),
+            display_name: "Bad".to_owned(),
+        });
+        forced.trusted_owners.push(TrustedOwnerEntry {
+            sid: "%MACHINE%-bad".to_owned(),
+            display_name: "Bad template".to_owned(),
+        });
+        assert_eq!(
+            forced.evaluate_owner("S-1-1-0", None, true, false),
+            OwnerTrustVerdict::Untrusted
+        );
+        assert_eq!(
+            forced.evaluate_owner("S-1-5-32-0545", None, true, false),
+            OwnerTrustVerdict::Untrusted
+        );
+        assert!(matches!(
+            forced.evaluate_owner("S-1-5-018", None, true, false),
+            OwnerTrustVerdict::Trusted { ref matched_sid } if matched_sid == SID_SYSTEM
+        ));
     }
 
     #[test]

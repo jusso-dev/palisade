@@ -15,8 +15,8 @@ use sha2::{Digest as _, Sha384};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P384_ALGORITHM, MS_PLATFORM_CRYPTO_PROVIDER,
     NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG,
-    NCRYPT_OVERWRITE_KEY_FLAG, NCRYPT_PROV_HANDLE, NCryptCreatePersistedKey, NCryptDeleteKey,
-    NCryptExportKey, NCryptFinalizeKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider,
+    NCRYPT_PROV_HANDLE, NCryptCreatePersistedKey, NCryptDeleteKey, NCryptExportKey,
+    NCryptFinalizeKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider,
     NCryptSetProperty, NCryptSignHash,
 };
 
@@ -167,7 +167,7 @@ pub(crate) fn create_p384_key(key_name: &str) -> io::Result<Vec<u8>> {
             BCRYPT_ECDSA_P384_ALGORITHM,
             name.as_ptr(),
             0,
-            NCRYPT_MACHINE_KEY_FLAG | NCRYPT_OVERWRITE_KEY_FLAG,
+            NCRYPT_MACHINE_KEY_FLAG,
         )
     };
     if status != 0 {
@@ -297,7 +297,6 @@ pub(crate) fn sign_p384_sha384_fixed(key_name: &str, message: &[u8]) -> io::Resu
 }
 
 /// Deletes a persisted TPM 2.0 key (for example during renewal cleanup).
-#[allow(dead_code)]
 pub(crate) fn delete_key(key_name: &str) -> io::Result<()> {
     let prov = open_tpm_provider()?;
     let name = wide_nul(key_name);

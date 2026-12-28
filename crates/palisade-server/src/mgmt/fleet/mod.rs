@@ -8,7 +8,7 @@
 //! - `files`: the console lists the files that agents found.
 //! - [`routes`]: enrolment codes and actions on devices.
 //! - `controller`: moves deployments along as devices report.
-//! - `retention`: deletes events once they are older than the tenant keeps them.
+//! - `retention`: deletes events, approvals, and stale inventory past their retention.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,7 +27,7 @@ pub mod events;
 pub(crate) mod files;
 pub(super) mod mirror;
 pub(crate) mod publish;
-mod retention;
+pub(crate) mod retention;
 pub mod routes;
 
 /// How old the console's copy of the devices may be.

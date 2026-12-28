@@ -26,12 +26,13 @@ pub mod session_admin;
 #[cfg(test)]
 mod tests;
 
-use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part, part_value};
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part, part_value, secret_bytes};
 use std::collections::BTreeMap;
 use std::sync::PoisonError;
 
 use palisade_proto::pki::PublicKey;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use auto_approve::{
     ApprovalEvidenceRecord, ApprovedTemplate, AutoApprovalCandidate, AutoApprovalDecision,
@@ -172,25 +173,50 @@ pub struct HighRiskRevocationReport {
     pub revoked_ephemeral_admin_ids: Vec<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredGrantKey {
+    #[serde(with = "secret_bytes")]
+    pkcs8_der: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for StoredGrantKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoredGrantKey(..)")
+    }
+}
+
+impl StoredGrantKey {
+    fn generate() -> Result<Self, GrantError> {
+        let pkcs8_der = GrantSigner::generate_pkcs8()?;
+        let _ = GrantSigner::from_pkcs8(&pkcs8_der)?;
+        Ok(Self { pkcs8_der })
+    }
+
+    fn to_signer(&self) -> Result<GrantSigner, GrantError> {
+        GrantSigner::from_pkcs8(&self.pkcs8_der)
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     settings: BTreeMap<String, TenantElevationSettings>,
     grants: BTreeMap<String, ElevationGrant>,
     auto_approve: AutoApprovalTracker,
     compat: SessionAdminStore,
+    signer_key: Option<StoredGrantKey>,
 }
 
 /// Thread-safe server store backing JIT elevation grants, threshold
 /// auto-approval, and opt-in compatibility modes (#158).
 pub struct ElevationJitStore {
     inner: Tracked<Inner>,
-    signer: GrantSigner,
 }
 
 impl std::fmt::Debug for ElevationJitStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let has_signer = self.lock().signer_key.is_some();
         f.debug_struct("ElevationJitStore")
-            .field("signer", &self.signer)
+            .field("has_signer", &has_signer)
             .finish_non_exhaustive()
     }
 }
@@ -216,6 +242,7 @@ impl ElevationJitStore {
             .readable(),
             part_value!(self.inner, "elevation_auto_approval", auto_approve),
             part_value!(self.inner, "elevation_compat", compat),
+            part_value!(self.inner, "elevation_grant_signer", signer_key),
         ]
     }
 
@@ -225,9 +252,12 @@ impl ElevationJitStore {
     ///
     /// Returns [`GrantError::SigningFailed`] if CSPRNG key generation fails.
     pub fn new() -> Result<Self, GrantError> {
+        let signer_key = StoredGrantKey::generate()?;
         Ok(Self {
-            inner: Tracked::new(Inner::default()),
-            signer: GrantSigner::generate()?,
+            inner: Tracked::new(Inner {
+                signer_key: Some(signer_key),
+                ..Inner::default()
+            }),
         })
     }
 
@@ -235,17 +265,47 @@ impl ElevationJitStore {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn ensure_signer(guard: &mut TrackedGuard<'_, Inner>) -> Result<GrantSigner, GrantError> {
+        if let Some(key) = guard.signer_key.as_ref() {
+            return key.to_signer();
+        }
+        let fresh = StoredGrantKey::generate()?;
+        let signer = fresh.to_signer()?;
+        guard.signer_key = Some(fresh);
+        Ok(signer)
+    }
+
     /// Returns the server's policy-signing public key for verifying signed
     /// grant records on agents.
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn signing_public_key(&self) -> PublicKey {
-        self.signer.public_key().clone()
+        {
+            let guard = self.lock();
+            if let Some(key) = guard.signer_key.as_ref() {
+                return key
+                    .to_signer()
+                    .expect("persisted Ed25519 PolicySigning key is valid")
+                    .public_key()
+                    .clone();
+            }
+        }
+        let mut guard = self.lock();
+        Self::ensure_signer(&mut guard)
+            .expect("Ed25519 PolicySigning key generation succeeds")
+            .public_key()
+            .clone()
     }
 
     /// Verifies a grant's Ed25519 signature against this store's signing key.
     #[must_use]
     pub fn verify_grant_signature(&self, grant: &ElevationGrant) -> bool {
-        self.signer.verify_grant(grant)
+        let guard = self.lock();
+        let Some(key) = guard.signer_key.as_ref() else {
+            return false;
+        };
+        key.to_signer()
+            .is_ok_and(|signer| signer.verify_grant(grant))
     }
 
     /// Returns the tenant's per-process elevation settings.
@@ -508,7 +568,8 @@ impl ElevationJitStore {
         };
 
         if status != GrantStatus::Pending {
-            grant.signature = Some(self.signer.sign_grant(&grant)?);
+            let signer = Self::ensure_signer(&mut guard)?;
+            grant.signature = Some(signer.sign_grant(&grant)?);
         }
         if let Some(key) = auto_approved_key {
             guard.auto_approve.record_auto_approved(tenant_id, &key);
@@ -524,7 +585,7 @@ impl ElevationJitStore {
     /// # Errors
     ///
     /// Returns [`GrantError::NotFound`], [`GrantError::InvalidTransition`],
-    /// or validation errors.
+    /// [`GrantError::SelfApprovalNotAllowed`], or validation errors.
     pub fn approve_grant(
         &self,
         tenant_id: &str,
@@ -533,14 +594,15 @@ impl ElevationJitStore {
         input: ApproveGrantInput,
         now_secs: i64,
     ) -> Result<ElevationGrant, GrantError> {
+        let approver = approver_id.trim();
+        if approver.is_empty() {
+            return Err(GrantError::InvalidField(
+                "approver_id is required".to_owned(),
+            ));
+        }
         let mut guard = self.lock();
         let settings = guard.settings.get(tenant_id).cloned().unwrap_or_default();
         let note = validate_optional_text("approver_note", input.approver_note)?;
-        if settings.require_approver_note && note.is_none() {
-            return Err(GrantError::InvalidField(
-                "approver_note is required by tenant policy".to_owned(),
-            ));
-        }
 
         let Some(existing) = guard.grants.get(id).filter(|g| g.tenant_id == tenant_id) else {
             return Err(GrantError::NotFound);
@@ -551,15 +613,32 @@ impl ElevationJitStore {
                 to: GrantStatus::Active,
             });
         }
+        if existing.requester_id.trim().eq_ignore_ascii_case(approver) {
+            return Err(GrantError::SelfApprovalNotAllowed);
+        }
+        if settings.require_approver_note && note.is_none() {
+            return Err(GrantError::InvalidField(
+                "approver_note is required by tenant policy".to_owned(),
+            ));
+        }
         let mut grant = existing.clone();
 
         let launch_secs = match input.duration {
             Some(d) => d.resolve_secs(settings.max_grant_duration_secs)?,
-            None => u64::try_from(
-                (grant.expiry.launch_window_not_after - grant.expiry.launch_window_not_before)
-                    .max(60),
-            )
-            .unwrap_or(DEFAULT_ONCE_LAUNCH_WINDOW_SECS),
+            None => {
+                let requested = u64::try_from(
+                    (grant.expiry.launch_window_not_after - grant.expiry.launch_window_not_before)
+                        .max(60),
+                )
+                .unwrap_or(DEFAULT_ONCE_LAUNCH_WINDOW_SECS);
+                if requested > settings.max_grant_duration_secs {
+                    return Err(GrantError::DurationOutOfRange(format!(
+                        "requested duration {requested}s exceeds tenant maximum {}s",
+                        settings.max_grant_duration_secs
+                    )));
+                }
+                requested
+            }
         };
         if let Some(u) = input.uses {
             if let GrantUses::Limited { max_uses } = u
@@ -629,18 +708,19 @@ impl ElevationJitStore {
             grant.status = GrantStatus::Active;
         }
 
-        grant.approver_id = Some(approver_id.to_owned());
+        grant.approver_id = Some(approver.to_owned());
         grant.approver_note = note;
         grant.approver_note_visible_to_user = input.approver_note_visible_to_user;
         grant.updated_at = now_secs;
-        grant.signature = Some(self.signer.sign_grant(&grant)?);
+        let signer = Self::ensure_signer(&mut guard)?;
+        grant.signature = Some(signer.sign_grant(&grant)?);
 
         // Record distinct administrator approval for threshold auto-approval.
         if let Some(key) = auto_approval_key_for_target(&grant.target) {
             guard.auto_approve.record_approval(
                 tenant_id,
                 key,
-                approver_id,
+                approver,
                 ApprovedTemplate {
                     duration_secs: launch_secs,
                     token_profile: grant.token_profile,
@@ -694,8 +774,12 @@ impl ElevationJitStore {
     ///
     /// # Errors
     ///
-    /// Returns [`GrantError::ArmRequiresPinnedHash`] if the grant target is
-    /// not hash-pinned and no explicit `pinned_sha256` is supplied.
+    /// Returns [`GrantError::InvalidField`] if `actor_id` is blank,
+    /// [`GrantError::SelfApprovalNotAllowed`] if a requester attempts to arm
+    /// their own `Pending` grant, [`GrantError::NotFound`],
+    /// [`GrantError::InvalidTransition`], or
+    /// [`GrantError::ArmRequiresPinnedHash`] if the grant target is not
+    /// hash-pinned and no explicit `pinned_sha256` is supplied.
     pub fn arm_grant(
         &self,
         tenant_id: &str,
@@ -705,6 +789,10 @@ impl ElevationJitStore {
         explicit_pinned_sha256: Option<&str>,
         now_secs: i64,
     ) -> Result<ElevationGrant, GrantError> {
+        let actor = actor_id.trim();
+        if actor.is_empty() {
+            return Err(GrantError::InvalidField("actor_id is required".to_owned()));
+        }
         let mut guard = self.lock();
         let settings = guard.settings.get(tenant_id).cloned().unwrap_or_default();
         let Some(existing) = guard.grants.get(id).filter(|g| g.tenant_id == tenant_id) else {
@@ -715,6 +803,11 @@ impl ElevationJitStore {
                 from: existing.status,
                 to: GrantStatus::Armed,
             });
+        }
+        if existing.status == GrantStatus::Pending
+            && existing.requester_id.trim().eq_ignore_ascii_case(actor)
+        {
+            return Err(GrantError::SelfApprovalNotAllowed);
         }
         let mut grant = existing.clone();
         let pinned = explicit_pinned_sha256
@@ -733,10 +826,11 @@ impl ElevationJitStore {
         )?);
         grant.status = GrantStatus::Armed;
         if grant.approver_id.is_none() {
-            grant.approver_id = Some(actor_id.to_owned());
+            grant.approver_id = Some(actor.to_owned());
         }
         grant.updated_at = now_secs;
-        grant.signature = Some(self.signer.sign_grant(&grant)?);
+        let signer = Self::ensure_signer(&mut guard)?;
+        grant.signature = Some(signer.sign_grant(&grant)?);
         guard.grants.insert(grant.id.clone(), grant.clone());
         Ok(grant)
     }
@@ -791,7 +885,8 @@ impl ElevationJitStore {
         grant.expiry.launch_window_not_before = now_secs;
         grant.expiry.launch_window_not_after = now_secs.saturating_add(active_i64);
         grant.updated_at = now_secs;
-        grant.signature = Some(self.signer.sign_grant(&grant)?);
+        let signer = Self::ensure_signer(&mut guard)?;
+        grant.signature = Some(signer.sign_grant(&grant)?);
         guard.grants.insert(grant.id.clone(), grant.clone());
         Ok(grant)
     }
@@ -839,7 +934,8 @@ impl ElevationJitStore {
         grant.expiry.launch_window_not_before = now_secs;
         grant.expiry.launch_window_not_after = now_secs.saturating_add(active_i64);
         grant.updated_at = now_secs;
-        grant.signature = Some(self.signer.sign_grant(&grant)?);
+        let signer = Self::ensure_signer(&mut guard)?;
+        grant.signature = Some(signer.sign_grant(&grant)?);
         guard.grants.insert(grant.id.clone(), grant.clone());
         Ok(grant)
     }

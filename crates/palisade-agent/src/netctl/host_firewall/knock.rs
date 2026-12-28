@@ -22,6 +22,7 @@ use std::net::IpAddr;
 
 use palisade_policy::host_firewall::KeywordGrant;
 use palisade_policy::host_firewall::event_names::{KEYWORD_CLOSED, KEYWORD_OPENED};
+use palisade_policy::ops::net::canonical as canonical_ip;
 use palisade_proto::secrets::constant_time_eq;
 use sha2::{Digest, Sha256};
 
@@ -33,6 +34,10 @@ pub const DEFAULT_REVALIDATE_SECS: i64 = 60;
 pub const DEFAULT_MAX_LIFETIME_SECS: i64 = 8 * 3600;
 /// Longest keyword accepted in a request, in bytes.
 pub const MAX_KEYWORD_BYTES: usize = 128;
+/// Hard cap on distinct source IPs tracked in the rate-limit table.
+pub const MAX_TRACKED_SOURCES: usize = 4096;
+/// Hard cap on simultaneously active keyword grants.
+pub const MAX_ACTIVE_GRANTS: usize = 1024;
 
 /// The listener's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,8 +238,9 @@ impl KnockGate {
         if !self.config.enabled {
             return refused(KnockRefusal::Disabled);
         }
-        if !self.admit(req.source, req.now) {
-            tracing::warn!(source = %req.source, "keyword request rate-limited");
+        let source = canonical_ip(req.source);
+        if !self.admit(source, req.now) {
+            tracing::warn!(source = %source, "keyword request rate-limited");
             return refused(KnockRefusal::RateLimited);
         }
         if !req.tls && !self.config.allow_plain_http_for_lab {
@@ -252,34 +258,91 @@ impl KnockGate {
             }
         }
         let Some(rec) = found else {
-            tracing::warn!(source = %req.source, "keyword request refused");
+            tracing::warn!(source = %source, "keyword request refused");
             return refused(KnockRefusal::Unknown);
         };
-        let expires_at = req.now.saturating_add(self.config.open_secs);
+        let key = (rec.id.clone(), source);
+        let (opened_at, next_check) = if let Some(existing) = self.grants.get(&key) {
+            // Do not allow re-knocking to clear a failed authorisation/revocation
+            // or reset `opened_at` / push back re-validation.
+            if existing.failed.is_some() {
+                tracing::warn!(
+                    keyword = %rec.id,
+                    source = %source,
+                    "keyword re-knock refused after failed re-validation"
+                );
+                return refused(KnockRefusal::Unknown);
+            }
+            (
+                existing.opened_at,
+                existing
+                    .next_check
+                    .min(req.now.saturating_add(self.config.revalidate_secs)),
+            )
+        } else {
+            if self.grants.len() >= MAX_ACTIVE_GRANTS {
+                tracing::warn!(
+                    keyword = %rec.id,
+                    source = %source,
+                    "keyword permit table at capacity"
+                );
+                return refused(KnockRefusal::RateLimited);
+            }
+            (req.now, req.now.saturating_add(self.config.revalidate_secs))
+        };
+        let max_expires = opened_at.saturating_add(self.config.max_lifetime_secs);
+        let expires_at = req
+            .now
+            .saturating_add(self.config.open_secs)
+            .min(max_expires);
+        if expires_at <= req.now {
+            tracing::warn!(
+                keyword = %rec.id,
+                source = %source,
+                "keyword permit reached max lifetime"
+            );
+            return refused(KnockRefusal::Unknown);
+        }
         let grant = Grant {
-            opened_at: req.now,
+            opened_at,
             expires_at,
-            next_check: req.now.saturating_add(self.config.revalidate_secs),
+            next_check,
             failed: None,
             ports: rec.ports.clone(),
         };
         let event = KeywordEvent {
             name: KEYWORD_OPENED,
             keyword_id: rec.id.clone(),
-            source: req.source,
+            source,
             ports: rec.ports.clone(),
             at: req.now,
             reason: None,
         };
-        tracing::info!(keyword = %rec.id, source = %req.source, "keyword permit opened");
-        self.grants.insert((rec.id.clone(), req.source), grant);
+        tracing::info!(keyword = %rec.id, source = %source, "keyword permit opened");
+        self.grants.insert(key, grant);
         KnockOutcome::Opened { event, expires_at }
     }
 
+    fn prune_attempts(&mut self, now: i64) {
+        let cutoff = now.saturating_sub(self.config.rate_window_secs);
+        self.attempts.retain(|_, q| {
+            while q.front().is_some_and(|t| *t <= cutoff) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+    }
+
     fn admit(&mut self, source: IpAddr, now: i64) -> bool {
-        let window = self.config.rate_window_secs;
+        if !self.attempts.contains_key(&source) && self.attempts.len() >= MAX_TRACKED_SOURCES {
+            self.prune_attempts(now);
+            if self.attempts.len() >= MAX_TRACKED_SOURCES {
+                return false;
+            }
+        }
+        let cutoff = now.saturating_sub(self.config.rate_window_secs);
         let q = self.attempts.entry(source).or_default();
-        while q.front().is_some_and(|t| *t <= now - window) {
+        while q.front().is_some_and(|t| *t <= cutoff) {
             q.pop_front();
         }
         if q.len() >= self.config.rate_limit as usize {
@@ -297,6 +360,7 @@ impl KnockGate {
         now: i64,
         authorised: &dyn Fn(&str, IpAddr) -> bool,
     ) -> Vec<KeywordEvent> {
+        self.prune_attempts(now);
         let open_secs = self.config.open_secs;
         let every = self.config.revalidate_secs;
         let max_life = self.config.max_lifetime_secs;
@@ -362,4 +426,149 @@ fn keyword_of(path: &str) -> Option<&str> {
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let kw = path.strip_prefix('/')?;
     (!kw.is_empty() && kw.len() <= MAX_KEYWORD_BYTES && !kw.contains('/')).then_some(kw)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn gate(max_lifetime_secs: i64) -> KnockGate {
+        KnockGate::new(
+            KnockConfig {
+                enabled: true,
+                port: 8999,
+                max_lifetime_secs,
+                ..KnockConfig::default()
+            },
+            vec![KeywordRecord::new(
+                "kw1",
+                "open-sesame",
+                [9; 16],
+                vec![(3389, 3389)],
+            )],
+        )
+    }
+
+    fn req<'a>(source: IpAddr, path: &'a str, now: i64) -> KnockRequest<'a> {
+        KnockRequest {
+            source,
+            path,
+            tls: true,
+            now,
+        }
+    }
+
+    #[test]
+    fn reknock_cannot_bypass_max_lifetime_or_failed_authorisation() {
+        let src: IpAddr = "203.0.113.10".parse().unwrap();
+        let mut g = gate(400);
+        let KnockOutcome::Opened { expires_at, .. } = g.request(&req(src, "/open-sesame", NOW))
+        else {
+            panic!("initial knock must open");
+        };
+        assert_eq!(expires_at, NOW + DEFAULT_OPEN_SECS);
+
+        // Re-knocking preserves `opened_at` and caps `expires_at` at `opened_at + max_lifetime_secs`.
+        let KnockOutcome::Opened { expires_at, .. } =
+            g.request(&req(src, "/open-sesame", NOW + 250))
+        else {
+            panic!("in-lifetime re-knock must open");
+        };
+        assert_eq!(expires_at, NOW + 400);
+
+        // Once max lifetime has elapsed (even before `tick`), re-knock is refused.
+        assert_eq!(
+            g.request(&req(src, "/open-sesame", NOW + 400)),
+            KnockOutcome::Refused(KnockRefusal::Unknown)
+        );
+        let closed = g.tick(NOW + 400, &|_, _| true);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].reason, Some("max_lifetime"));
+
+        // After `authorised` fails in `tick`, re-knocking must NOT clear `failed`.
+        let mut g = gate(DEFAULT_MAX_LIFETIME_SECS);
+        assert!(matches!(
+            g.request(&req(src, "/open-sesame", NOW)),
+            KnockOutcome::Opened { .. }
+        ));
+        assert!(g.tick(NOW + 60, &|_, _| false).is_empty());
+        assert_eq!(
+            g.request(&req(src, "/open-sesame", NOW + 65)),
+            KnockOutcome::Refused(KnockRefusal::Unknown)
+        );
+        let closed = g.tick(NOW + DEFAULT_OPEN_SECS, &|_, _| true);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].reason, Some("authorisation_failed"));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_canonicalizes_for_rate_limit_and_grants() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        let v6_mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 7).to_ipv6_mapped());
+        let mut g = gate(DEFAULT_MAX_LIFETIME_SECS);
+        for i in 0..3 {
+            assert_eq!(
+                g.request(&req(v4, &format!("/bad{i}"), NOW)),
+                KnockOutcome::Refused(KnockRefusal::Unknown)
+            );
+        }
+        for i in 0..2 {
+            assert_eq!(
+                g.request(&req(v6_mapped, &format!("/bad-v6-{i}"), NOW)),
+                KnockOutcome::Refused(KnockRefusal::Unknown)
+            );
+        }
+        // 6th attempt from either representation hits the shared per-IP rate limit.
+        assert_eq!(
+            g.request(&req(v6_mapped, "/open-sesame", NOW + 1)),
+            KnockOutcome::Refused(KnockRefusal::RateLimited)
+        );
+        let KnockOutcome::Opened { event, .. } =
+            g.request(&req(v6_mapped, "/open-sesame", NOW + 61))
+        else {
+            panic!("after window slides, mapped IPv6 must open");
+        };
+        assert_eq!(event.source, v4);
+        assert_eq!(g.grants()[0].source, v4);
+    }
+
+    #[test]
+    fn attempts_and_grants_are_pruned_and_bounded() {
+        let mut g = gate(DEFAULT_MAX_LIFETIME_SECS);
+        for i in 0..MAX_TRACKED_SOURCES {
+            let ip = IpAddr::V6(Ipv6Addr::from(u128::from(i as u64) + 1));
+            assert_eq!(
+                g.request(&req(ip, "/nope", NOW)),
+                KnockOutcome::Refused(KnockRefusal::Unknown)
+            );
+        }
+        assert_eq!(g.attempts.len(), MAX_TRACKED_SOURCES);
+        let overflow_ip = IpAddr::V6(Ipv6Addr::from(u128::from(MAX_TRACKED_SOURCES as u64) + 99));
+        assert_eq!(
+            g.request(&req(overflow_ip, "/open-sesame", NOW)),
+            KnockOutcome::Refused(KnockRefusal::RateLimited)
+        );
+        // `tick` prunes expired attempt entries once the rate window passes.
+        assert!(g.tick(NOW + 60, &|_, _| true).is_empty());
+        assert!(g.attempts.is_empty());
+
+        // `grants` enforces `MAX_ACTIVE_GRANTS`.
+        for i in 0..MAX_ACTIVE_GRANTS {
+            let ip = IpAddr::V6(Ipv6Addr::from(u128::from(i as u64) + 10_000));
+            assert!(matches!(
+                g.request(&req(ip, "/open-sesame", NOW + 61)),
+                KnockOutcome::Opened { .. }
+            ));
+        }
+        assert_eq!(g.grants.len(), MAX_ACTIVE_GRANTS);
+        let extra_ip = IpAddr::V6(Ipv6Addr::from(99_999));
+        assert_eq!(
+            g.request(&req(extra_ip, "/open-sesame", NOW + 61)),
+            KnockOutcome::Refused(KnockRefusal::RateLimited)
+        );
+    }
 }

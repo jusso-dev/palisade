@@ -215,6 +215,13 @@ fn is_sha256(p: &str) -> bool {
         .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+const fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 impl Exclusion {
     /// Checks the exclusion at `now` against `protected`. See the module
     /// documentation.
@@ -239,24 +246,53 @@ impl Exclusion {
         if self.kind == ExclusionKind::Monitoring && is_sha256(&self.pattern) {
             return Ok(());
         }
-        let p = norm(&self.pattern);
-        let b = p.as_bytes();
-        let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-        if drive && b.len() == 2 {
-            // A whole volume (`C:\` once its separator is trimmed).
+        if self
+            .pattern
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c))
+        {
+            return Err(ExclusionError::BadPattern(
+                "must not contain control or bidirectional formatting characters",
+            ));
+        }
+        let raw = self.pattern.replace('/', "\\");
+        let rb = raw.as_bytes();
+        let has_drive = rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b':';
+        if has_drive && rb.len() == 3 && rb[2] == b'\\' {
+            // A whole volume (`C:\`).
             return Err(ExclusionError::Protected(self.pattern.clone()));
         }
-        if !drive || b.get(2) != Some(&b'\\') {
+        if !has_drive || rb.get(2) != Some(&b'\\') {
             return Err(ExclusionError::BadPattern(
                 "an absolute path on a drive, such as D:\\Data\\Builds",
             ));
         }
-        if p.contains(['*', '?', '<', '>', '"', '|']) {
+        if raw.contains(['*', '?', '<', '>', '"', '|']) {
             return Err(ExclusionError::BadPattern("no wildcards"));
         }
-        if p.split('\\').any(|c| c == ".." || c == ".") {
-            return Err(ExclusionError::BadPattern("no . or .. components"));
+        let rest: Vec<&str> = raw[3..].split('\\').collect();
+        let last = rest.len().saturating_sub(1);
+        for (i, c) in rest.iter().enumerate() {
+            if c.is_empty() && i != last {
+                return Err(ExclusionError::BadPattern(
+                    "must not contain an empty component (`\\\\`)",
+                ));
+            }
+            if matches!(*c, "." | "..") {
+                return Err(ExclusionError::BadPattern("no . or .. components"));
+            }
+            if c.ends_with(['.', ' ']) {
+                return Err(ExclusionError::BadPattern(
+                    "a component must not end with `.` or a space",
+                ));
+            }
+            if c.contains(':') {
+                return Err(ExclusionError::BadPattern(
+                    "`:` is only allowed after the drive letter",
+                ));
+            }
         }
+        let p = norm(&self.pattern);
         // A whole volume, or anything one folder deep, is too broad.
         if p.split('\\').count() < 3 {
             return Err(ExclusionError::Protected(self.pattern.clone()));
@@ -621,5 +657,35 @@ mod tests {
             Exclusions::default().inventory_paths(NOW),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn non_canonical_and_control_char_exclusion_bypasses_are_rejected() {
+        for bad in [
+            r"C:\\Windows",
+            r"D:\\Data",
+            r"D:\Builds\\obj",
+            r"D:\Builds\obj\\",
+            r"C:\Windows.\",
+            r"C:\Windows.\System32",
+            r"C:\Windows \System32",
+            r"D:\Builds\obj ",
+            r"D:\Builds\obj.",
+            r"C:\Windows:foo\bar",
+            r"D:\Builds\obj:ads",
+            "D:\\Builds\\obj\0",
+            "D:\\Builds\\obj\n",
+            "D:\\Builds\\\u{202e}obj",
+            "D:\\Builds\\\u{200f}obj",
+            "D:\\Builds\\\u{061c}obj",
+            "D:\\Builds\\\u{2066}obj",
+        ] {
+            assert!(
+                matches!(check(bad), Err(ExclusionError::BadPattern(_))),
+                "{bad:?}"
+            );
+        }
+        // Single trailing separator on a valid multi-level path remains allowed.
+        assert_eq!(check(r"D:\Builds\obj\"), Ok(()));
     }
 }

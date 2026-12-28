@@ -222,6 +222,17 @@ fn templates_that_could_reach_internal_hosts_are_refused() {
         "https://[::1]/{hash}",
         "https://169.254.169.254/latest/{hash}",
         "https://localhost/{hash}",
+        "https://localhost./{hash}",
+        "https://api.localhost./{hash}",
+        "https://scanner.local/{hash}",
+        "https://scanner.internal/{hash}",
+        "https://2130706433/{hash}",
+        "https://0x7f000001/{hash}",
+        "https://0177.0.0.1/{hash}",
+        "https://127.1/{hash}",
+        "https://[64:ff9b::127.0.0.1]/{hash}",
+        "https://[2002:7f00:1::1]/{hash}",
+        "https://[::127.0.0.1]/{hash}",
         "https://user@scanner.example.org/{hash}",
         "https://{hash}.example.org/x",
         "https://scanner.example.org/{hash}/{name}",
@@ -233,6 +244,54 @@ fn templates_that_could_reach_internal_hosts_are_refused() {
     }
     assert!(rest::check_resolved("192.168.1.1".parse().unwrap()).is_err());
     assert!(rest::check_resolved("8.8.8.8".parse().unwrap()).is_ok());
+}
+
+#[test]
+fn rest_config_validate_rejects_ssrf_delimiters_bad_ipv6_ports_and_auth_headers() {
+    for url in [
+        r"https://127.0.0.1\evil.com/{hash}",
+        r"https://scanner.example.org\evil/{hash}",
+        "https://127.0.0.1#evil.com/{hash}",
+        "https://[fe80::1%25eth0]/{hash}",
+        "https://[not-ipv6]/{hash}",
+        "https://scanner[1].example.org/{hash}",
+        "https://scanner.example.org:0/{hash}",
+        "https://scanner.example.org:65536/{hash}",
+        "https://scanner.example.org:999999/{hash}",
+        "https://[2001:4860:4860::8888]:0/{hash}",
+        "https://[2001:4860:4860::8888]:70000/{hash}",
+    ] {
+        let mut c = scanner_config();
+        c.url_template = url.to_owned();
+        assert!(c.validate().is_err(), "must reject {url}");
+    }
+
+    // Valid explicit port and valid public IPv6 literal succeed.
+    for url in [
+        "https://scanner.example.org:8443/api/{hash}",
+        "https://[2001:4860:4860::8888]:443/api/{hash}",
+    ] {
+        let mut c = scanner_config();
+        c.url_template = url.to_owned();
+        assert!(c.validate().is_ok(), "should accept {url}");
+    }
+
+    // auth_header must be an RFC 9110 token (no CRLF, whitespace, control, or delimiters).
+    for bad_hdr in [
+        "",
+        "X-Api-Key\r\nX-Injected: 1",
+        "X-Api-Key\nEvil: 1",
+        "X Api Key",
+        "X-Api-Key:value",
+        "X-Api\x00Key",
+    ] {
+        let mut c = scanner_config();
+        c.auth_header = Some(bad_hdr.to_owned());
+        assert!(c.validate().is_err(), "must reject auth_header {bad_hdr:?}");
+    }
+    let mut c = scanner_config();
+    c.auth_header = Some("X-Api-Key_1".to_owned());
+    assert!(c.validate().is_ok());
 }
 
 #[test]

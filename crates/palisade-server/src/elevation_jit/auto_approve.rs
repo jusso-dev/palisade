@@ -261,10 +261,69 @@ pub struct ApprovalEvidenceRecord {
     pub auto_approved_count: u64,
 }
 
+mod evidence_map {
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    use serde::de::{MapAccess, SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserializer, Serializer};
+
+    use super::{ApprovalEvidenceRecord, AutoApprovalKey};
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<(String, AutoApprovalKey), ApprovalEvidenceRecord>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(map.len()))?;
+        for (k, v) in map {
+            seq.serialize_element(&(k, v))?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(String, AutoApprovalKey), ApprovalEvidenceRecord>, D::Error> {
+        struct EvidenceVisitor;
+
+        impl<'de> Visitor<'de> for EvidenceVisitor {
+            type Value = BTreeMap<(String, AutoApprovalKey), ApprovalEvidenceRecord>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a sequence of ((tenant_id, key), record) entries or an empty map")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) =
+                    seq.next_element::<((String, AutoApprovalKey), ApprovalEvidenceRecord)>()?
+                {
+                    out.insert(k, v);
+                }
+                Ok(out)
+            }
+
+            // Backward compatibility with previously persisted empty JSON maps (`"evidence":{}`).
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                if map.next_entry::<String, serde_json::Value>()?.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "non-empty map encoding is unsupported for auto-approval evidence",
+                    ));
+                }
+                Ok(BTreeMap::new())
+            }
+        }
+
+        deserializer.deserialize_any(EvidenceVisitor)
+    }
+}
+
 /// Per-tenant tracker of distinct administrator approvals and rejections.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct AutoApprovalTracker {
     policies: BTreeMap<String, AutoApprovalPolicy>,
+    #[serde(default, with = "evidence_map")]
     evidence: BTreeMap<(String, AutoApprovalKey), ApprovalEvidenceRecord>,
 }
 

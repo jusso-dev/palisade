@@ -35,6 +35,7 @@ pub mod init;
 pub mod itsm;
 pub mod learning;
 pub mod lookback;
+pub mod metrics;
 pub mod mgmt;
 pub mod native_export;
 pub mod net;

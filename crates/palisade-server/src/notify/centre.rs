@@ -390,28 +390,30 @@ impl NotificationCentre {
     }
 
     /// Rolls held messages whose digest window has closed into one digest
-    /// message per `(tenant, channel, recipient)`, queued for delivery. The
-    /// held rows become `suppressed` with a pointer to the digest. Returns
-    /// the number of digests queued.
+    /// message per `(tenant, channel, recipient, digest_window)`, queued for
+    /// delivery. The held rows become `suppressed` with a pointer to the
+    /// digest. Returns the number of digests queued.
     pub fn flush_digests(&self, now_secs: i64) -> usize {
-        let mut groups: BTreeMap<(String, String, String), Vec<OutboxEntry>> = BTreeMap::new();
+        type DigestGroupKey = (String, String, String, (i64, i64));
+        let mut groups: BTreeMap<DigestGroupKey, Vec<OutboxEntry>> = BTreeMap::new();
         for e in self.outbox.digest_ready(now_secs) {
+            let window = e.digest_window.unwrap_or((now_secs, 0));
             groups
                 .entry((
                     e.tenant_id.clone(),
                     e.channel_id.clone(),
                     e.recipient.clone(),
+                    window,
                 ))
                 .or_default()
                 .push(e);
         }
         let mut queued = 0;
-        for ((tenant_id, channel_id, recipient), mut held) in groups {
+        for ((tenant_id, channel_id, recipient, window), mut held) in groups {
             held.sort_by_key(|e| e.id);
             let Some(first) = held.first() else {
                 continue;
             };
-            let window = first.digest_window.unwrap_or((now_secs, 0));
             let message = self.render_digest(&tenant_id, &held, first, now_secs);
             let digest = OutboxEntry {
                 id: 0,

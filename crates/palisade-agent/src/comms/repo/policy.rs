@@ -319,6 +319,15 @@ mod tests {
     }
 
     #[test]
+    fn from_signed_none_fails_closed() {
+        let p = FileUploadPolicy::from_signed(None);
+        assert!(!p.allow_executable);
+        assert!(!p.allow_other);
+        assert!(!p.kind_allowed(true));
+        assert!(!p.kind_allowed(false));
+    }
+
+    #[test]
     fn the_hourly_limit_slides() {
         let mut l = HourlyLimit::default();
         let t = Instant::now();

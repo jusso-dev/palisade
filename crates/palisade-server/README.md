@@ -29,7 +29,7 @@ Then sign in to `https://palisade.example.com:8443`, create a group, and make an
 
 `init` keeps files that exist and makes the ones that are missing. To replace the server certificate
 before its 397 days end, delete `tls/server.crt` and `tls/server.key`, run it again with the same names,
-and restart the server. `tls/root-ca.key` is not needed for that: keep it offline. The issuing CA and
+and send `SIGHUP` (or wait up to 30 seconds for automatic hot reload). `tls/root-ca.key` is not needed for that: keep it offline. The issuing CA and
 the policy and unlock keys last five years.
 
 Agents check that the server's certificate chain ends in the root CA they were given (`CA_PIN`). A
@@ -213,7 +213,7 @@ as warnings and ignored, so variables meant for other Palisade components do not
 | `clock.check_interval_secs` | `64` | 16 to 86400 |
 
 `<name>` is `admin` (console, REST API, SSO callbacks), `agent` (agent traffic) or `metrics`
-(probes with full detail, and later the metrics exposition). `admin` and `agent` are required.
+(probes with full detail, Prometheus/OpenMetrics `/metrics`, and `/version`). `admin` and `agent` are required.
 `metrics` is optional; it is enabled by its section or by any `PALISADE_LISTEN__METRICS__*`
 variable. Two listeners may not share a port on the same address (or on a wildcard of the same
 address family); serving every surface on one port with path routing is not supported yet.
@@ -263,8 +263,12 @@ The agent listener requires a client certificate that chains to `listen.agent.cl
 a handshake without one fails. Matching the certificate to an enrolled device and checking
 revocation is enrolment work ([#223](https://github.com/jusso-dev/palisade/issues/223)).
 
-The certificate and key are read once at start. Hot reload is part of
-[#224](https://github.com/jusso-dev/palisade/issues/224).
+The HTTP listeners' (`admin`, `agent`, `metrics`) certificate chain, private key, and per-listener
+`client_ca_file` bundles can be rotated without restarting the server (inbound syslog TLS still
+requires a restart): send `SIGHUP` on Unix, or replace the files on disk (the server re-checks file
+metadata every 30 seconds and swaps every HTTP listener's TLS configuration atomically once the new
+identity, client CA bundles, and `public_url` SANs validate). Active connections finish cleanly on
+their existing TLS session; on any validation error, the previous certificates stay active.
 
 ## Listeners and binding
 
@@ -509,9 +513,6 @@ The server does not have these yet:
 
 - **Backup and restore commands.** Use PostgreSQL's own tools, and back up the configuration folder with
   `secrets/management-kek.key`: the stored secrets cannot be read without it.
-- **Metrics.** The metrics listener serves `/healthz` and a detailed `/readyz`, not a metrics format.
-  `/version` does not exist; `palisade-server version` prints it.
-- **Certificate reload.** Restart the server after you replace a certificate.
 - **The relay role**, runtime changes of the log level, and one port for both listeners.
 
 ## How long events are kept

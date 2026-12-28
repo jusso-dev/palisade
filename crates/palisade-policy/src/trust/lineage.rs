@@ -4,11 +4,14 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::context::normalize_sid;
+
 use super::installer::is_never_designate;
 use super::owner::{forbidden_broad_sid_name, is_valid_exact_sid};
 use super::{
-    ProcessIdentityAnchor, RegisterMetadata, SignerAnchor, TrustValidationIssue, basename,
-    is_valid_sha256_hex, path_under_scope, validate_register_metadata, wildcard_path_matches,
+    ObservedProcess, ObservedSigner, ProcessIdentityAnchor, RegisterMetadata, SignerAnchor,
+    TrustValidationIssue, basename, is_valid_sha256_hex, path_under_scope,
+    validate_register_metadata, wildcard_path_matches,
 };
 
 /// Maximum strict-mode lifetime for a [`TrustedPrincipal`] grant (30 days, #118).
@@ -79,6 +82,22 @@ pub struct ObservedOriginForRule<'a> {
     pub modified_by_other_writer: bool,
 }
 
+/// Detailed persisted origin attributes including full signer pins and PE `OriginalFileName`
+/// for evaluating [`CreatedByRule::matches_detailed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetailedObservedOrigin<'a> {
+    /// Observed writing process identity facts.
+    pub writer: ObservedProcess<'a>,
+    /// Observed writer parent process identity facts, if recorded.
+    pub writer_parent: Option<ObservedProcess<'a>>,
+    /// Initiating user SID from origin metadata.
+    pub user_sid: Option<&'a str>,
+    /// UTC tagging timestamp in Unix seconds.
+    pub tagged_at_unix_secs: i64,
+    /// Whether the file was subsequently modified by another writer (invalidates origin).
+    pub modified_by_other_writer: bool,
+}
+
 impl CreatedByRule {
     /// Returns whether the rule specifies at least one discriminating file criterion.
     #[must_use]
@@ -93,17 +112,15 @@ impl CreatedByRule {
             || self.file_sha256.as_deref().is_some_and(is_valid_sha256_hex)
     }
 
-    /// Evaluates this rule against persisted `#115` origin metadata and target file facts.
-    ///
-    /// Returns `false` if origin is absent, invalidated by a later modification, or
-    /// outside [`Self::within_secs`].
+    /// Evaluates this rule against full persisted origin metadata, signer pins, PE
+    /// `OriginalFileName`, and target file facts.
     #[must_use]
-    pub fn matches(
+    pub fn matches_detailed(
         &self,
-        origin: Option<&ObservedOriginForRule<'_>>,
+        origin: Option<&DetailedObservedOrigin<'_>>,
         target_path: &str,
         target_sha256: Option<&str>,
-        target_signer: Option<&str>,
+        target_signer: &ObservedSigner<'_>,
         now_unix_secs: i64,
     ) -> bool {
         let Some(orig) = origin else {
@@ -118,30 +135,28 @@ impl CreatedByRule {
                 return false;
             }
         }
-        if !self
-            .writer
-            .matches_observed(orig.writer_path, orig.writer_sha256, orig.writer_signer)
-        {
+        if !self.writer.matches_process(&orig.writer) {
             return false;
         }
         if let Some(wp_rule) = &self.writer_parent {
-            let Some(wp_path) = orig.writer_parent_path else {
+            let Some(wp) = &orig.writer_parent else {
                 return false;
             };
-            if !wp_rule.matches_observed(
-                wp_path,
-                orig.writer_parent_sha256,
-                orig.writer_parent_signer,
-            ) {
+            if !wp_rule.matches_process(wp) {
                 return false;
             }
         }
-        if let Some(expected_sid) = self.writer_user_sid.as_deref()
-            && !orig
+        if let Some(expected_sid) = self.writer_user_sid.as_deref() {
+            let Some(expected_canon) = normalize_sid(expected_sid.trim()) else {
+                return false;
+            };
+            let matched_sid = orig
                 .user_sid
-                .is_some_and(|s| s.eq_ignore_ascii_case(expected_sid))
-        {
-            return false;
+                .and_then(|s| normalize_sid(s.trim()))
+                .is_some_and(|s| s == expected_canon);
+            if !matched_sid {
+                return false;
+            }
         }
         if let Some(pat) = self.file_path_pattern.as_deref()
             && !wildcard_path_matches(pat, target_path)
@@ -149,7 +164,7 @@ impl CreatedByRule {
             return false;
         }
         if let Some(signer) = &self.file_signer
-            && !signer.matches_publisher(target_signer)
+            && !signer.matches_observed(target_signer)
         {
             return false;
         }
@@ -159,6 +174,56 @@ impl CreatedByRule {
             return false;
         }
         true
+    }
+
+    /// Evaluates this rule against persisted `#115` origin metadata and target file facts.
+    ///
+    /// Returns `false` if origin is absent, invalidated by a later modification, or
+    /// outside [`Self::within_secs`]. Fails closed when any configured signer anchor pins
+    /// `leaf_thumbprint_sha256`/`product`/`min_version` or process anchor pins
+    /// `original_filename`; use [`Self::matches_detailed`] when full facts are available.
+    #[must_use]
+    pub fn matches(
+        &self,
+        origin: Option<&ObservedOriginForRule<'_>>,
+        target_path: &str,
+        target_sha256: Option<&str>,
+        target_signer: Option<&str>,
+        now_unix_secs: i64,
+    ) -> bool {
+        let detailed = origin.map(|orig| DetailedObservedOrigin {
+            writer: ObservedProcess {
+                image_path: orig.writer_path,
+                sha256_hex: orig.writer_sha256,
+                signer: ObservedSigner {
+                    publisher: orig.writer_signer,
+                    ..ObservedSigner::default()
+                },
+                original_filename: None,
+            },
+            writer_parent: orig.writer_parent_path.map(|wp_path| ObservedProcess {
+                image_path: wp_path,
+                sha256_hex: orig.writer_parent_sha256,
+                signer: ObservedSigner {
+                    publisher: orig.writer_parent_signer,
+                    ..ObservedSigner::default()
+                },
+                original_filename: None,
+            }),
+            user_sid: orig.user_sid,
+            tagged_at_unix_secs: orig.tagged_at_unix_secs,
+            modified_by_other_writer: orig.modified_by_other_writer,
+        });
+        self.matches_detailed(
+            detailed.as_ref(),
+            target_path,
+            target_sha256,
+            &ObservedSigner {
+                publisher: target_signer,
+                ..ObservedSigner::default()
+            },
+            now_unix_secs,
+        )
     }
 }
 
@@ -326,28 +391,29 @@ pub fn validate_trusted_parent(
             format!("any_ancestor max_depth must be between 1 and {MAX_PARENT_ANCESTOR_DEPTH}"),
         ));
     }
-    if let Some(base) = rule.parent.executable_basename()
-        && (is_never_designate(&base, extra_never_designate)
-            || base.eq_ignore_ascii_case("svchost.exe"))
-    {
-        let has_override = rule
-            .override_reason
-            .as_deref()
-            .is_some_and(|r| !r.trim().is_empty());
-        if strict_mode || !has_override {
-            issues.push(TrustValidationIssue::error(
-                "trusted_parent_never_designate",
-                "parent",
-                format!(
-                    "process `{base}` is on the never-designate list and cannot be a trusted parent"
-                ),
-            ));
-        } else {
-            issues.push(TrustValidationIssue::warning(
-                "trusted_parent_never_designate_override",
-                "override_reason",
-                format!("never-designate process `{base}` overridden in non-strict mode"),
-            ));
+    for base in rule.parent.candidate_basenames() {
+        if is_never_designate(&base, extra_never_designate)
+            || base.eq_ignore_ascii_case("svchost.exe")
+        {
+            let has_override = rule
+                .override_reason
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty());
+            if strict_mode || !has_override {
+                issues.push(TrustValidationIssue::error(
+                    "trusted_parent_never_designate",
+                    "parent",
+                    format!(
+                        "process `{base}` is on the never-designate list and cannot be a trusted parent"
+                    ),
+                ));
+            } else {
+                issues.push(TrustValidationIssue::warning(
+                    "trusted_parent_never_designate_override",
+                    "override_reason",
+                    format!("never-designate process `{base}` overridden in non-strict mode"),
+                ));
+            }
         }
     }
     if !rule.parent.has_strong_anchor() {
@@ -399,10 +465,16 @@ pub fn evaluate_trusted_parent(
         {
             return false;
         }
-        if !c.user_sids.is_empty()
-            && !user_sid.is_some_and(|u| c.user_sids.iter().any(|s| s.eq_ignore_ascii_case(u)))
-        {
-            return false;
+        if !c.user_sids.is_empty() {
+            let obs_canon = user_sid.and_then(|u| normalize_sid(u.trim()));
+            let matched = obs_canon.is_some_and(|u| {
+                c.user_sids
+                    .iter()
+                    .any(|s| normalize_sid(s.trim()).as_deref() == Some(u.as_str()))
+            });
+            if !matched {
+                return false;
+            }
         }
     }
 
@@ -1220,5 +1292,91 @@ mod tests {
         p_lg.expires_at_unix_secs = Some(now + 86_400);
         p_lg.register = None;
         assert!(!has_errors(&validate_trusted_principal(&p_lg, true, now)));
+
+        // Leading-zero broad SIDs rejected on TrustedPrincipal
+        for bad_broad in ["S-1-1-00", "S-1-5-32-0545", "S-1-05-0011"] {
+            let mut p_zero = p_lg.clone();
+            p_zero.principal = bad_broad.to_owned();
+            assert!(
+                validate_trusted_principal(&p_zero, true, now)
+                    .iter()
+                    .any(|i| i.code == "principal_broad_sid_rejected"),
+                "expected broad SID rejection for {bad_broad}"
+            );
+        }
+
+        // Pairing forbidden parent path with benign original_filename STILL rejected
+        let mut disguised_parent = tp.clone();
+        disguised_parent.parent.path = Some(r"C:\Windows\System32\svchost.exe".to_owned());
+        disguised_parent.parent.original_filename = Some("benign.exe".to_owned());
+        assert!(
+            validate_trusted_parent(&disguised_parent, true, &[], None)
+                .iter()
+                .any(|i| i.code == "trusted_parent_never_designate")
+        );
+
+        // Canonical SID matching in CreatedByRule and TrustedParent + detailed signer pins
+        let mut pinned_cb = full_cb;
+        pinned_cb.file_signer = Some(SignerAnchor {
+            publisher: "Vendor A".to_owned(),
+            product: Some("Patch Tool".to_owned()),
+            leaf_thumbprint_sha256: Some("a".repeat(64)),
+            min_version: Some("3.0.0.0".to_owned()),
+        });
+        pinned_cb.writer.original_filename = Some("upd.exe".to_owned());
+        let detailed = DetailedObservedOrigin {
+            writer: ObservedProcess {
+                image_path: r"C:\Tools\upd.exe",
+                sha256_hex: None,
+                signer: ObservedSigner {
+                    publisher: Some("Vendor A"),
+                    ..ObservedSigner::default()
+                },
+                original_filename: Some("upd.exe"),
+            },
+            writer_parent: Some(ObservedProcess {
+                image_path: r"C:\Windows\System32\services.exe",
+                sha256_hex: None,
+                signer: ObservedSigner::default(),
+                original_filename: None,
+            }),
+            user_sid: Some("S-1-5-018"),
+            tagged_at_unix_secs: 1000,
+            modified_by_other_writer: false,
+        };
+        let target_signer = ObservedSigner {
+            publisher: Some("Vendor A"),
+            leaf_thumbprint_sha256: Some(&"A".repeat(64)),
+            product: Some("Patch Tool"),
+            version: Some("3.1.0.0"),
+        };
+        assert!(pinned_cb.matches_detailed(
+            Some(&detailed),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            &target_signer,
+            1200
+        ));
+        // Wrong target thumbprint fails closed
+        assert!(!pinned_cb.matches_detailed(
+            Some(&detailed),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            &ObservedSigner {
+                leaf_thumbprint_sha256: Some(&"f".repeat(64)),
+                ..target_signer
+            },
+            1200
+        ));
+        // Invalid configured writer_user_sid fails closed
+        let mut invalid_sid_cb = pinned_cb;
+        invalid_sid_cb.writer_user_sid = Some("not-a-sid".to_owned());
+        assert!(!invalid_sid_cb.matches_detailed(
+            Some(&detailed),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            &target_signer,
+            1200
+        ));
     }
 }

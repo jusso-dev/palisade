@@ -34,30 +34,37 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use palisade_proto::approvals::governance::ApproverIdentity;
+use palisade_proto::approvals::governance::{
+    ApproverIdentity, DualControlContext, evaluate_dual_control_triggers,
+};
 use palisade_proto::approvals::{
-    ActorType, DecidedVia, RequestStatus, Resolution, TransitionActor, TransitionPermission,
+    ActorType, ApprovalMethod, ApprovalRequest, ApprovalScope, DecidedVia, DualControlTrigger,
+    ReputationAdvisory, RequestStatus, RequestType, Resolution, TransitionActor,
+    TransitionPermission,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::connector::{
-    ItsmConnector, MappedState, TicketContext, TriggerKind, definition_view, parse_definition,
+    GrantScope, ItsmConnector, MappedState, TicketContext, TriggerKind, definition_view,
+    parse_definition,
 };
-use super::engine::{ItsmError, ObjectKind, PollReport, TicketDecision, link_view};
+use super::engine::{EffectiveGrant, ItsmError, ObjectKind, PollReport, TicketDecision, link_view};
 use super::examples::EXAMPLES;
 use super::validation::{
     ItsmSettings, PostRequestUrl, PostRequestValues, ReferenceTarget, validate_reference,
 };
+use crate::approval_channels::gateway::{GatewayError, request_type_permission};
 use crate::db::DbError;
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{
     ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
 };
-use crate::mgmt::auth::Principal;
+use crate::mgmt::auth::{AccountStatus, Principal};
+use crate::mgmt::rbac::{AuthzDecision, ResourceRef};
 use crate::mgmt::routes::{
     RouteAccess, audit_action_required, authorize_request, client_ip_from_headers,
     decode_json_body, parse_query_map, problem_resp, request_id_from_headers,
@@ -72,6 +79,11 @@ pub const MANAGE: &str = "integration.manage";
 pub const PREFIX: &str = "/api/v1/integrations/itsm";
 /// The largest inbound callback body, in bytes.
 pub const MAX_INBOUND_BYTES: usize = 256 * 1024;
+/// Inbound callbacks accepted per source IP or connector per minute.
+pub const INBOUND_RATE_LIMIT_PER_MIN: usize = 60;
+/// Authoritative ceiling for time-boxed elevation/audit/JIT approval requests
+/// when no exception review horizon is attached (24 hours).
+const DEFAULT_ELEVATION_REQUEST_DURATION_SECS: u64 = 86_400;
 
 const fn perm(p: &'static str) -> RouteAccess {
     RouteAccess::Permission {
@@ -254,6 +266,75 @@ async fn list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
         .into_response()
 }
 
+fn validate_representative_service_user(
+    state: &MgmtState,
+    principal: &Principal,
+    def: &ItsmConnector,
+) -> Result<(), Box<Response>> {
+    if !def.ticket_driven_approvals {
+        return Ok(());
+    }
+    let Some(rep) = def
+        .representative_service_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(Box::new(problem_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+            "Validation failed",
+            "representative_service_user is required when ticket_driven_approvals is true",
+        )));
+    };
+    let now = state.now_secs();
+    let Some(user) = state
+        .auth
+        .find_user_in_tenant(&principal.acting_tenant, rep)
+    else {
+        return Err(Box::new(problem_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+            "Validation failed",
+            "representative_service_user must be an existing user of this tenant",
+        )));
+    };
+    if user.status != AccountStatus::Active || user.expires_at_secs.is_some_and(|exp| now >= exp) {
+        return Err(Box::new(problem_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+            "Validation failed",
+            "representative_service_user must be an active, non-expired user",
+        )));
+    }
+    if user.is_break_glass || user.is_instance_operator {
+        return Err(Box::new(problem_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+            "Validation failed",
+            "representative_service_user cannot be a break-glass or instance-operator account",
+        )));
+    }
+    let ancestors = state.tenants.ancestors_of(&principal.acting_tenant);
+    let target_perms =
+        state
+            .rbac
+            .effective_permissions(&user.id, &principal.acting_tenant, &ancestors, now);
+    let over = crate::api_auth::grant_ceiling_violations(target_perms, principal.permissions);
+    if !over.is_empty() {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Forbidden",
+            format!(
+                "cannot bind representative_service_user with permissions you do not hold: {}",
+                over.join(", ")
+            ),
+        )));
+    }
+    Ok(())
+}
+
 async fn create(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
     let principal = match auth(&state, &headers, &Method::POST, MANAGE).await {
         Ok(p) => p,
@@ -263,6 +344,9 @@ async fn create(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes)
         Ok(d) => d,
         Err(r) => return *r,
     };
+    if let Err(r) = validate_representative_service_user(&state, &principal, &def) {
+        return *r;
+    }
     let id = def.id.clone();
     let view = definition_view(&def);
     if let Err(e) = state.itsm.create_connector(&principal.acting_tenant, def) {
@@ -312,6 +396,9 @@ async fn replace(
         Ok(d) => d,
         Err(r) => return *r,
     };
+    if let Err(r) = validate_representative_service_user(&state, &principal, &def) {
+        return *r;
+    }
     let view = definition_view(&def);
     if let Err(e) = state
         .itsm
@@ -513,7 +600,16 @@ async fn trigger(
         let Some((req, _)) = state.approvals.get_request(&tenant, &context.object_id) else {
             return not_found("approval request not found");
         };
-        fill_from_approval(&mut context, &req);
+        let default_duration_secs = u64::from(
+            state
+                .approval_channels
+                .config(&tenant)
+                .quick_decision
+                .expiry_days
+                .max(1),
+        )
+        .saturating_mul(86_400);
+        fill_from_approval(&mut context, &req, default_duration_secs);
     }
     let now = state.now_secs();
     let result = state
@@ -568,8 +664,8 @@ async fn trigger(
 }
 
 /// Overwrites the caller's description of an approval request with the
-/// stored facts.
-fn fill_from_approval(c: &mut TicketContext, req: &palisade_proto::approvals::ApprovalRequest) {
+/// stored facts, including authoritative `requested` scope and duration bounds.
+fn fill_from_approval(c: &mut TicketContext, req: &ApprovalRequest, default_duration_secs: u64) {
     c.object_kind = "approval".to_owned();
     c.request_id = Some(req.id.clone());
     c.request_number = Some(req.number.clone());
@@ -589,9 +685,13 @@ fn fill_from_approval(c: &mut TicketContext, req: &palisade_proto::approvals::Ap
         c.file.publisher.clone_from(&f.signer_cn);
         c.file.product.clone_from(&f.product_name);
         c.file.version.clone_from(&f.file_version);
+    } else {
+        c.file = Default::default();
     }
     if let Some(p) = &req.process_context {
         c.parent.path.clone_from(&p.parent_path);
+    } else {
+        c.parent = Default::default();
     }
     c.justification = Some(req.reason.clone());
     c.reason = Some(req.reason.clone());
@@ -599,6 +699,33 @@ fn fill_from_approval(c: &mut TicketContext, req: &palisade_proto::approvals::Ap
     c.status = Some(req.status.as_str().to_owned());
     c.policy.id = Some(req.policy_id.clone());
     c.policy.version = Some(req.policy_version.to_string());
+    let scope = req
+        .exception
+        .as_ref()
+        .map_or(GrantScope::Computer, |ex| match ex.scope {
+            ApprovalScope::Computer => GrantScope::Computer,
+            ApprovalScope::Computers => GrantScope::Computers,
+            ApprovalScope::ComputerGroup => GrantScope::ComputerGroup,
+            ApprovalScope::Tenant => GrantScope::Tenant,
+            ApprovalScope::Global => GrantScope::Global,
+        });
+    let duration_secs = if let Some(ex) = &req.exception {
+        u64::try_from(
+            ex.review_by_unix_secs
+                .saturating_sub(req.created_at_unix_secs),
+        )
+        .unwrap_or(0)
+        .max(1)
+    } else if matches!(
+        req.request_type,
+        RequestType::Elevate | RequestType::TemporaryAuditSession | RequestType::JitAdmin
+    ) {
+        DEFAULT_ELEVATION_REQUEST_DURATION_SECS
+    } else {
+        default_duration_secs.max(1)
+    };
+    c.requested.scope = Some(scope);
+    c.requested.duration_secs = Some(duration_secs);
 }
 
 fn surface_sync_failure(
@@ -714,11 +841,32 @@ async fn inbound(
             format!("a callback is at most {MAX_INBOUND_BYTES} bytes"),
         );
     }
+    let now = state.now_secs();
+    for (bucket_key, scope) in [
+        (client_ip_from_headers(&headers), "itsm_inbound"),
+        (format!("{tenant}:{id}"), "itsm_inbound_connector"),
+    ] {
+        if let Err(retry) =
+            state
+                .rate_limiter
+                .check_and_record(&bucket_key, scope, INBOUND_RATE_LIMIT_PER_MIN, now)
+        {
+            let mut res = problem_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate-limited",
+                "Too many requests",
+                format!("rate limit exceeded; retry after {retry}s"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
+                res.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            return res;
+        }
+    }
     let pairs: Vec<(String, String)> = headers
         .iter()
         .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
         .collect();
-    let now = state.now_secs();
     let outcome = state.itsm.inbound(&tenant, &id, &pairs, &body, now).await;
     let (status, response, audit_outcome, detail) = match outcome {
         Ok(o) => {
@@ -840,16 +988,34 @@ async fn record_system_audit(
     }
 }
 
+/// Why a ticket decision was not applied.
+struct Refusal {
+    reason: String,
+    /// The request cannot be decided any more. Everything else can be
+    /// repaired in Palisade or in the ticket, so the decision is tried again.
+    for_good: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            for_good: false,
+        }
+    }
+}
+
 /// Applies pending ticket decisions to approval requests. The
 /// representative service user is the approver of record and the ticket
-/// approver is recorded next to it. Separation of duties still applies:
-/// a ticket approved by the requester is refused.
+/// approver is recorded next to it. Separation of duties and dual control
+/// still apply: a ticket approved by the requester, or one that would need a
+/// second approver, is refused. A refusal that lasts is audited once.
 pub async fn apply_ticket_decisions(state: &MgmtState, tenant: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for d in state.itsm.take_decisions(tenant) {
         let result = apply_one(state, tenant, &d);
         let now = state.now_secs();
-        let entry = match result {
+        let (entry, record) = match result {
             Ok((status, number)) => {
                 state
                     .itsm
@@ -859,66 +1025,216 @@ pub async fn apply_ticket_decisions(state: &MgmtState, tenant: &str) -> Vec<Valu
                     "approval.updated",
                     json!({ "id": d.request_id, "number": number, "status": status, "decided_via": "itsm" }),
                 );
-                json!({ "request_id": d.request_id, "applied": true, "status": status, "decision": d })
+                let entry = json!({ "request_id": d.request_id, "applied": true, "status": status, "decision": d });
+                (entry, true)
             }
-            Err(e) => {
-                state.itsm.mark_decision_applied(
-                    tenant,
-                    &d.connector_id,
-                    &d.request_id,
-                    Some(e.clone()),
-                    now,
-                );
-                json!({ "request_id": d.request_id, "applied": false, "error": e, "decision": d })
+            Err(Refusal { reason, for_good }) => {
+                let record = if for_good {
+                    state.itsm.mark_decision_applied(
+                        tenant,
+                        &d.connector_id,
+                        &d.request_id,
+                        Some(reason.clone()),
+                        now,
+                    );
+                    true
+                } else {
+                    state.itsm.refuse_decision(tenant, &d, &reason, now)
+                };
+                let entry = json!({ "request_id": d.request_id, "applied": false, "error": reason, "decision": d });
+                (entry, record)
             }
         };
-        let detail = entry.clone();
-        record_system_audit(
-            state,
-            tenant,
-            &d.connector_id,
-            &HeaderMap::new(),
-            "approval.itsm_decided",
-            if entry["applied"] == true {
-                AuditOutcome::Success
-            } else {
-                AuditOutcome::Failed
-            },
-            detail,
-        )
-        .await;
+        if record {
+            record_system_audit(
+                state,
+                tenant,
+                &d.connector_id,
+                &HeaderMap::new(),
+                "approval.itsm_decided",
+                if entry["applied"] == true {
+                    AuditOutcome::Success
+                } else {
+                    AuditOutcome::Failed
+                },
+                entry.clone(),
+            )
+            .await;
+        }
         out.push(entry);
     }
     out
+}
+
+/// What makes this approval need a second, distinct approver. A ticket is
+/// one decision by a service user, so it can be neither the only approval
+/// nor the second one, which must come from a person.
+fn dual_control_triggers(
+    state: &MgmtState,
+    req: &ApprovalRequest,
+    grant: Option<EffectiveGrant>,
+) -> Vec<DualControlTrigger> {
+    let cfg = state.approval_channels.config(&req.tenant_id);
+    let duration_secs = grant.and_then(|g| g.duration_secs);
+    let ctx = DualControlContext {
+        request_type: req.request_type,
+        method: if duration_secs.is_some() {
+            ApprovalMethod::ElevationGrant
+        } else {
+            ApprovalMethod::Hash
+        },
+        scope: match grant.map_or(GrantScope::Computer, |g| g.scope) {
+            GrantScope::Computer => ApprovalScope::Computer,
+            GrantScope::Computers => ApprovalScope::Computers,
+            GrantScope::ComputerGroup => ApprovalScope::ComputerGroup,
+            GrantScope::Tenant => ApprovalScope::Tenant,
+            GrantScope::Global => ApprovalScope::Global,
+        },
+        duration_secs,
+        reputation: ReputationAdvisory::Unknown,
+        file_signed: req.file_identity.as_ref().is_some_and(|f| f.is_signed),
+        target_group_sensitive: cfg.sensitive_group_ids.contains(&req.computer_group_id),
+    };
+    let triggers = evaluate_dual_control_triggers(&cfg.dual_control, &ctx);
+    if !triggers.is_empty() {
+        return triggers;
+    }
+    // A narrower ticket does not stand in for the second approver that a
+    // first approval is waiting for.
+    state
+        .approval_channels
+        .dual_control
+        .get(&req.id)
+        .filter(|d| d.approval_1.is_some() && d.approval_2.is_none())
+        .map(|d| d.triggers)
+        .unwrap_or_default()
 }
 
 fn apply_one(
     state: &MgmtState,
     tenant: &str,
     d: &TicketDecision,
-) -> Result<(Value, String), String> {
-    let (to, resolution, permission) = match d.outcome {
-        MappedState::Approved => (
-            RequestStatus::Approved,
-            Some(if d.grant.is_some_and(|g| g.duration_secs.is_some()) {
-                Resolution::ElevationGrant
-            } else {
-                Resolution::RuleHash
-            }),
-            TransitionPermission::Approve,
-        ),
-        MappedState::Denied => (
-            RequestStatus::Rejected,
-            Some(Resolution::PolicyWorkingAsIntended),
-            TransitionPermission::Reject,
-        ),
-        MappedState::Cancelled => (RequestStatus::Ignored, None, TransitionPermission::Ignore),
-        MappedState::Pending => return Err("the ticket has not decided".to_owned()),
+) -> Result<(Value, String), Refusal> {
+    let now = state.now_secs();
+    let for_good = |reason: String| Refusal {
+        reason,
+        for_good: true,
     };
+    let (req, _) = state
+        .approvals
+        .get_request(tenant, &d.request_id)
+        .ok_or_else(|| for_good("approval request not found".to_owned()))?;
+    if !req.status.is_open() {
+        return Err(for_good(format!(
+            "the request is already decided (status {})",
+            req.status.as_str()
+        )));
+    }
+    let user = state
+        .auth
+        .find_user_in_tenant(tenant, &d.approver_of_record)
+        .filter(|u| {
+            u.status == AccountStatus::Active
+                && u.expires_at_secs.is_none_or(|exp| now < exp)
+                && !u.is_break_glass
+                && !u.is_instance_operator
+        })
+        .ok_or_else(|| {
+            format!(
+                "representative service user `{}` is not an active non-break-glass user in this tenant",
+                d.approver_of_record
+            )
+        })?;
+
+    let mut required_rbac: Vec<&'static str> = Vec::new();
+    let (to, resolution, permission) = match d.outcome {
+        MappedState::Approved => {
+            let scope = d.grant.map_or(GrantScope::Computer, |g| g.scope);
+            required_rbac.push(match scope {
+                GrantScope::Computer | GrantScope::Computers => "approval.approve_computer",
+                GrantScope::ComputerGroup => "approval.approve_group",
+                GrantScope::Tenant | GrantScope::Global => "approval.approve_tenant",
+            });
+            required_rbac.extend(request_type_permission(req.request_type));
+            (
+                RequestStatus::Approved,
+                Some(if d.grant.is_some_and(|g| g.duration_secs.is_some()) {
+                    Resolution::ElevationGrant
+                } else {
+                    Resolution::RuleHash
+                }),
+                TransitionPermission::Approve,
+            )
+        }
+        MappedState::Denied => {
+            required_rbac.push("approval.reject");
+            (
+                RequestStatus::Rejected,
+                Some(Resolution::PolicyWorkingAsIntended),
+                TransitionPermission::Reject,
+            )
+        }
+        MappedState::Cancelled => {
+            required_rbac.push("approval.reject");
+            (RequestStatus::Ignored, None, TransitionPermission::Ignore)
+        }
+        MappedState::Pending => return Err("the ticket has not decided".to_owned().into()),
+    };
+    if req.status == RequestStatus::Escalated {
+        required_rbac.push("approval.approve_escalation");
+    }
+
+    let resource = ResourceRef {
+        tenant_id: req.tenant_id.clone(),
+        group_id: Some(req.computer_group_id.clone()),
+        ..ResourceRef::default()
+    };
+    let ancestors = state.tenants.ancestors_of(&req.tenant_id);
+    for perm_name in &required_rbac {
+        match state
+            .rbac
+            .authorize(&user.id, perm_name, &resource, &ancestors, now)
+        {
+            AuthzDecision::Allowed { .. } => {}
+            AuthzDecision::DeniedMissingPermission { .. } | AuthzDecision::DeniedOutOfScope => {
+                return Err(format!(
+                    "representative service user `{}` lacks required permission `{perm_name}`",
+                    user.username
+                )
+                .into());
+            }
+        }
+    }
+    if d.outcome == MappedState::Approved {
+        if d.ticket_approver
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(
+                "ticket approver identity is missing; separation of duties cannot be verified"
+                    .to_owned()
+                    .into(),
+            );
+        }
+        let triggers = dual_control_triggers(state, &req, d.grant);
+        if !triggers.is_empty() {
+            return Err(GatewayError::DualControlRequired(triggers)
+                .to_string()
+                .into());
+        }
+    }
+
+    let mut permissions: std::collections::BTreeSet<TransitionPermission> =
+        [permission].into_iter().collect();
+    if req.status == RequestStatus::Escalated {
+        permissions.insert(TransitionPermission::ApproveEscalated);
+    }
+
     let approver = ApproverIdentity {
         actor_id: d.approver_of_record.clone(),
         actor_type: Some(ActorType::Channel),
-        user_sid: None,
+        user_sid: Some(user.username),
         user_upn: d.ticket_approver.clone(),
         email: d.ticket_approver.clone().filter(|a| a.contains('@')),
         roles: std::collections::BTreeSet::new(),
@@ -928,7 +1244,7 @@ fn apply_one(
         actor_type: ActorType::Channel,
         actor_id: d.approver_of_record.clone(),
         channel: DecidedVia::Itsm,
-        permissions: [permission].into_iter().collect(),
+        permissions,
     };
     let ticket = d.ticket_number.as_deref().unwrap_or(&d.ticket_id);
     let comment = format!(
@@ -953,12 +1269,13 @@ fn apply_one(
             &approver,
             &actor,
             to,
-            None,
+            // Bind to the snapshot the checks ran on.
+            Some(req.revision),
             resolution,
             None,
             Some(comment),
             ev_id,
-            state.now_secs(),
+            now,
             true,
         )
         .map_err(|e| format!("{e:?}"))?;

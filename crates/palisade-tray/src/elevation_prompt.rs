@@ -17,14 +17,23 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
 
 /// Display text shown when an application has no verified digital signature.
 pub const UNVERIFIED_PUBLISHER_LABEL: &str = "Unverified publisher";
 /// Default prompt dialog timeout in seconds (2 minutes).
 pub const DEFAULT_PROMPT_TIMEOUT_SECS: u32 = 120;
+/// Minimum presentation dwell time (in seconds) before `Enter` / `submit` is
+/// accepted under `focus_steal_guard`, preventing accidental approval from
+/// focus-stealing keystrokes arriving as the prompt appears.
+pub const MIN_SUBMIT_DWELL_SECS: u64 = 1;
+/// Maximum number of recently used prompt nonces retained in the bounded
+/// single-use replay cache.
+pub const MAX_SEEN_NONCES: usize = 256;
 
 /// Errors raised by [`ElevationPromptDialog`] state transitions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +46,13 @@ pub enum ElevationPromptError {
     NotActive,
     /// Attempted to select a predefined reason ID that is not in the request.
     UnknownReasonId(String),
+    /// Request nonce was already presented by this dialog controller (replay).
+    ReplayNonce(String),
+    /// Submit attempted before [`MIN_SUBMIT_DWELL_SECS`] elapsed under
+    /// `focus_steal_guard` (or with a clock earlier than `issued_at_unix_secs`).
+    FocusStealGuardActive,
+    /// Input action attempted for a control disabled by the active request.
+    OptionDisabled(&'static str),
 }
 
 impl fmt::Display for ElevationPromptError {
@@ -51,6 +67,15 @@ impl fmt::Display for ElevationPromptError {
             Self::AlreadyActive => f.write_str("an elevation prompt is already active"),
             Self::NotActive => f.write_str("no elevation prompt is currently active"),
             Self::UnknownReasonId(id) => write!(f, "unknown predefined reason id '{id}'"),
+            Self::ReplayNonce(nonce) => {
+                write!(f, "elevation prompt nonce '{nonce}' has already been used")
+            }
+            Self::FocusStealGuardActive => {
+                f.write_str("elevation prompt focus-steal guard active; wait before confirming")
+            }
+            Self::OptionDisabled(opt) => {
+                write!(f, "elevation prompt option '{opt}' is disabled by request")
+            }
         }
     }
 }
@@ -271,10 +296,30 @@ pub enum TrayPromptChoice {
     Timeout,
 }
 
+mod opt_zeroizing_string {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<Zeroizing<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(s) => serializer.serialize_some(s.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Zeroizing<String>>, D::Error> {
+        Option::<String>::deserialize(deserializer).map(|opt| opt.map(Zeroizing::new))
+    }
+}
+
 /// Nonce-bound prompt presentation result returned to the agent IPC client.
 ///
-/// Any entered TOTP code is redacted from `Debug` formatting so tray logs never
-/// leak one-time passcodes.
+/// Any entered TOTP code is held in [`Zeroizing`] memory and redacted from
+/// `Debug` formatting so tray logs never leak one-time passcodes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrayPromptResult {
     /// Single-use nonce copied verbatim from [`ElevationPromptRequest::nonce`].
@@ -299,9 +344,13 @@ pub struct TrayPromptResult {
     /// Whether the user checked "Remember reason for this application".
     #[serde(default)]
     pub remember_reason: bool,
-    /// Entered offline TOTP code (for agent-side verification only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub totp_code: Option<String>,
+    /// Entered offline TOTP code (for agent-side verification only; zeroized on drop).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_zeroizing_string"
+    )]
+    pub totp_code: Option<Zeroizing<String>>,
     /// Elapsed presentation time in seconds.
     pub elapsed_secs: u64,
 }
@@ -330,7 +379,7 @@ struct ActiveForm {
     justification_text: String,
     ticket_ref: String,
     remember_reason: bool,
-    totp_code: String,
+    totp_code: Zeroizing<String>,
 }
 
 /// Lifecycle state of [`ElevationPromptDialog`].
@@ -355,6 +404,8 @@ pub struct ElevationPromptDialog {
     active_request: Option<ElevationPromptRequest>,
     active_form: ActiveForm,
     completed: Option<TrayPromptResult>,
+    seen_nonces: HashSet<String>,
+    seen_nonce_order: VecDeque<String>,
 }
 
 impl ElevationPromptDialog {
@@ -390,8 +441,9 @@ impl ElevationPromptDialog {
     /// # Errors
     ///
     /// Returns [`ElevationPromptError::AlreadyActive`] if a prompt is already
-    /// open or awaiting result pickup, or [`ElevationPromptError::InvalidRequest`]
-    /// if required fields are blank.
+    /// open or awaiting result pickup, [`ElevationPromptError::ReplayNonce`] if
+    /// `request.nonce` was already presented, or
+    /// [`ElevationPromptError::InvalidRequest`] if required fields are blank.
     pub fn open(&mut self, request: ElevationPromptRequest) -> Result<(), ElevationPromptError> {
         if self.active_request.is_some() || self.completed.is_some() {
             return Err(ElevationPromptError::AlreadyActive);
@@ -408,6 +460,16 @@ impl ElevationPromptDialog {
         if request.timeout_seconds == 0 {
             return Err(ElevationPromptError::InvalidRequest("timeout_seconds"));
         }
+        if self.seen_nonces.contains(&request.nonce) {
+            return Err(ElevationPromptError::ReplayNonce(request.nonce));
+        }
+        if self.seen_nonce_order.len() >= MAX_SEEN_NONCES
+            && let Some(evicted) = self.seen_nonce_order.pop_front()
+        {
+            self.seen_nonces.remove(&evicted);
+        }
+        self.seen_nonces.insert(request.nonce.clone());
+        self.seen_nonce_order.push_back(request.nonce.clone());
         self.active_request = Some(request);
         self.active_form = ActiveForm::default();
         Ok(())
@@ -463,10 +525,15 @@ impl ElevationPromptDialog {
     ///
     /// # Errors
     ///
-    /// Returns [`ElevationPromptError::NotActive`] when idle.
+    /// Returns [`ElevationPromptError::NotActive`] when idle or
+    /// [`ElevationPromptError::OptionDisabled`] when `allow_other_reason` is `false`.
     pub fn select_other_reason(&mut self) -> Result<(), ElevationPromptError> {
-        if self.active_request.is_none() {
-            return Err(ElevationPromptError::NotActive);
+        let req = self
+            .active_request
+            .as_ref()
+            .ok_or(ElevationPromptError::NotActive)?;
+        if !req.allow_other_reason {
+            return Err(ElevationPromptError::OptionDisabled("allow_other_reason"));
         }
         self.active_form.selected_reason_id = None;
         self.active_form.is_other_reason = true;
@@ -477,13 +544,18 @@ impl ElevationPromptDialog {
     ///
     /// # Errors
     ///
-    /// Returns [`ElevationPromptError::NotActive`] when idle.
+    /// Returns [`ElevationPromptError::NotActive`] when idle or
+    /// [`ElevationPromptError::OptionDisabled`] when `show_ticket_ref` is `false`.
     pub fn set_ticket_ref(
         &mut self,
         ticket: impl Into<String>,
     ) -> Result<(), ElevationPromptError> {
-        if self.active_request.is_none() {
-            return Err(ElevationPromptError::NotActive);
+        let req = self
+            .active_request
+            .as_ref()
+            .ok_or(ElevationPromptError::NotActive)?;
+        if !req.show_ticket_ref {
+            return Err(ElevationPromptError::OptionDisabled("show_ticket_ref"));
         }
         self.active_form.ticket_ref = ticket.into();
         Ok(())
@@ -493,10 +565,18 @@ impl ElevationPromptDialog {
     ///
     /// # Errors
     ///
-    /// Returns [`ElevationPromptError::NotActive`] when idle.
+    /// Returns [`ElevationPromptError::NotActive`] when idle or
+    /// [`ElevationPromptError::OptionDisabled`] when `remember_reason_available`
+    /// is `false`.
     pub fn set_remember_reason(&mut self, remember: bool) -> Result<(), ElevationPromptError> {
-        if self.active_request.is_none() {
-            return Err(ElevationPromptError::NotActive);
+        let req = self
+            .active_request
+            .as_ref()
+            .ok_or(ElevationPromptError::NotActive)?;
+        if !req.remember_reason_available {
+            return Err(ElevationPromptError::OptionDisabled(
+                "remember_reason_available",
+            ));
         }
         self.active_form.remember_reason = remember;
         Ok(())
@@ -506,12 +586,17 @@ impl ElevationPromptDialog {
     ///
     /// # Errors
     ///
-    /// Returns [`ElevationPromptError::NotActive`] when idle.
+    /// Returns [`ElevationPromptError::NotActive`] when idle or
+    /// [`ElevationPromptError::OptionDisabled`] when `show_totp_input` is `false`.
     pub fn set_totp_code(&mut self, code: impl Into<String>) -> Result<(), ElevationPromptError> {
-        if self.active_request.is_none() {
-            return Err(ElevationPromptError::NotActive);
+        let req = self
+            .active_request
+            .as_ref()
+            .ok_or(ElevationPromptError::NotActive)?;
+        if !req.show_totp_input {
+            return Err(ElevationPromptError::OptionDisabled("show_totp_input"));
         }
-        self.active_form.totp_code = code.into();
+        self.active_form.totp_code = Zeroizing::new(code.into());
         Ok(())
     }
 
@@ -519,7 +604,9 @@ impl ElevationPromptDialog {
     ///
     /// # Errors
     ///
-    /// Returns [`ElevationPromptError::NotActive`] when idle.
+    /// Returns [`ElevationPromptError::NotActive`] when idle or
+    /// [`ElevationPromptError::FocusStealGuardActive`] if `Enter` arrives before
+    /// [`MIN_SUBMIT_DWELL_SECS`] has elapsed.
     pub fn handle_hotkey(
         &mut self,
         hotkey: PromptHotkey,
@@ -536,16 +623,30 @@ impl ElevationPromptDialog {
     ///
     /// # Errors
     ///
-    /// Returns [`ElevationPromptError::NotActive`] when idle.
+    /// Returns [`ElevationPromptError::NotActive`] when idle or
+    /// [`ElevationPromptError::FocusStealGuardActive`] if `now_unix_secs` is
+    /// before `issued_at_unix_secs + MIN_SUBMIT_DWELL_SECS` (leaving the prompt
+    /// active so accidental focus-steal keystrokes cannot approve it).
     pub fn submit(&mut self, now_unix_secs: i64) -> Result<TrayPromptChoice, ElevationPromptError> {
+        let Some(req) = self.active_request.as_ref() else {
+            return Err(ElevationPromptError::NotActive);
+        };
+        let deadline = req
+            .issued_at_unix_secs
+            .saturating_add(i64::from(req.timeout_seconds));
+        let timed_out = now_unix_secs >= deadline;
+        if !timed_out && req.banner.window_security_profile().focus_steal_guard {
+            let min_dwell = i64::try_from(MIN_SUBMIT_DWELL_SECS).unwrap_or(1);
+            let elapsed = now_unix_secs.checked_sub(req.issued_at_unix_secs);
+            if elapsed.is_none_or(|e| e < min_dwell) {
+                return Err(ElevationPromptError::FocusStealGuardActive);
+            }
+        }
         let req = self
             .active_request
             .take()
             .ok_or(ElevationPromptError::NotActive)?;
-        let deadline = req
-            .issued_at_unix_secs
-            .saturating_add(i64::from(req.timeout_seconds));
-        let choice = if now_unix_secs >= deadline {
+        let choice = if timed_out {
             TrayPromptChoice::Timeout
         } else {
             TrayPromptChoice::Ok
@@ -824,7 +925,7 @@ mod tests {
         assert_eq!(res.selected_reason_id.as_deref(), Some("patch"));
         assert_eq!(res.ticket_ref.as_deref(), Some("CHG-10042"));
         assert!(res.remember_reason);
-        assert_eq!(res.totp_code.as_deref(), Some("654321"));
+        assert_eq!(res.totp_code.as_deref().map(String::as_str), Some("654321"));
         assert_eq!(res.elapsed_secs, 15);
         // Debug redacts the TOTP code!
         assert!(!format!("{res:?}").contains("654321"));
@@ -848,7 +949,9 @@ mod tests {
         assert!(cancelled.justification_text.is_none());
 
         // Timeout test: tick before deadline does nothing; at deadline auto-cancels as Timeout.
-        dialog.open(sample_request(false, None)).unwrap();
+        let mut timeout_req = sample_request(false, None);
+        timeout_req.nonce = "nonce-timeout-456".to_owned();
+        dialog.open(timeout_req).unwrap();
         assert!(!dialog.tick(1_750_000_119));
         assert!(dialog.tick(1_750_000_120));
         let timed_out = dialog.take_result().unwrap();
@@ -862,5 +965,73 @@ mod tests {
             dialog.open(bad),
             Err(ElevationPromptError::InvalidRequest("nonce"))
         );
+    }
+
+    #[test]
+    fn enforces_focus_steal_dwell_nonce_replay_cache_and_request_flags() {
+        let mut dialog = ElevationPromptDialog::new();
+        let mut req = sample_request(false, Some("Example Corp"));
+        req.allow_other_reason = false;
+        req.remember_reason_available = false;
+        req.show_ticket_ref = false;
+        req.show_totp_input = false;
+        dialog.open(req.clone()).unwrap();
+
+        // Disabled request options are rejected.
+        assert_eq!(
+            dialog.select_other_reason(),
+            Err(ElevationPromptError::OptionDisabled("allow_other_reason"))
+        );
+        assert_eq!(
+            dialog.set_remember_reason(true),
+            Err(ElevationPromptError::OptionDisabled(
+                "remember_reason_available"
+            ))
+        );
+        assert_eq!(
+            dialog.set_ticket_ref("CHG-1"),
+            Err(ElevationPromptError::OptionDisabled("show_ticket_ref"))
+        );
+        assert_eq!(
+            dialog.set_totp_code("123456"),
+            Err(ElevationPromptError::OptionDisabled("show_totp_input"))
+        );
+
+        // Focus-steal guard blocks Enter at elapsed == 0 and now < issued_at
+        // while keeping the prompt active.
+        assert_eq!(
+            dialog.handle_hotkey(PromptHotkey::Enter, req.issued_at_unix_secs),
+            Err(ElevationPromptError::FocusStealGuardActive)
+        );
+        assert_eq!(
+            dialog.handle_hotkey(PromptHotkey::Enter, req.issued_at_unix_secs - 5),
+            Err(ElevationPromptError::FocusStealGuardActive)
+        );
+        assert!(dialog.active_request().is_some());
+
+        // Escape still cancels immediately even during dwell window.
+        assert_eq!(
+            dialog.handle_hotkey(PromptHotkey::Escape, req.issued_at_unix_secs),
+            Ok(TrayPromptChoice::Cancel)
+        );
+        let _ = dialog.take_result().unwrap();
+
+        // Replaying the same nonce after take_result() is rejected.
+        assert_eq!(
+            dialog.open(req.clone()),
+            Err(ElevationPromptError::ReplayNonce(req.nonce.clone()))
+        );
+
+        // Bounded replay cache evicts oldest entries after MAX_SEEN_NONCES.
+        for i in 0..MAX_SEEN_NONCES {
+            let mut next = sample_request(false, None);
+            next.nonce = format!("nonce-fill-{i}");
+            dialog.open(next).unwrap();
+            dialog
+                .handle_hotkey(PromptHotkey::Escape, 1_750_000_001)
+                .unwrap();
+            let _ = dialog.take_result().unwrap();
+        }
+        assert!(dialog.seen_nonces.len() <= MAX_SEEN_NONCES);
     }
 }

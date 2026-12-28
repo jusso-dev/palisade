@@ -514,6 +514,7 @@ async fn http_routes_end_to_end_ingest_views_inventory_and_draft_rule_into_polic
             "elevation.manage_policy",
             "recommendation.view",
             "recommendation.apply",
+            "policy.edit_draft",
         ],
     );
     let app = router(state.clone());
@@ -733,4 +734,370 @@ async fn http_routes_end_to_end_ingest_views_inventory_and_draft_rule_into_polic
         .active_draft(&state.root_tenant_id.to_string(), &policy.id)
         .unwrap();
     assert_eq!(active_draft.document.rules.len(), 1);
+}
+
+#[tokio::test]
+async fn create_draft_rule_enforces_policy_edit_draft_scope_and_person_behind_lock() {
+    use crate::mgmt::audit::AuthMethod;
+    use crate::mgmt::auth::{
+        CSRF_COOKIE_NAME, CSRF_HEADER_NAME, DEFAULT_ABSOLUTE_TIMEOUT_SECS,
+        DEFAULT_IDLE_TIMEOUT_SECS, SESSION_COOKIE_NAME,
+    };
+    use crate::mgmt::policy_lifecycle::DEFAULT_LOCK_TTL_SECS;
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+
+    let state = MgmtState::for_tests();
+    let root_id = state.root_tenant_id.to_string();
+    let now = state.now_secs();
+
+    let pol_a = state
+        .policies
+        .create_policy(
+            state.next_id(),
+            root_id.clone(),
+            "Policy A".to_owned(),
+            String::new(),
+            Platform::Windows,
+            PolicyScopeLevel::Tenant,
+            None,
+            OverridePermission::None,
+            false,
+            1,
+        )
+        .unwrap();
+    let pol_b = state
+        .policies
+        .create_policy(
+            state.next_id(),
+            root_id.clone(),
+            "Policy B".to_owned(),
+            String::new(),
+            Platform::Windows,
+            PolicyScopeLevel::Tenant,
+            None,
+            OverridePermission::None,
+            false,
+            1,
+        )
+        .unwrap();
+
+    // Seed an eligible signed application.
+    state.privilege_discovery.ingest_discovery_batch(
+        &root_id,
+        sample_batch("host-1", "WS-1", "S-1-5-21-1-2-3-1001", "CORP\\alice"),
+        now,
+    );
+    let acme_id = state
+        .privilege_discovery
+        .list_applications(&root_id, &ApplicationFilter::default())
+        .into_iter()
+        .find(|a| a.display_name == "Acme Suite")
+        .unwrap()
+        .app_id;
+
+    let app = router(state.clone());
+
+    // 1. Caller with recommendation.apply but WITHOUT policy.edit_draft gets 403 when policy_id is set.
+    let no_edit_tok = issue_bearer(&state, vec!["recommendation.apply"]);
+    let (st_no_perm, _) = send_json(
+        &app,
+        Request::post(format!(
+            "/api/v1/privilege-discovery/recommendations/{acme_id}/draft-rule"
+        ))
+        .header(header::AUTHORIZATION, &no_edit_tok)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "policy_id": pol_a.id }).to_string()))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_no_perm, StatusCode::FORBIDDEN);
+
+    // 2. Session user with tenant-wide recommendation.apply and policy-scoped policy.edit_draft (pol_a only).
+    let scoped = state
+        .auth
+        .create_user(
+            state.next_id(),
+            root_id.clone(),
+            "pol-a-editor".to_owned(),
+            "pol-a-editor@example.test".to_owned(),
+            "Policy A Editor".to_owned(),
+            "Pass-PolA-Editor-1234!",
+            false,
+            false,
+        )
+        .unwrap();
+    let rec_role = state
+        .rbac
+        .create_role(
+            state.next_id(),
+            root_id.clone(),
+            "Rec Applier".to_owned(),
+            String::new(),
+            vec!["recommendation.apply".to_owned()],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let edit_role = state
+        .rbac
+        .create_role(
+            state.next_id(),
+            root_id.clone(),
+            "PolA Editor".to_owned(),
+            String::new(),
+            vec!["policy.edit_draft".to_owned()],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: scoped.id.clone(),
+                role_id: rec_role.id,
+                scope: RoleScope {
+                    tenant_id: root_id.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    group_ids: Vec::new(),
+                    policy_ids: Vec::new(),
+                    rule_group_ids: Vec::new(),
+                },
+                source: BindingSource::Manual,
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                granted_by: Some("test".to_owned()),
+            },
+            None,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: scoped.id.clone(),
+                role_id: edit_role.id,
+                scope: RoleScope {
+                    tenant_id: root_id.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    group_ids: Vec::new(),
+                    policy_ids: vec![pol_a.id.clone()],
+                    rule_group_ids: Vec::new(),
+                },
+                source: BindingSource::Manual,
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                granted_by: Some("test".to_owned()),
+            },
+            None,
+        )
+        .unwrap();
+    let issued = state
+        .auth
+        .issue_sso_session(
+            &scoped.id,
+            AuthMethod::Oidc,
+            now,
+            "127.0.0.1",
+            "test-agent",
+            DEFAULT_IDLE_TIMEOUT_SECS,
+            DEFAULT_ABSOLUTE_TIMEOUT_SECS,
+            state.next_id(),
+            now,
+        )
+        .unwrap();
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={}; {CSRF_COOKIE_NAME}={}",
+        issued.raw_session_token, issued.raw_csrf_token
+    );
+
+    // Out-of-scope pol_b is rejected with 403.
+    let (st_out_of_scope, _) = send_json(
+        &app,
+        Request::post(format!(
+            "/api/v1/privilege-discovery/recommendations/{acme_id}/draft-rule"
+        ))
+        .header(header::COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &issued.raw_csrf_token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "policy_id": pol_b.id }).to_string()))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_out_of_scope, StatusCode::FORBIDDEN);
+
+    // In-scope pol_a succeeds.
+    let (st_in_scope, _) = send_json(
+        &app,
+        Request::post(format!(
+            "/api/v1/privilege-discovery/recommendations/{acme_id}/draft-rule"
+        ))
+        .header(header::COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &issued.raw_csrf_token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "policy_id": pol_a.id }).to_string()))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_in_scope, StatusCode::CREATED);
+
+    // 3. PAT checkout lock honouring person_behind(&principal.id).
+    let alice = state
+        .auth
+        .create_user(
+            state.next_id(),
+            root_id.clone(),
+            "alice-pat".to_owned(),
+            "alice-pat@example.test".to_owned(),
+            "Alice PAT".to_owned(),
+            "Pass-Alice-Pat-1234!",
+            false,
+            false,
+        )
+        .unwrap();
+    let bob = state
+        .auth
+        .create_user(
+            state.next_id(),
+            root_id.clone(),
+            "bob-pat".to_owned(),
+            "bob-pat@example.test".to_owned(),
+            "Bob PAT".to_owned(),
+            "Pass-Bob-Pat-1234!",
+            false,
+            false,
+        )
+        .unwrap();
+    let both_role = state
+        .rbac
+        .create_role(
+            state.next_id(),
+            root_id.clone(),
+            "PAT Draft Editor".to_owned(),
+            String::new(),
+            vec![
+                "api.use".to_owned(),
+                "recommendation.apply".to_owned(),
+                "policy.edit_draft".to_owned(),
+            ],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    for uid in [&alice.id, &bob.id] {
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: uid.clone(),
+                    role_id: both_role.id.clone(),
+                    scope: RoleScope {
+                        tenant_id: root_id.clone(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: Vec::new(),
+                        policy_ids: Vec::new(),
+                        rule_group_ids: Vec::new(),
+                    },
+                    source: BindingSource::Manual,
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    granted_by: Some("test".to_owned()),
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let (_, alice_pat_raw) = state
+        .api_auth
+        .create_pat(
+            &alice.id,
+            &root_id,
+            crate::api_auth::NewPersonalToken {
+                name: "alice-pd-pat".to_owned(),
+                scopes: vec![
+                    "api.use".to_owned(),
+                    "recommendation.apply".to_owned(),
+                    "policy.edit_draft".to_owned(),
+                ],
+                expires_in_days: Some(7),
+                ..crate::api_auth::NewPersonalToken::default()
+            },
+            now,
+        )
+        .unwrap();
+    let (_, bob_pat_raw) = state
+        .api_auth
+        .create_pat(
+            &bob.id,
+            &root_id,
+            crate::api_auth::NewPersonalToken {
+                name: "bob-pd-pat".to_owned(),
+                scopes: vec![
+                    "api.use".to_owned(),
+                    "recommendation.apply".to_owned(),
+                    "policy.edit_draft".to_owned(),
+                ],
+                expires_in_days: Some(7),
+                ..crate::api_auth::NewPersonalToken::default()
+            },
+            now,
+        )
+        .unwrap();
+    let alice_pat = format!("Bearer {}", alice_pat_raw.expose());
+    let bob_pat = format!("Bearer {}", bob_pat_raw.expose());
+
+    // Alice holds the checkout lock on pol_b under her user ID.
+    state
+        .policies
+        .acquire_lock(
+            &root_id,
+            &pol_b.id,
+            &alice.id,
+            &alice.display_name,
+            now,
+            DEFAULT_LOCK_TTL_SECS,
+        )
+        .unwrap();
+
+    // Bob's PAT is blocked by Alice's lock (409 Conflict).
+    let (st_bob_locked, _) = send_json(
+        &app,
+        Request::post(format!(
+            "/api/v1/privilege-discovery/recommendations/{acme_id}/draft-rule"
+        ))
+        .header(header::AUTHORIZATION, &bob_pat)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "policy_id": pol_b.id }).to_string()))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_bob_locked, StatusCode::CONFLICT);
+
+    // Alice's PAT resolves via person_behind(&principal.id) to alice.id and succeeds!
+    let (st_alice_ok, _) = send_json(
+        &app,
+        Request::post(format!(
+            "/api/v1/privilege-discovery/recommendations/{acme_id}/draft-rule"
+        ))
+        .header(header::AUTHORIZATION, &alice_pat)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "policy_id": pol_b.id }).to_string()))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_alice_ok, StatusCode::CREATED);
+    assert_eq!(
+        state
+            .policies
+            .active_draft(&root_id, &pol_b.id)
+            .unwrap()
+            .editor_id,
+        alice.id
+    );
 }

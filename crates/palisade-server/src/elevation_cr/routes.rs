@@ -589,10 +589,14 @@ async fn reconcile_offline_elevations(
         Err(r) => return *r,
     };
     let now_secs = state.now_secs();
-    let (reconciled, acknowledged_record_ids) =
-        state
-            .elevation_cr
-            .reconcile_offline_uses(&principal.acting_tenant, req.records, now_secs);
+    let (reconciled, acknowledged_record_ids) = match state.elevation_cr.reconcile_offline_uses(
+        &principal.acting_tenant,
+        req.records,
+        now_secs,
+    ) {
+        Ok(v) => v,
+        Err(e) => return map_server_error(e),
+    };
 
     if let Err(r) = audit_action_required(
         &state,

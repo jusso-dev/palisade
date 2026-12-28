@@ -446,9 +446,13 @@ impl DirectorySource for OsDirectories {
     type Error = std::convert::Infallible;
 
     fn descriptor(&mut self, path: &str) -> Result<Option<ReadDescriptor>, Self::Error> {
-        Ok(open_for_security(Path::new(path))
-            .ok()
-            .and_then(|f| descriptor_of(&f)))
+        Ok(open_for_security(Path::new(path)).ok().and_then(|f| {
+            if attributes(&f).is_ok_and(|a| a & FILE_ATTRIBUTE_REPARSE_POINT == 0) {
+                descriptor_of(&f)
+            } else {
+                None
+            }
+        }))
     }
 
     fn is_reparse_point(&mut self, path: &str) -> Result<Option<bool>, Self::Error> {

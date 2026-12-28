@@ -179,7 +179,7 @@ pub fn render_events_page(ctx: &ConsoleContext, view: &EventsSearchView) -> Html
                 .elem(
                     el("td").class("nowrap").elem(
                         el("a")
-                            .attr("href", &format!("/events/{}", ev.id))
+                            .attr("href", &format!("/events/{}", url_encode(&ev.id)))
                             .text(&format_timestamp(&ev.timestamp, true)),
                     ),
                 )

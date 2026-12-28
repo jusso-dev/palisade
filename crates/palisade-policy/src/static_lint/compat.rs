@@ -184,7 +184,7 @@ fn check_os_native_ci_compat(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
             }
 
             // PAL5003: runtime file-path protection ignores user-writable path rules.
-            if matches!(rule.action, Action::Allow {}) {
+            if matches!(rule.action, Action::Allow {} | Action::Ignore {}) {
                 for crit in &criteria {
                     if crit.operator.is_positive()
                         && matches!(crit.field.class(), FieldClass::Path)

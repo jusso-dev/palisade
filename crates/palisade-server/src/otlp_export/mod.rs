@@ -8,12 +8,17 @@
 
 pub mod exporter;
 pub mod routes;
+pub mod transport;
 
 #[cfg(test)]
 mod tests;
 
 pub use exporter::{
-    FlushReport, MockOtlpTransport, NoopOtlpTransport, OtlpDeliveryRequest, OtlpDeliveryResponse,
+    DEFAULT_FLUSH_WORKER_TICK, FlushReport, MAX_BATCHES_PER_TICK, MAX_CONCURRENT_TENANT_FLUSHES,
+    MockOtlpTransport, NoopOtlpTransport, OtlpDeliveryRequest, OtlpDeliveryResponse,
     OtlpExportError, OtlpExportService, OtlpSignal, OtlpTenantStatus, OtlpTestResult,
-    OtlpTransport, OtlpTransportError,
+    OtlpTransport, OtlpTransportError, run_flush_worker,
+};
+pub use transport::{
+    HttpOtlpTransport, MAX_RESPONSE_BYTES, OTLP_USER_AGENT, OtlpEnvSecrets, scoped_secret_name,
 };

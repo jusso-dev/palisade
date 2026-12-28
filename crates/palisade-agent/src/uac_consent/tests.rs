@@ -779,3 +779,83 @@ fn pal_elevate_passes_exit_codes_through() {
         EXIT_LAUNCH_FAILED
     );
 }
+
+#[test]
+fn parse_open_command_blocks_unquoted_exe_prefix_traversal_and_malformed_commands() {
+    use palisade_policy::uac_consent::{Association, FileType};
+
+    // Unquoted `.exe` prefix followed by another extension does NOT slice to `wscript.exe`.
+    let exe_com = parse_open_command(r#"C:\Windows\System32\wscript.exe.com "%1""#);
+    assert_eq!(
+        exe_com,
+        Association::Handler(r"C:\Windows\System32\wscript.exe.com")
+    );
+    assert!(!FileType::Vbs.association_ok(exe_com));
+
+    // Unquoted command with preceding attacker binary before `wscript.exe` does NOT match `wscript.exe`.
+    let spaced_spoof =
+        parse_open_command(r#"C:\Users\Public\evil.bat C:\Windows\System32\wscript.exe "%1""#);
+    assert_eq!(
+        spaced_spoof,
+        Association::Handler(r"C:\Users\Public\evil.bat")
+    );
+    assert!(!FileType::Vbs.association_ok(spaced_spoof));
+
+    // Traversal, malformed quotes, shell metacharacters, UNC, ADS, and trailing dot fail closed.
+    for bad in [
+        r#"C:\Windows\System32\wscript.exe\..\..\evil.exe "%1""#,
+        r#"C:\Windows\System32\wscript.exe/../../evil.exe "%1""#,
+        r#""C:\Windows\System32\wscript.exe\..\..\evil.exe" "%1""#,
+        r#""C:\Windows\System32\wscript.exe"#,
+        r#""C:\Windows\System32\wscript.exe"evil.com "%1""#,
+        r#""%1"evil.exe"#,
+        r#"C:\Windows\System32\wscript.exe&calc.exe "%1""#,
+        r#"C:\Windows\System32\wscript.exe|evil.exe "%1""#,
+        r#"\\attacker\share\wscript.exe "%1""#,
+        r#"C:\Windows\System32\wscript.exe:stream "%1""#,
+        r#"C:\Windows\System32\wscript.exe. "%1""#,
+        r#"C:\Windows\System32\%UNCLOSED\wscript.exe "%1""#,
+        "C:\\Windows\\System32\\wscript.exe\0 \"%1\"",
+    ] {
+        let parsed = parse_open_command(bad);
+        assert_eq!(
+            parsed,
+            Association::Unknown,
+            "expected Unknown for crafted command {bad:?}, got {parsed:?}"
+        );
+        assert!(!FileType::Vbs.association_ok(parsed));
+    }
+
+    // End-to-end: HKCU hijacked `.vbs` association using `wscript.exe.com` or
+    // `wscript.exe\..\..\evil.exe` hides the verb with AssociationMismatch.
+    let policy = OnDemandPolicy {
+        visibility: VerbVisibilityMode::Always,
+        ..OnDemandPolicy::default()
+    };
+    let files = Files::default();
+    let vbs = r"C:\scripts\deploy.vbs";
+    for hijack in [
+        r#"C:\Windows\System32\wscript.exe.com "%1""#,
+        r#"C:\Windows\System32\wscript.exe\..\..\evil.exe "%1""#,
+    ] {
+        let mut reg = MockRegistry::new();
+        reg.set_value(
+            Hive::Users,
+            &format!(r"{SID}\{FILE_EXTS_SUFFIX}\.vbs\UserChoice"),
+            "ProgId",
+            RegistryValue::String("evil.vbs".into()),
+        );
+        reg.set_value(
+            Hive::Users,
+            &format!(r"{SID}_Classes\evil.vbs\shell\open\command"),
+            "",
+            RegistryValue::String(hijack.into()),
+        );
+        let mut service = VerbService::new(policy.clone());
+        assert_eq!(
+            service.visibility(&reg, &files, &request(vbs), MonotonicTime(0)),
+            VerbVisibility::Hidden(VerbHidden::AssociationMismatch),
+            "hijacked open command {hijack:?} must hide verb"
+        );
+    }
+}

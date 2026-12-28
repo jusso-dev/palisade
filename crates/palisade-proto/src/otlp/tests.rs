@@ -264,6 +264,88 @@ fn config_validation_enforces_https_secret_refs_and_tls_pairs() {
 }
 
 #[test]
+fn validate_https_endpoint_rejects_private_loopback_metadata_and_internal_targets() {
+    for blocked in [
+        "https://127.0.0.1:4318",
+        "https://127.0.0.2/v1/logs",
+        "https://[::1]:4318",
+        "https://[::ffff:127.0.0.1]:4318",
+        "https://[::ffff:169.254.169.254]:4318",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1:4318",
+        "https://172.16.0.1:4318",
+        "https://192.168.1.1:4318",
+        "https://100.64.0.1:4318",
+        "https://[fe80::1]:4318",
+        "https://[fd00::1]:4318",
+        "https://[fc00::1]:4318",
+        "https://[64:ff9b::127.0.0.1]:4318",
+        "https://[2002:7f00:0001::1]:4318",
+        "https://localhost:4318",
+        "https://collector.localhost:4318",
+        "https://collector.local:4318",
+        "https://collector.internal:4318",
+        "https://2130706433/",
+        "https://127.1/",
+        "https://0x7f.0.0.1/",
+        "https://[not-an-ip]:4318",
+        "https://0.0.0.0:4318",
+    ] {
+        assert!(
+            matches!(
+                super::validate_https_endpoint(blocked),
+                Err(OtlpConfigError::InvalidEndpoint(_))
+            ),
+            "expected SSRF endpoint rejection for {blocked}"
+        );
+    }
+
+    for allowed in [
+        "https://otel.example.org:4318",
+        "https://93.184.216.34:4318/v1/logs",
+        "https://[2606:2800:220:1:248:1893:25c8:1946]:4318",
+    ] {
+        assert!(
+            super::validate_https_endpoint(allowed).is_ok(),
+            "expected valid public endpoint for {allowed}"
+        );
+    }
+}
+
+#[test]
+fn forbidden_transport_and_hop_by_hop_headers_are_rejected_at_config_validation() {
+    for header in [
+        "Host",
+        "content-length",
+        "Transfer-Encoding",
+        "Content-Type",
+        "Content-Encoding",
+        "Connection",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "TE",
+        "Trailer",
+        "Upgrade",
+        "Expect",
+        "User-Agent",
+    ] {
+        let mut cfg = OtlpExporterConfig::new("https://otel.example.org:4318");
+        cfg.headers.insert(header.to_owned(), "otlp-ref".to_owned());
+        assert!(
+            matches!(cfg.validate(), Err(OtlpConfigError::InvalidHeaderName(_))),
+            "expected forbidden header rejection for {header}"
+        );
+        assert!(
+            matches!(
+                cfg.validate_parameters(),
+                Err(OtlpConfigError::InvalidHeaderName(_))
+            ),
+            "expected validate_parameters rejection for {header}"
+        );
+    }
+}
+
+#[test]
 fn canonical_event_maps_all_otel_semantic_conventions_and_palisade_attributes() {
     let ev = sample_event();
     let observed_ns = 1_796_977_846_000_000_000u64;

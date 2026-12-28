@@ -20,6 +20,30 @@ use serde::{Deserialize, Serialize};
 /// Storage provider identifier for Windows TPM 2.0 CNG KSP non-exportable keys.
 pub const TPM_KSP_PROVIDER: &str = "platform-crypto-provider";
 
+/// Prefix for unique per-generation TPM 2.0 CNG key container names.
+pub const TPM_KEY_NAME_PREFIX: &str = "palisade-device-identity";
+
+/// Allocates a unique per-generation TPM 2.0 CNG key container name so
+/// enrolment, re-enrolment, and renewal never collide with or overwrite an
+/// active predecessor key (#223).
+///
+/// # Errors
+///
+/// Returns an error if the OS secure random source fails.
+pub fn allocate_tpm_key_name() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    super::tls::provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| "secure random source failed while allocating TPM key name".to_owned())?;
+    let mut suffix = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(suffix, "{b:02x}");
+    }
+    Ok(format!("{TPM_KEY_NAME_PREFIX}-{suffix}"))
+}
+
 /// Domain separator for enrolment proof of possession (matches `palisade-proto`).
 #[cfg(windows)]
 const ENROL_DOMAIN: &[u8] = b"palisade-enrol-v1\0";
@@ -48,6 +72,26 @@ pub enum PersistedKeyMaterial {
     Software(Pkcs8),
     /// Non-exportable hardware key reference (private material stays in TPM).
     Hardware(HardwareKeyHandle),
+}
+
+impl PersistedKeyMaterial {
+    /// Returns the protection level of this persisted key material.
+    #[must_use]
+    pub const fn key_protection(&self) -> KeyProtection {
+        match self {
+            Self::Software(_) => KeyProtection::Software,
+            Self::Hardware(_) => KeyProtection::Hardware,
+        }
+    }
+
+    /// Returns the hardware key handle when this material is hardware-backed.
+    #[must_use]
+    pub const fn hardware_handle(&self) -> Option<&HardwareKeyHandle> {
+        match self {
+            Self::Software(_) => None,
+            Self::Hardware(handle) => Some(handle),
+        }
+    }
 }
 
 impl fmt::Debug for PersistedKeyMaterial {
@@ -104,6 +148,17 @@ pub trait DeviceKeyProvider: Send + Sync + fmt::Debug {
     ///
     /// Returns a human-readable error if the key cannot be opened or verified.
     fn load(&self, material: &PersistedKeyMaterial) -> Result<Arc<dyn DeviceKey>, String>;
+
+    /// Deletes a persisted hardware key container (for example after a
+    /// replacement identity has been durably committed, or when a staged key is
+    /// abandoned before use).
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if hardware key deletion fails.
+    fn delete(&self, _handle: &HardwareKeyHandle) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Always provisions software ECDSA P-384 keys ([`LeafKey`]).
@@ -316,36 +371,88 @@ impl DeviceKeyProvider for PlatformKeyProvider {
             }
         }
     }
+
+    fn delete(&self, handle: &HardwareKeyHandle) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if handle.provider == TPM_KSP_PROVIDER {
+                crate::ffi::cng::delete_key(&handle.key_name)
+                    .map_err(|e| format!("cannot delete TPM CNG key `{}`: {e}", handle.key_name))?;
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = handle;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
-    /// Deterministic test-only hardware key provider that marks keys as
-    /// [`KeyProtection::Hardware`] while signing in memory.
-    #[derive(Debug)]
-    pub(crate) struct MockHardwareKey(LeafKey);
+    /// Deterministic test-only hardware key backed by a simulated non-overwriting
+    /// TPM container store. Every signing call resolves `key_name` from `store`
+    /// just like [`HardwareDeviceKey`] re-opens by container name in CNG.
+    pub(crate) struct MockHardwareKey {
+        key_name: String,
+        public: PublicKey,
+        store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    }
+
+    impl fmt::Debug for MockHardwareKey {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MockHardwareKey")
+                .field("key_name", &self.key_name)
+                .field("kid", &self.public.kid())
+                .finish()
+        }
+    }
+
+    impl MockHardwareKey {
+        fn with_leaf<T>(
+            &self,
+            f: impl FnOnce(&LeafKey) -> Result<T, SignerError>,
+        ) -> Result<T, SignerError> {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| SignerError::Failed("mock TPM store poisoned"))?;
+            let pkcs8 = guard
+                .get(&self.key_name)
+                .ok_or(SignerError::Failed("mock TPM key missing or deleted"))?;
+            let leaf = LeafKey::from_pkcs8(&Pkcs8::new(pkcs8.clone()))
+                .map_err(|_| SignerError::Failed("mock TPM key corrupt"))?;
+            if leaf.public_key().spki_der() != self.public.spki_der() {
+                return Err(SignerError::Failed("mock TPM key overwritten"));
+            }
+            f(&leaf)
+        }
+    }
 
     impl DeviceSigner for MockHardwareKey {
         fn public_key(&self) -> &PublicKey {
-            self.0.public_key()
+            &self.public
         }
 
         fn sign_enrolment(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
-            self.0.sign_enrolment(payload)
+            self.with_leaf(|leaf| leaf.sign_enrolment(payload))
         }
 
         fn sign_renewal(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
-            self.0.sign_renewal(payload)
+            self.with_leaf(|leaf| leaf.sign_renewal(payload))
         }
 
         fn sign_chain_reset(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
-            self.0.sign_chain_reset(payload)
+            self.with_leaf(|leaf| leaf.sign_chain_reset(payload))
         }
 
         fn sign_tls(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
-            self.0.sign_tls(message)
+            self.with_leaf(|leaf| leaf.sign_tls(message))
         }
     }
 
@@ -356,27 +463,111 @@ pub(crate) mod tests {
     }
 
     #[derive(Debug, Default)]
-    pub(crate) struct MockHardwareKeyProvider;
+    pub(crate) struct MockHardwareKeyProvider {
+        keys: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    impl MockHardwareKeyProvider {
+        pub(crate) fn live_key_names(&self) -> Vec<String> {
+            self.keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys()
+                .cloned()
+                .collect()
+        }
+
+        pub(crate) fn deleted_key_names(&self) -> Vec<String> {
+            self.deleted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
 
     impl DeviceKeyProvider for MockHardwareKeyProvider {
         fn generate(&self, key_name: &str) -> Result<ProvisionedKey, String> {
-            let (leaf, _pkcs8) = LeafKey::generate().map_err(|e| e.to_string())?;
-            let spki_der =
-                Base64::new(leaf.public_key().spki_der().to_vec()).map_err(|e| e.to_string())?;
+            let mut guard = self
+                .keys
+                .lock()
+                .map_err(|_| "mock TPM store poisoned".to_owned())?;
+            if guard.contains_key(key_name) {
+                return Err(format!(
+                    "TPM container `{key_name}` already exists (overwrite forbidden)"
+                ));
+            }
+            let (leaf, pkcs8) = LeafKey::generate().map_err(|e| e.to_string())?;
+            let public = leaf.public_key().clone();
+            let spki_der = Base64::new(public.spki_der().to_vec()).map_err(|e| e.to_string())?;
+            guard.insert(key_name.to_owned(), pkcs8.expose().to_vec());
+            drop(guard);
             let handle = HardwareKeyHandle {
                 provider: TPM_KSP_PROVIDER.to_owned(),
                 key_name: key_name.to_owned(),
                 spki_der,
             };
             Ok(ProvisionedKey {
-                key: Arc::new(MockHardwareKey(leaf)),
+                key: Arc::new(MockHardwareKey {
+                    key_name: key_name.to_owned(),
+                    public,
+                    store: Arc::clone(&self.keys),
+                }),
                 material: PersistedKeyMaterial::Hardware(handle),
             })
         }
 
-        fn load(&self, _material: &PersistedKeyMaterial) -> Result<Arc<dyn DeviceKey>, String> {
-            Err("mock hardware provider does not persist private keys".to_owned())
+        fn load(&self, material: &PersistedKeyMaterial) -> Result<Arc<dyn DeviceKey>, String> {
+            match material {
+                PersistedKeyMaterial::Software(_) => SoftwareKeyProvider.load(material),
+                PersistedKeyMaterial::Hardware(handle) => {
+                    let public = PublicKey::from_spki_der(handle.spki_der.as_bytes())
+                        .map_err(|e| format!("invalid hardware key SPKI: {e}"))?;
+                    let guard = self
+                        .keys
+                        .lock()
+                        .map_err(|_| "mock TPM store poisoned".to_owned())?;
+                    let pkcs8 = guard
+                        .get(&handle.key_name)
+                        .ok_or_else(|| format!("mock TPM key `{}` not found", handle.key_name))?;
+                    let leaf = LeafKey::from_pkcs8(&Pkcs8::new(pkcs8.clone()))
+                        .map_err(|e| e.to_string())?;
+                    if leaf.public_key().spki_der() != handle.spki_der.as_bytes() {
+                        return Err("mock TPM key SPKI mismatch".to_owned());
+                    }
+                    Ok(Arc::new(MockHardwareKey {
+                        key_name: handle.key_name.clone(),
+                        public,
+                        store: Arc::clone(&self.keys),
+                    }))
+                }
+            }
         }
+
+        fn delete(&self, handle: &HardwareKeyHandle) -> Result<(), String> {
+            let mut guard = self
+                .keys
+                .lock()
+                .map_err(|_| "mock TPM store poisoned".to_owned())?;
+            if guard.remove(&handle.key_name).is_none() {
+                return Err(format!("mock TPM key `{}` not found", handle.key_name));
+            }
+            drop(guard);
+            self.deleted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(handle.key_name.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn allocate_tpm_key_name_is_unique_per_generation() {
+        let a = allocate_tpm_key_name().unwrap();
+        let b = allocate_tpm_key_name().unwrap();
+        assert_ne!(a, b);
+        assert!(a.starts_with(TPM_KEY_NAME_PREFIX));
+        assert!(b.starts_with(TPM_KEY_NAME_PREFIX));
     }
 
     #[test]
@@ -410,10 +601,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mock_hardware_provider_reports_hardware_protection_and_signs() {
-        let provider = MockHardwareKeyProvider;
+    fn mock_hardware_provider_reports_hardware_protection_forbids_overwrite_and_signs() {
+        let provider = MockHardwareKeyProvider::default();
         let provisioned = provider.generate("palisade-hw-1").unwrap();
+        assert!(provider.generate("palisade-hw-1").is_err());
         assert_eq!(provisioned.key.key_protection(), KeyProtection::Hardware);
+        let reloaded = provider.load(&provisioned.material).unwrap();
+        assert_eq!(
+            reloaded.public_key().spki_der(),
+            provisioned.key.public_key().spki_der()
+        );
         let sig = provisioned.key.sign_enrolment(b"payload").unwrap();
         palisade_proto::pki::leaf_key::verify_enrolment(
             provisioned.key.public_key(),
@@ -429,5 +626,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(provisioned.key.sign_tls(b"handshake").is_ok());
+        let handle = provisioned.material.hardware_handle().unwrap();
+        provider.delete(handle).unwrap();
+        assert!(provisioned.key.sign_renewal(b"after-delete").is_err());
+        assert_eq!(provider.deleted_key_names(), vec!["palisade-hw-1"]);
     }
 }

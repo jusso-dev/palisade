@@ -33,8 +33,8 @@ use windows_service::{
 };
 
 use super::{
-    AGENT_SERVICE_NAME, DEFAULT_POLL_INTERVAL, PeerState, ServiceController, WATCHDOG_SERVICE_NAME,
-    WatchdogAction, WatchdogEngine, check_health_freshness,
+    AGENT_SERVICE_NAME, CachedUnlock, DEFAULT_POLL_INTERVAL, PeerState, ServiceController,
+    WATCHDOG_SERVICE_NAME, WatchdogAction, WatchdogEngine, check_health_freshness,
 };
 use crate::{
     control::{AcceptedControls, StatusGate},
@@ -143,8 +143,8 @@ fn now() -> Timestamp {
     })
 }
 
-fn data_dir() -> Option<PathBuf> {
-    crate::comms::data_dir(|k| std::env::var(k).ok()).ok()
+fn data_dir() -> Result<PathBuf, String> {
+    crate::comms::data_dir(|k| std::env::var(k).ok())
 }
 
 /// Read-only stop-authorisation tracker for `PalisadeWatchdog`.
@@ -155,10 +155,11 @@ fn data_dir() -> Option<PathBuf> {
 /// stopping is authorised only after an `UNLOCK_CONTROL` signal observes an
 /// open `Stop` or `Uninstall` break-glass session in `tamper.state`, bounded
 /// by that session's remaining duration on the watchdog's monotonic clock.
+/// [`CachedUnlock`] decides whether it outlasts the agent closing it.
 #[derive(Debug)]
 struct StopAuthorizer {
-    /// Active break-glass window (nonce + monotonic expiry).
-    session: Option<([u8; 16], Instant)>,
+    /// Active break-glass window.
+    session: Option<CachedUnlock>,
     /// Nonces already seen at start-up (stale sessions from a prior run are
     /// never honoured).
     ignored_initial_nonce: Option<[u8; 16]>,
@@ -166,7 +167,7 @@ struct StopAuthorizer {
 
 impl StopAuthorizer {
     fn new() -> Self {
-        let ignored_initial_nonce = data_dir().and_then(|dir| {
+        let ignored_initial_nonce = data_dir().ok().and_then(|dir| {
             let store = StateStore::in_dir(&dir, Box::new(Dpapi)).ok()?;
             store
                 .load()
@@ -181,8 +182,15 @@ impl StopAuthorizer {
 
     /// Re-reads `tamper.state` (read-only) after `UNLOCK_CONTROL` arrives.
     fn on_unlock_signal(&mut self) {
-        let Some(dir) = data_dir() else {
-            return;
+        let dir = match data_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "watchdog cannot resolve the agent data directory on unlock signal"
+                );
+                return;
+            }
         };
         let Ok(store) = StateStore::in_dir(&dir, Box::new(Dpapi)) else {
             return;
@@ -193,7 +201,9 @@ impl StopAuthorizer {
         let Some(open) = state.session else {
             return;
         };
-        if self.ignored_initial_nonce == Some(open.token.nonce) {
+        if self.ignored_initial_nonce == Some(open.token.nonce)
+            || state.was_revoked(&open.token.nonce)
+        {
             return;
         }
         let Some(ops) = Operations::from_bits(open.ops) else {
@@ -202,10 +212,20 @@ impl StopAuthorizer {
         if !ops.contains(Operation::Stop) && !ops.contains(Operation::Uninstall) {
             return;
         }
-        let micros = u64::try_from(open.max_micros.clamp(1_000_000, 30 * 86_400 * 1_000_000))
-            .unwrap_or(1_000_000);
-        self.session = Some((
-            open.token.nonce,
+        let now_floor = now().unix_micros().max(state.floor);
+        let remaining_micros = open.token.expires.saturating_sub(now_floor);
+        if remaining_micros <= 0 {
+            return;
+        }
+        let micros = u64::try_from(
+            open.max_micros
+                .min(remaining_micros)
+                .clamp(1_000_000, 30 * 86_400 * 1_000_000),
+        )
+        .unwrap_or(1_000_000);
+        self.session = Some(CachedUnlock::new(
+            &open,
+            &state,
             Instant::now() + Duration::from_micros(micros),
         ));
     }
@@ -213,17 +233,37 @@ impl StopAuthorizer {
     /// Whether stopping `PalisadeAgent` and `PalisadeWatchdog` is currently
     /// authorised.
     fn is_authorized(&mut self) -> bool {
-        if let Some((_, expires)) = self.session {
-            if Instant::now() < expires {
+        let current = now();
+        if let Some(cached) = &mut self.session {
+            let state = data_dir()
+                .ok()
+                .and_then(|dir| StateStore::in_dir(&dir, Box::new(Dpapi)).ok())
+                .and_then(|store| store.load().ok());
+            // Only after the state is read: see `still_authorises`.
+            let agent = WinServiceController.query_state(AGENT_SERVICE_NAME).ok();
+            if cached.still_authorises(state.as_ref(), agent, current.unix_micros(), Instant::now())
+            {
                 return true;
             }
             self.session = None;
         }
-        let Some(dir) = data_dir() else {
-            // No data directory configured: unenrolled.
-            return true;
+        let dir = match data_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "watchdog cannot resolve the agent data directory; stop stays locked"
+                );
+                return false;
+            }
         };
-        match enrolled_device(&dir, Box::new(Dpapi), now()) {
+        if let Ok(store) = StateStore::in_dir(&dir, Box::new(Dpapi))
+            && let Ok(state) = store.load()
+            && state.has_valid_unmanaged_release(current.unix_micros().max(state.floor), false)
+        {
+            return true;
+        }
+        match enrolled_device(&dir, Box::new(Dpapi), current) {
             Ok(None) => true,
             // Enrolled, or unreadable identity (fail closed).
             Ok(Some(_)) | Err(_) => false,
@@ -282,7 +322,7 @@ pub fn run_console() -> ExitCode {
                 _ = tokio::signal::ctrl_c() => break,
                 () = tokio::time::sleep(delay) => {
                     let authorized = auth.is_authorized();
-                    let fresh = data_dir().and_then(|d| check_health_freshness(&d, now()));
+                    let fresh = data_dir().ok().and_then(|d| check_health_freshness(&d, now()));
                     delay = match engine.tick(&ctl, authorized, fresh) {
                         WatchdogAction::RestartFailed { next_backoff, .. } => next_backoff,
                         _ => DEFAULT_POLL_INTERVAL,
@@ -421,7 +461,7 @@ fn run_loop(
                             0,
                         );
                     });
-                    let fresh = data_dir().and_then(|d| check_health_freshness(&d, now()));
+                    let fresh = data_dir().ok().and_then(|d| check_health_freshness(&d, now()));
                     delay = match engine.tick(&ctl, allowed, fresh) {
                         WatchdogAction::RestartFailed { next_backoff, .. } => next_backoff,
                         _ => DEFAULT_POLL_INTERVAL,

@@ -24,6 +24,15 @@ pub const DEFAULT_ALERT_DAYS: &[u32] = &[30, 7, 1];
 /// zero hits is flagged for retirement (#172).
 pub const DEFAULT_UNUSED_DAYS: u32 = 60;
 
+/// Maximum number of usage hit records retained per tenant.
+pub const MAX_USAGE_HITS_PER_TENANT: usize = 10_000;
+/// Maximum number of pre-expiry and expiry alerts retained per tenant.
+pub const MAX_ALERTS_PER_TENANT: usize = 10_000;
+/// Maximum number of expiry events retained per tenant.
+pub const MAX_EXPIRY_EVENTS_PER_TENANT: usize = 10_000;
+/// Maximum number of E17 telemetry records (sessions / unmanaged envs) retained per tenant.
+pub const MAX_TELEMETRY_RECORDS_PER_TENANT: usize = 10_000;
+
 /// Errors returned by [`DevExceptionStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevExceptionStoreError {
@@ -33,6 +42,8 @@ pub enum DevExceptionStoreError {
     Validation(String),
     /// Duplicate identifier or invalid state conflict.
     Conflict(String),
+    /// Action forbidden by security policy (e.g. separation of duties).
+    Forbidden(String),
 }
 
 impl fmt::Display for DevExceptionStoreError {
@@ -41,6 +52,7 @@ impl fmt::Display for DevExceptionStoreError {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Validation(msg) => write!(f, "validation error: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::Forbidden(msg) => write!(f, "forbidden: {msg}"),
         }
     }
 }
@@ -271,9 +283,22 @@ pub struct InternalProductTrustRecord {
     pub trust_method: InternalProductTrustMethod,
 }
 
+/// Server-bound identity of the principal who created a developer exception.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExceptionCreator {
+    /// Principal ID (user UUIDv7 or API token ID).
+    pub principal_id: String,
+    /// Principal username / actor label.
+    pub username: String,
+    /// Principal display name.
+    pub display_name: String,
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct TenantRegister {
     exceptions: BTreeMap<String, DeveloperException>,
+    #[serde(default)]
+    creators: BTreeMap<String, ExceptionCreator>,
     alert_days: Vec<u32>,
     category_expiry_overrides: BTreeMap<DevExceptionCategory, ExpiryAction>,
     usage_hits: Vec<ExceptionUsageHit>,
@@ -290,6 +315,7 @@ impl Default for TenantRegister {
     fn default() -> Self {
         Self {
             exceptions: BTreeMap::new(),
+            creators: BTreeMap::new(),
             alert_days: DEFAULT_ALERT_DAYS.to_vec(),
             category_expiry_overrides: BTreeMap::new(),
             usage_hits: Vec::new(),
@@ -302,6 +328,56 @@ impl Default for TenantRegister {
             next_alert_seq: 1,
         }
     }
+}
+
+fn trim_vec_front<T>(vec: &mut Vec<T>, max_len: usize) {
+    if vec.len() > max_len {
+        let excess = vec.len() - max_len;
+        vec.drain(..excess);
+    }
+}
+
+fn check_approver_sod_locked(
+    reg: &TenantRegister,
+    id: &str,
+    approver_id: Option<&str>,
+    approver_username: Option<&str>,
+    approved_by: &str,
+) -> Result<(), DevExceptionStoreError> {
+    if let Some(creator) = reg.creators.get(id) {
+        let same_id = approver_id
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .is_some_and(|a| creator.principal_id.trim().eq_ignore_ascii_case(a));
+        let same_user = approver_username
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .is_some_and(|a| creator.username.trim().eq_ignore_ascii_case(a));
+        let same_display = !approved_by.trim().is_empty()
+            && !creator.username.trim().is_empty()
+            && creator
+                .username
+                .trim()
+                .eq_ignore_ascii_case(approved_by.trim());
+        if same_id || same_user || same_display {
+            return Err(DevExceptionStoreError::Forbidden(
+                "creators cannot approve their own developer exception".to_owned(),
+            ));
+        }
+    } else if let Some(exc) = reg.exceptions.get(id) {
+        let owner = exc.owner.trim();
+        if !owner.is_empty()
+            && (owner.eq_ignore_ascii_case(approved_by.trim())
+                || approver_username
+                    .map(str::trim)
+                    .is_some_and(|u| !u.is_empty() && owner.eq_ignore_ascii_case(u)))
+        {
+            return Err(DevExceptionStoreError::Forbidden(
+                "exception owners cannot approve their own developer exception".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Thread-safe per-tenant store for developer exceptions, alerts, and evidence
@@ -330,7 +406,18 @@ impl DevExceptionStore {
     pub fn create_exception(
         &self,
         tenant_id: &str,
+        exception: DeveloperException,
+    ) -> Result<DeveloperException, DevExceptionStoreError> {
+        self.create_exception_by(tenant_id, exception, None)
+    }
+
+    /// Inserts a validated [`DeveloperException`] into the tenant's register
+    /// while recording the server-authenticated creator for separation of duties.
+    pub fn create_exception_by(
+        &self,
+        tenant_id: &str,
         mut exception: DeveloperException,
+        creator: Option<ExceptionCreator>,
     ) -> Result<DeveloperException, DevExceptionStoreError> {
         let mut guard = self.lock();
         let reg = guard.entry(tenant_id.to_owned()).or_default();
@@ -344,6 +431,9 @@ impl DevExceptionStore {
             exception.expiry_action = override_action;
         }
         exception.validate()?;
+        if let Some(c) = creator {
+            reg.creators.insert(exception.id.clone(), c);
+        }
         reg.exceptions
             .insert(exception.id.clone(), exception.clone());
         Ok(exception)
@@ -364,7 +454,36 @@ impl DevExceptionStore {
         now_secs: i64,
     ) -> Result<DeveloperException, DevExceptionStoreError> {
         let draft = auto_create_draft(mechanism, id, title, owner, scope, linked_objects, now_secs);
-        self.create_exception(tenant_id, draft)
+        self.create_exception_by(tenant_id, draft, None)
+    }
+
+    /// Auto-creates a draft exception pre-filled from the risk trade-off table
+    /// while recording the server-authenticated creator for separation of duties.
+    #[allow(clippy::too_many_arguments)]
+    pub fn auto_create_draft_by(
+        &self,
+        tenant_id: &str,
+        mechanism: DeveloperMechanism,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        owner: impl Into<String>,
+        scope: ExceptionScope,
+        linked_objects: Vec<LinkedObject>,
+        now_secs: i64,
+        creator: Option<ExceptionCreator>,
+    ) -> Result<DeveloperException, DevExceptionStoreError> {
+        let draft = auto_create_draft(mechanism, id, title, owner, scope, linked_objects, now_secs);
+        self.create_exception_by(tenant_id, draft, creator)
+    }
+
+    /// Returns the server-bound creator recorded for `id`, if present.
+    #[must_use]
+    pub fn creator_of(&self, tenant_id: &str, id: &str) -> Option<ExceptionCreator> {
+        let guard = self.lock();
+        guard
+            .get(tenant_id)
+            .and_then(|reg| reg.creators.get(id))
+            .cloned()
     }
 
     /// Retrieves a single developer exception by ID.
@@ -494,10 +613,58 @@ impl DevExceptionStore {
         approved_at: i64,
         review_by: i64,
     ) -> Result<DeveloperException, DevExceptionStoreError> {
+        self.approve_exception_by(
+            tenant_id,
+            id,
+            None,
+            None,
+            approved_by,
+            approver_role,
+            residual_risk_accepted_by,
+            approved_at,
+            review_by,
+        )
+    }
+
+    /// Verifies separation of duties for an approver/renewer against the
+    /// server-bound creator (and owner fallback for legacy records).
+    pub fn check_approver_sod(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        approver_id: Option<&str>,
+        approver_username: Option<&str>,
+        approved_by: &str,
+    ) -> Result<(), DevExceptionStoreError> {
+        let guard = self.lock();
+        let Some(reg) = guard.get(tenant_id) else {
+            return Ok(());
+        };
+        check_approver_sod_locked(reg, id, approver_id, approver_username, approved_by)
+    }
+
+    /// Approves a `Draft` or `PendingApproval` exception, enforcing separation
+    /// of duties against the server-bound creator (and owner fallback for
+    /// legacy records).
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_exception_by(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        approver_id: Option<&str>,
+        approver_username: Option<&str>,
+        approved_by: impl Into<String>,
+        approver_role: impl Into<String>,
+        residual_risk_accepted_by: impl Into<String>,
+        approved_at: i64,
+        review_by: i64,
+    ) -> Result<DeveloperException, DevExceptionStoreError> {
+        let approved_by = approved_by.into();
         let mut guard = self.lock();
         let reg = guard
             .get_mut(tenant_id)
             .ok_or_else(|| DevExceptionStoreError::NotFound(id.to_owned()))?;
+        check_approver_sod_locked(reg, id, approver_id, approver_username, &approved_by)?;
         let exc = reg
             .exceptions
             .get_mut(id)
@@ -601,6 +768,7 @@ impl DevExceptionStore {
         let mut guard = self.lock();
         let reg = guard.entry(tenant_id.to_owned()).or_default();
         reg.usage_hits.push(hit);
+        trim_vec_front(&mut reg.usage_hits, MAX_USAGE_HITS_PER_TENANT);
     }
 
     /// Lists all recorded developer-exception allow hits for a tenant.
@@ -744,7 +912,9 @@ impl DevExceptionStore {
 
         reg.next_alert_seq = next_seq;
         reg.alerts.extend(new_alerts);
+        trim_vec_front(&mut reg.alerts, MAX_ALERTS_PER_TENANT);
         reg.expiry_events.extend(expiry_events.clone());
+        trim_vec_front(&mut reg.expiry_events, MAX_EXPIRY_EVENTS_PER_TENANT);
 
         ExpirySweepResult {
             checked_at: now_secs,
@@ -840,6 +1010,7 @@ impl DevExceptionStore {
         let mut guard = self.lock();
         let reg = guard.entry(tenant_id.to_owned()).or_default();
         reg.dev_mode_sessions.push(session);
+        trim_vec_front(&mut reg.dev_mode_sessions, MAX_TELEMETRY_RECORDS_PER_TENANT);
     }
 
     /// Lists recorded developer-mode sessions for `tenant_id`.
@@ -861,6 +1032,10 @@ impl DevExceptionStore {
         let mut guard = self.lock();
         let reg = guard.entry(tenant_id.to_owned()).or_default();
         reg.unmanaged_environments.push(env_record);
+        trim_vec_front(
+            &mut reg.unmanaged_environments,
+            MAX_TELEMETRY_RECORDS_PER_TENANT,
+        );
     }
 
     /// Lists observed unmanaged execution environments for `tenant_id`.

@@ -303,45 +303,90 @@ fn same_path(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// The `{GUID}` in `arg`, upper-cased, if it holds one.
-fn guid_in(arg: &str) -> Option<String> {
-    let start = arg.find('{')?;
-    let end = start + arg[start..].find('}')?;
-    let g = &arg[start..=end];
-    (g.len() == 38).then(|| g.to_ascii_uppercase())
+/// All `{GUID}` tokens (38 ASCII bytes) in `arg`, upper-cased.
+fn guids_in(arg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = arg;
+    while let Some(start) = rest.find('{') {
+        let from = &rest[start..];
+        let Some(end) = from.find('}') else {
+            break;
+        };
+        let candidate = &from[..=end];
+        if candidate.len() == 38 {
+            out.push(candidate.to_ascii_uppercase());
+        }
+        rest = &from[end + 1..];
+    }
+    out
 }
 
-fn msi_operation(args: &[String]) -> Option<(UninstallOperation, String)> {
+fn msi_operation(args: &[String]) -> Option<(UninstallOperation, Vec<String>)> {
     let mut op = None;
-    let mut guid = None;
+    let mut bound_guids = Vec::new();
+    let mut positional_guids = Vec::new();
     let mut modify = false;
-    for a in args {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
         let lower = a.to_ascii_lowercase();
         let switch = lower.strip_prefix('/').or_else(|| lower.strip_prefix('-'));
         if let Some(s) = switch {
-            if s.starts_with('x') || s.starts_with("uninstall") {
+            let is_op = if s.starts_with('x') || s.starts_with("uninstall") {
                 op = Some(UninstallOperation::Uninstall);
+                true
             } else if s.starts_with('f') {
                 op = op.or(Some(UninstallOperation::Repair));
+                true
             } else if s.starts_with('i') || s.starts_with("package") {
                 op = op.or(Some(UninstallOperation::Modify));
+                true
+            } else {
+                false
+            };
+            if is_op {
+                let inline = guids_in(a);
+                if !inline.is_empty() {
+                    bound_guids.extend(inline);
+                } else if let Some(next) = args.get(i + 1) {
+                    let next_guids = guids_in(next);
+                    if !next_guids.is_empty() {
+                        bound_guids.extend(next_guids);
+                        i += 1;
+                    }
+                }
+            } else if s.starts_with('l')
+                && args
+                    .get(i + 1)
+                    .is_some_and(|next| !next.starts_with('/') && !next.starts_with('-'))
+            {
+                // Skip log path argument following `/l*` / `/log` so a GUID in
+                // the log filename never masks or spoofs a product code.
+                i += 1;
             }
-        }
-        if lower.starts_with("remove=")
+        } else if lower.starts_with("remove=")
             || lower.starts_with("addlocal=")
             || lower.starts_with("reinstall=")
         {
             modify = true;
+        } else {
+            positional_guids.extend(guids_in(a));
         }
-        if guid.is_none() {
-            guid = guid_in(a);
-        }
+        i += 1;
     }
     let op = match op? {
         UninstallOperation::Modify if !modify => return None,
         o => o,
     };
-    Some((op, guid?))
+    let guids = if !bound_guids.is_empty() {
+        bound_guids
+    } else {
+        positional_guids
+    };
+    if guids.is_empty() {
+        return None;
+    }
+    Some((op, guids))
 }
 
 /// Finds the uninstall, modify or repair a process creation would start.
@@ -354,11 +399,11 @@ pub fn detect_uninstall(
     let args = split_args(command_line);
     let program = args.first()?;
     if is_program(program, &["msiexec"]) {
-        let (operation, guid) = msi_operation(&args[1..])?;
+        let (operation, guids) = msi_operation(&args[1..])?;
         let product = products.iter().position(|p| {
             p.product_code
                 .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&guid))
+                .is_some_and(|c| guids.iter().any(|g| c.eq_ignore_ascii_case(g)))
         })?;
         return Some(DetectedUninstall {
             product,
@@ -773,31 +818,215 @@ fn switch_value<'a>(arg: &'a str, names: &[&str]) -> Option<&'a str> {
         .then_some(value)
 }
 
-/// The values of `-LogName` (or the first positional argument) after a
-/// cmdlet in a PowerShell command.
-fn cmdlet_logs(command_line: &str, cmdlet: &str) -> Vec<String> {
-    let lower = command_line.to_ascii_lowercase();
-    let Some(at) = lower.find(cmdlet) else {
-        return Vec::new();
-    };
-    let rest = &command_line[at + cmdlet.len()..];
-    let rest = rest.split([';', '|', '\n']).next().unwrap_or_default();
-    let tokens: Vec<&str> = rest
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .map(|t| t.trim_matches(['"', '\'']))
-        .filter(|t| !t.is_empty())
-        .collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut named = false;
-    while i < tokens.len() {
-        let t = tokens[i];
-        if t.starts_with('-') {
-            named = t.eq_ignore_ascii_case("-logname") || t.eq_ignore_ascii_case("-log");
-        } else if named || (out.is_empty() && i == 0) {
-            out.push(t.to_owned());
+#[derive(Debug, PartialEq, Eq)]
+enum PsToken {
+    Word(String),
+    Comma,
+    Sep,
+}
+
+fn extract_ps_script(command_line: &str) -> String {
+    let args = split_args(command_line);
+    let mut i = 1;
+    while i < args.len() {
+        let lower = args[i].to_ascii_lowercase();
+        if let Some((flag, inline)) = args[i].split_once(':')
+            && matches!(flag.to_ascii_lowercase().as_str(), "-c" | "-command")
+            && i + 1 == args.len()
+        {
+            return inline.to_owned();
         }
-        i += 1;
+        if matches!(lower.as_str(), "-c" | "-command") {
+            if i + 2 == args.len() {
+                return args[i + 1].clone();
+            }
+            break;
+        }
+        if matches!(
+            lower.as_str(),
+            "-executionpolicy" | "-ep" | "-windowstyle" | "-w" | "-inputformat" | "-outputformat"
+        ) {
+            i += 2;
+            continue;
+        }
+        if lower.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if i + 1 == args.len() {
+            return args[i].clone();
+        }
+        break;
+    }
+    command_line.to_owned()
+}
+
+fn lex_ps_tokens(script: &str) -> Vec<PsToken> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == ' ' || ch == '\t' {
+            i += 1;
+            continue;
+        }
+        if matches!(ch, ';' | '|' | '\n' | '\r' | '{' | '}' | '(' | ')') {
+            tokens.push(PsToken::Sep);
+            i += 1;
+            continue;
+        }
+        if ch == '&' && chars.get(i + 1) == Some(&'&') {
+            tokens.push(PsToken::Sep);
+            i += 2;
+            continue;
+        }
+        if ch == ',' {
+            tokens.push(PsToken::Comma);
+            i += 1;
+            continue;
+        }
+        let mut word = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            if matches!(
+                c,
+                ' ' | '\t' | ';' | '|' | '\n' | '\r' | '{' | '}' | '(' | ')' | ','
+            ) || (c == '&' && chars.get(i + 1) == Some(&'&'))
+            {
+                break;
+            }
+            if c == '\'' {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            word.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        word.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            } else if c == '"' {
+                i += 1;
+                while i < chars.len() {
+                    if matches!(chars[i], '\\' | '`') && chars.get(i + 1) == Some(&'"') {
+                        word.push('"');
+                        i += 2;
+                    } else if chars[i] == '"' {
+                        if chars.get(i + 1) == Some(&'"') {
+                            word.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        word.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            } else {
+                word.push(c);
+                i += 1;
+            }
+        }
+        if !word.is_empty() {
+            tokens.push(PsToken::Word(word));
+        }
+    }
+    tokens
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PsParamState {
+    Ready,
+    CollectingTarget { expect_next: bool },
+    SkippingValue { expect_next: bool },
+}
+
+/// The values of `-LogName` (or positional log names) across every invocation
+/// of `cmdlet` in a PowerShell command line.
+fn cmdlet_logs(command_line: &str, cmdlet: &str) -> Vec<String> {
+    let script = extract_ps_script(command_line);
+    let tokens = lex_ps_tokens(&script);
+    let mut out = Vec::new();
+    for statement in tokens.split(|t| *t == PsToken::Sep) {
+        let Some(at) = statement
+            .iter()
+            .position(|t| matches!(t, PsToken::Word(w) if w.eq_ignore_ascii_case(cmdlet)))
+        else {
+            continue;
+        };
+        let mut positional_taken = false;
+        let mut state = PsParamState::Ready;
+        for token in &statement[at + 1..] {
+            match token {
+                PsToken::Sep => break,
+                PsToken::Comma => match state {
+                    PsParamState::CollectingTarget { .. } => {
+                        state = PsParamState::CollectingTarget { expect_next: true };
+                    }
+                    PsParamState::SkippingValue { .. } => {
+                        state = PsParamState::SkippingValue { expect_next: true };
+                    }
+                    PsParamState::Ready => {}
+                },
+                PsToken::Word(w) => {
+                    if w.starts_with('-') && w.len() > 1 {
+                        let (flag, colon_val) = match w.split_once(':') {
+                            Some((f, v)) => (f, Some(v)),
+                            None => (w.as_str(), None),
+                        };
+                        let flag_lower = flag.to_ascii_lowercase();
+                        if matches!(flag_lower.as_str(), "-logname" | "-log") {
+                            positional_taken = true;
+                            if let Some(val) = colon_val {
+                                if !val.is_empty() {
+                                    out.push(val.to_owned());
+                                }
+                                state = PsParamState::CollectingTarget { expect_next: false };
+                            } else {
+                                state = PsParamState::CollectingTarget { expect_next: true };
+                            }
+                        } else if colon_val.is_some() {
+                            state = PsParamState::SkippingValue { expect_next: false };
+                        } else if matches!(
+                            flag_lower.as_str(),
+                            "-confirm" | "-whatif" | "-verbose" | "-debug"
+                        ) {
+                            state = PsParamState::Ready;
+                        } else {
+                            state = PsParamState::SkippingValue { expect_next: true };
+                        }
+                    } else {
+                        match state {
+                            PsParamState::CollectingTarget { expect_next: true } => {
+                                out.push(w.clone());
+                                state = PsParamState::CollectingTarget { expect_next: false };
+                            }
+                            PsParamState::SkippingValue { expect_next: true } => {
+                                state = PsParamState::SkippingValue { expect_next: false };
+                            }
+                            PsParamState::Ready
+                            | PsParamState::CollectingTarget { expect_next: false }
+                            | PsParamState::SkippingValue { expect_next: false } => {
+                                if !positional_taken {
+                                    out.push(w.clone());
+                                    positional_taken = true;
+                                    state = PsParamState::CollectingTarget { expect_next: false };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -964,6 +1193,9 @@ pub mod access {
         | PROCESS_SUSPEND_RESUME;
 }
 
+/// Default `%SystemRoot%` used when no host-specific root is supplied.
+pub const DEFAULT_SYSTEM_ROOT: &str = r"C:\Windows";
+
 /// A process, as the agent knows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProcessInfo {
@@ -975,6 +1207,10 @@ pub struct ProcessInfo {
     pub publisher: Option<String>,
     /// Whether the agent verified it as one of its own processes.
     pub palisade_component: bool,
+    /// Whether the image carries a verified OS publisher signature.
+    pub os_signed: bool,
+    /// Whether the kernel attested the process as a protected process.
+    pub kernel_protected: bool,
 }
 
 impl ProcessMatch {
@@ -1002,13 +1238,43 @@ impl ProcessMatch {
     }
 }
 
-/// Whether `caller` is an OS shutdown-path process (`csrss`, `wininit`)
-/// running from the system directory.
-fn os_shutdown_caller(caller: &ProcessInfo) -> bool {
-    let lower = caller.path.replace('/', "\\").to_ascii_lowercase();
-    ["csrss.exe", "wininit.exe"]
+fn normalized_system_root(system_root: &str) -> Option<String> {
+    let trimmed = system_root.trim().replace('/', "\\");
+    let root = trimmed.trim_end_matches('\\');
+    let bytes = root.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    let tail = &root[3..];
+    if tail.is_empty()
+        || tail
+            .split('\\')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(palisade_core::upcase::fold(root))
+}
+
+/// Whether `path` is strictly `%SystemRoot%\System32\csrss.exe` or
+/// `%SystemRoot%\System32\wininit.exe` for `system_root`.
+#[must_use]
+pub fn is_os_shutdown_path(path: &str, system_root: &str) -> bool {
+    let Some(root) = normalized_system_root(system_root) else {
+        return false;
+    };
+    let candidate = palisade_core::upcase::fold(&path.trim().replace('/', "\\"));
+    ["CSRSS.EXE", "WININIT.EXE"]
         .iter()
-        .any(|n| lower.ends_with(&format!(":\\windows\\system32\\{n}")))
+        .any(|name| candidate == format!("{root}\\SYSTEM32\\{name}"))
+}
+
+/// Whether `caller` is an OS shutdown-path process (`csrss`, `wininit`)
+/// running strictly from `system_root\System32` with verified OS publisher or
+/// kernel protected-process attestation.
+#[must_use]
+pub fn is_os_shutdown_caller(caller: &ProcessInfo, system_root: &str) -> bool {
+    (caller.os_signed || caller.kernel_protected) && is_os_shutdown_path(&caller.path, system_root)
 }
 
 /// One handle open (or duplicate) to decide.
@@ -1045,13 +1311,26 @@ pub struct TerminationPlan {
     pub event: Option<&'static str>,
 }
 
-/// Decides one handle open to a process.
+/// Decides one handle open to a process using [`DEFAULT_SYSTEM_ROOT`].
 #[must_use]
 pub fn plan_handle_access(
     control: &TerminationControl,
     req: &HandleRequest<'_>,
     overrides: &[Override],
     now: i64,
+) -> TerminationPlan {
+    plan_handle_access_with_system_root(control, req, overrides, now, DEFAULT_SYSTEM_ROOT)
+}
+
+/// Decides one handle open to a process, anchoring OS shutdown callers
+/// strictly to `system_root`.
+#[must_use]
+pub fn plan_handle_access_with_system_root(
+    control: &TerminationControl,
+    req: &HandleRequest<'_>,
+    overrides: &[Override],
+    now: i64,
+    system_root: &str,
 ) -> TerminationPlan {
     let wanted = req.desired_access & access::STRIP_MASK;
     let mut plan = TerminationPlan {
@@ -1085,7 +1364,7 @@ pub fn plan_handle_access(
         return plan;
     };
     if req.caller.palisade_component
-        || os_shutdown_caller(req.caller)
+        || is_os_shutdown_caller(req.caller, system_root)
         || req.caller.pid == req.target.pid
     {
         plan.reason = Reason::CallerExempt;

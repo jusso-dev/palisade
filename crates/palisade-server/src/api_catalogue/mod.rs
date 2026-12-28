@@ -17,7 +17,7 @@
 #![forbid(unsafe_code)]
 
 use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
 
 use base64::Engine as _;
@@ -38,6 +38,12 @@ mod tests;
 /// Maximum number of SHA-256 hashes allowed in a single query or batch call.
 pub const MAX_HASH_BATCH: usize = 1_000;
 
+/// Maximum number of categories allowed in a single `/api/v1/imports` call.
+pub const MAX_IMPORT_CATEGORIES: usize = 500;
+
+/// Maximum length of a category description.
+pub const MAX_CATEGORY_DESCRIPTION_LEN: usize = 2_048;
+
 /// Maximum page size returned by inventory search.
 pub const MAX_INVENTORY_LIMIT: usize = 200;
 
@@ -56,6 +62,8 @@ pub enum CatalogueError {
     Validation(String),
     /// Resource conflicted with an existing tenant record (e.g. duplicate slug).
     Conflict(String),
+    /// Internal cryptographic or service failure.
+    Internal(String),
 }
 
 /// Hash list bucket (`allow` or `block`).
@@ -688,26 +696,21 @@ impl std::fmt::Debug for BundleSigner {
 }
 
 impl BundleSigner {
-    fn generate() -> Self {
+    fn try_generate() -> Result<Self, &'static str> {
         let rng = SystemRandom::new();
-        let key_pair = Ed25519KeyPair::generate_pkcs8(&rng)
-            .ok()
-            .and_then(|doc| Ed25519KeyPair::from_pkcs8(doc.as_ref()).ok())
-            .or_else(|| Ed25519KeyPair::from_seed_unchecked(&[0x42; 32]).ok());
-        // `from_seed_unchecked` on a 32-byte slice only fails if length != 32.
-        let key_pair = match key_pair {
-            Some(kp) => kp,
-            None => unreachable!("32-byte Ed25519 seed is always accepted by ring"),
-        };
+        let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|_| "OS CSPRNG failed to generate Ed25519 bundle signing key")?;
+        let key_pair = Ed25519KeyPair::from_pkcs8(doc.as_ref())
+            .map_err(|_| "failed to parse generated Ed25519 bundle signing key")?;
         let pub_bytes = key_pair.public_key().as_ref();
         let digest = Sha256::digest(pub_bytes);
         let key_id = hex_encode(&digest[..8]);
         let public_key_b64 = URL_SAFE_NO_PAD.encode(pub_bytes);
-        Self {
+        Ok(Self {
             key_pair,
             key_id,
             public_key_b64,
-        }
+        })
     }
 
     fn sign_digest(&self, content_digest: &str) -> BundleSignature {
@@ -722,19 +725,45 @@ impl BundleSigner {
 }
 
 /// Verifies a [`BundleSignature`] produced by `POST /api/v1/exports/bundles`
-/// against a canonical `content_digest`.
+/// against a canonical `content_digest` using a caller-pinned Ed25519 public
+/// key (`expected_public_key_b64`, base64url without padding).
+///
+/// Rejects signatures unless the algorithm is `Ed25519`, the embedded
+/// `public_key_b64` matches the pinned key, `key_id` matches the SHA-256
+/// fingerprint of the pinned key, and the Ed25519 signature verifies over
+/// `content_digest`.
 #[must_use]
-pub fn verify_bundle_signature(content_digest: &str, signature: &BundleSignature) -> bool {
+pub fn verify_bundle_signature(
+    content_digest: &str,
+    signature: &BundleSignature,
+    expected_public_key_b64: &str,
+) -> bool {
     if signature.algorithm != "Ed25519" {
         return false;
     }
-    let Ok(pub_bytes) = URL_SAFE_NO_PAD.decode(&signature.public_key_b64) else {
+    let Ok(expected_pub_bytes) = URL_SAFE_NO_PAD.decode(expected_public_key_b64) else {
         return false;
     };
+    if expected_pub_bytes.len() != 32 {
+        return false;
+    }
+    let Ok(embedded_pub_bytes) = URL_SAFE_NO_PAD.decode(&signature.public_key_b64) else {
+        return false;
+    };
+    if embedded_pub_bytes != expected_pub_bytes {
+        return false;
+    }
+    let expected_key_id = hex_encode(&Sha256::digest(&expected_pub_bytes)[..8]);
+    if signature.key_id != expected_key_id {
+        return false;
+    }
     let Ok(sig_bytes) = URL_SAFE_NO_PAD.decode(&signature.signature_b64) else {
         return false;
     };
-    let verifier = UnparsedPublicKey::new(&ED25519, pub_bytes);
+    if sig_bytes.len() != 64 {
+        return false;
+    }
+    let verifier = UnparsedPublicKey::new(&ED25519, &expected_pub_bytes);
     verifier
         .verify(content_digest.as_bytes(), &sig_bytes)
         .is_ok()
@@ -744,14 +773,14 @@ pub fn verify_bundle_signature(content_digest: &str, signature: &BundleSignature
 #[derive(Debug)]
 pub struct ApiCatalogueStore {
     tenants: Tracked<BTreeMap<String, TenantCatalogueBucket>>,
-    signer: BundleSigner,
+    signer: Result<BundleSigner, &'static str>,
 }
 
 impl Default for ApiCatalogueStore {
     fn default() -> Self {
         Self {
             tenants: Tracked::new(BTreeMap::new()),
-            signer: BundleSigner::generate(),
+            signer: BundleSigner::try_generate(),
         }
     }
 }
@@ -766,10 +795,24 @@ impl ApiCatalogueStore {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Signs a canonical bundle digest with the server's Ed25519 bundle key.
+    /// Returns the pinned base64url-encoded Ed25519 public key used to sign
+    /// exported bundles, or `None` if key generation failed.
     #[must_use]
-    pub fn sign_bundle_digest(&self, content_digest: &str) -> BundleSignature {
-        self.signer.sign_digest(content_digest)
+    pub fn bundle_public_key_b64(&self) -> Option<&str> {
+        self.signer.as_ref().ok().map(|s| s.public_key_b64.as_str())
+    }
+
+    /// Signs a canonical bundle digest with the server's Ed25519 bundle key,
+    /// failing closed if CSPRNG key generation failed.
+    pub fn sign_bundle_digest(
+        &self,
+        content_digest: &str,
+    ) -> Result<BundleSignature, CatalogueError> {
+        let signer = self
+            .signer
+            .as_ref()
+            .map_err(|e| CatalogueError::Internal((*e).to_owned()))?;
+        Ok(signer.sign_digest(content_digest))
     }
 
     /// Queries up to [`MAX_HASH_BATCH`] normalized SHA-256 hashes against a
@@ -818,6 +861,69 @@ impl ApiCatalogueStore {
             })
             .collect();
         Ok(results)
+    }
+
+    /// Validates and previews a batch hash mutation without mutating state.
+    pub(crate) fn preview_batch_mutate_hashes(
+        &self,
+        tenant_id: &str,
+        list: HashListKind,
+        remove: bool,
+        entries: &[(String, Option<String>)],
+    ) -> Result<(usize, usize, usize), CatalogueError> {
+        if entries.is_empty() {
+            return Err(CatalogueError::Validation(
+                "hashes must contain at least one SHA-256 digest".to_owned(),
+            ));
+        }
+        if entries.len() > MAX_HASH_BATCH {
+            return Err(CatalogueError::Validation(format!(
+                "hashes exceeds maximum batch size of {MAX_HASH_BATCH}"
+            )));
+        }
+        let mut validated = Vec::with_capacity(entries.len());
+        for (raw, note) in entries {
+            validated.push((normalize_sha256(raw)?, note.clone()));
+        }
+
+        let guard = self.lock_tenants();
+        let mut simulated: BTreeMap<String, (HashListKind, Option<String>)> = guard
+            .get(tenant_id)
+            .map(|b| {
+                b.hashes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), (v.list, v.note.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut applied = 0usize;
+        let mut unchanged = 0usize;
+        for (sha256, note) in validated {
+            if remove {
+                match simulated.get(&sha256) {
+                    Some((existing_list, _)) if *existing_list == list => {
+                        simulated.remove(&sha256);
+                        applied += 1;
+                    }
+                    _ => unchanged += 1,
+                }
+            } else {
+                let already_same =
+                    simulated
+                        .get(&sha256)
+                        .is_some_and(|(existing_list, existing_note)| {
+                            *existing_list == list && existing_note == &note
+                        });
+                if already_same {
+                    unchanged += 1;
+                } else {
+                    simulated.insert(sha256, (list, note));
+                    applied += 1;
+                }
+            }
+        }
+        let total_in_list = simulated.values().filter(|(l, _)| *l == list).count();
+        Ok((applied, unchanged, total_in_list))
     }
 
     /// Adds or removes up to [`MAX_HASH_BATCH`] hashes in a tenant's allow or
@@ -1047,6 +1153,32 @@ impl ApiCatalogueStore {
             .collect()
     }
 
+    /// Previews a certificate trust-state patch without mutating state.
+    pub(crate) fn preview_patch_certificate(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        trust_state: TrustState,
+        reason: Option<String>,
+        actor: &str,
+        now_rfc3339: &str,
+    ) -> Result<(CertificateRecord, CertificateRecord), CatalogueError> {
+        let guard = self.lock_tenants();
+        let Some(rec) = guard.get(tenant_id).and_then(|b| b.certificates.get(id)) else {
+            return Err(CatalogueError::NotFound(format!(
+                "certificate `{id}` not found"
+            )));
+        };
+        let before = rec.clone();
+        let mut after = before.clone();
+        after.trust_state = trust_state;
+        after.reason = reason;
+        after.updated_by = Some(actor.to_owned());
+        after.updated_at = now_rfc3339.to_owned();
+        after.revision += 1;
+        Ok((before, after))
+    }
+
     /// Updates a certificate's trust state within a tenant.
     pub fn patch_certificate(
         &self,
@@ -1119,6 +1251,32 @@ impl ApiCatalogueStore {
             .collect()
     }
 
+    /// Previews a publisher trust-state patch without mutating state.
+    pub(crate) fn preview_patch_publisher(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        trust_state: TrustState,
+        reason: Option<String>,
+        actor: &str,
+        now_rfc3339: &str,
+    ) -> Result<(PublisherRecord, PublisherRecord), CatalogueError> {
+        let guard = self.lock_tenants();
+        let Some(rec) = guard.get(tenant_id).and_then(|b| b.publishers.get(id)) else {
+            return Err(CatalogueError::NotFound(format!(
+                "publisher `{id}` not found"
+            )));
+        };
+        let before = rec.clone();
+        let mut after = before.clone();
+        after.trust_state = trust_state;
+        after.reason = reason;
+        after.updated_by = Some(actor.to_owned());
+        after.updated_at = now_rfc3339.to_owned();
+        after.revision += 1;
+        Ok((before, after))
+    }
+
     /// Updates a publisher's trust state within a tenant.
     pub fn patch_publisher(
         &self,
@@ -1185,6 +1343,59 @@ impl ApiCatalogueStore {
             .collect()
     }
 
+    /// Validates and previews creating a category without mutating state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preview_create_category(
+        &self,
+        id: String,
+        tenant_id: &str,
+        name: &str,
+        slug: Option<&str>,
+        description: &str,
+        colour: Option<String>,
+        parent_id: Option<String>,
+        actor: &str,
+        now_rfc3339: &str,
+    ) -> Result<CategoryRecord, CatalogueError> {
+        let (trimmed_name, normalized_slug) = validate_category_fields(name, slug, description)?;
+        let guard = self.lock_tenants();
+        if let Some(bucket) = guard.get(tenant_id) {
+            if bucket
+                .categories
+                .values()
+                .any(|c| c.slug == normalized_slug)
+            {
+                return Err(CatalogueError::Conflict(format!(
+                    "category with slug `{normalized_slug}` already exists"
+                )));
+            }
+            if let Some(ref pid) = parent_id
+                && !bucket.categories.contains_key(pid)
+            {
+                return Err(CatalogueError::Validation(format!(
+                    "parent category `{pid}` does not exist in tenant"
+                )));
+            }
+        } else if let Some(ref pid) = parent_id {
+            return Err(CatalogueError::Validation(format!(
+                "parent category `{pid}` does not exist in tenant"
+            )));
+        }
+        Ok(CategoryRecord {
+            id,
+            tenant_id: tenant_id.to_owned(),
+            name: trimmed_name,
+            slug: normalized_slug,
+            description: description.to_owned(),
+            colour,
+            parent_id,
+            created_by: actor.to_owned(),
+            created_at: now_rfc3339.to_owned(),
+            updated_at: now_rfc3339.to_owned(),
+            revision: 1,
+        })
+    }
+
     /// Creates a new category within a tenant.
     #[allow(clippy::too_many_arguments)]
     pub fn create_category(
@@ -1199,21 +1410,7 @@ impl ApiCatalogueStore {
         actor: &str,
         now_rfc3339: &str,
     ) -> Result<CategoryRecord, CatalogueError> {
-        let trimmed_name = name.trim();
-        if trimmed_name.is_empty() || trimmed_name.len() > 120 {
-            return Err(CatalogueError::Validation(
-                "category name must be between 1 and 120 characters".to_owned(),
-            ));
-        }
-        let slug = slug
-            .as_deref()
-            .map(normalize_slug)
-            .unwrap_or_else(|| normalize_slug(trimmed_name));
-        if slug.is_empty() {
-            return Err(CatalogueError::Validation(
-                "category slug must contain at least one alphanumeric character".to_owned(),
-            ));
-        }
+        let (trimmed_name, slug) = validate_category_fields(&name, slug.as_deref(), &description)?;
 
         let mut guard = self.lock_tenants();
         let bucket = guard.entry(tenant_id.to_owned()).or_default();
@@ -1232,7 +1429,7 @@ impl ApiCatalogueStore {
         let rec = CategoryRecord {
             id: id.clone(),
             tenant_id: tenant_id.to_owned(),
-            name: trimmed_name.to_owned(),
+            name: trimmed_name,
             slug,
             description,
             colour,
@@ -1244,6 +1441,71 @@ impl ApiCatalogueStore {
         };
         bucket.categories.insert(id, rec.clone());
         Ok(rec)
+    }
+
+    /// Validates and previews a category patch without mutating state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preview_patch_category(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        colour: Option<Option<String>>,
+        parent_id: Option<Option<String>>,
+        now_rfc3339: &str,
+    ) -> Result<(CategoryRecord, CategoryRecord), CatalogueError> {
+        let guard = self.lock_tenants();
+        let Some(bucket) = guard.get(tenant_id) else {
+            return Err(CatalogueError::NotFound(format!(
+                "category `{id}` not found"
+            )));
+        };
+        if let Some(Some(ref pid)) = parent_id {
+            if pid == id {
+                return Err(CatalogueError::Validation(
+                    "category cannot be its own parent".to_owned(),
+                ));
+            }
+            if !bucket.categories.contains_key(pid) {
+                return Err(CatalogueError::Validation(format!(
+                    "parent category `{pid}` does not exist in tenant"
+                )));
+            }
+        }
+        let Some(rec) = bucket.categories.get(id) else {
+            return Err(CatalogueError::NotFound(format!(
+                "category `{id}` not found"
+            )));
+        };
+        let before = rec.clone();
+        let mut after = before.clone();
+        if let Some(n) = name {
+            let trimmed = n.trim();
+            if trimmed.is_empty() || trimmed.len() > 120 {
+                return Err(CatalogueError::Validation(
+                    "category name must be between 1 and 120 characters".to_owned(),
+                ));
+            }
+            after.name = trimmed.to_owned();
+        }
+        if let Some(d) = description {
+            if d.len() > MAX_CATEGORY_DESCRIPTION_LEN {
+                return Err(CatalogueError::Validation(format!(
+                    "category description must be at most {MAX_CATEGORY_DESCRIPTION_LEN} characters"
+                )));
+            }
+            after.description = d.to_owned();
+        }
+        if let Some(c) = colour {
+            after.colour = c;
+        }
+        if let Some(p) = parent_id {
+            after.parent_id = p;
+        }
+        after.updated_at = now_rfc3339.to_owned();
+        after.revision += 1;
+        Ok((before, after))
     }
 
     /// Updates an existing category within a tenant.
@@ -1292,6 +1554,11 @@ impl ApiCatalogueStore {
             rec.name = trimmed.to_owned();
         }
         if let Some(d) = description {
+            if d.len() > MAX_CATEGORY_DESCRIPTION_LEN {
+                return Err(CatalogueError::Validation(format!(
+                    "category description must be at most {MAX_CATEGORY_DESCRIPTION_LEN} characters"
+                )));
+            }
             rec.description = d;
         }
         if let Some(c) = colour {
@@ -1303,6 +1570,34 @@ impl ApiCatalogueStore {
         rec.updated_at = now_rfc3339.to_owned();
         rec.revision += 1;
         Ok((before, rec.clone()))
+    }
+
+    /// Validates and previews deleting a category without mutating state.
+    pub(crate) fn preview_delete_category(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<CategoryRecord, CatalogueError> {
+        let guard = self.lock_tenants();
+        let Some(bucket) = guard.get(tenant_id) else {
+            return Err(CatalogueError::NotFound(format!(
+                "category `{id}` not found"
+            )));
+        };
+        if bucket
+            .categories
+            .values()
+            .any(|c| c.parent_id.as_deref() == Some(id))
+        {
+            return Err(CatalogueError::Conflict(format!(
+                "category `{id}` still has child categories"
+            )));
+        }
+        bucket
+            .categories
+            .get(id)
+            .cloned()
+            .ok_or_else(|| CatalogueError::NotFound(format!("category `{id}` not found")))
     }
 
     /// Deletes a category within a tenant, returning the removed record.
@@ -1332,14 +1627,43 @@ impl ApiCatalogueStore {
             .ok_or_else(|| CatalogueError::NotFound(format!("category `{id}` not found")))
     }
 
-    /// Replaces all categories for a tenant (used by `replace` imports).
-    pub fn replace_categories(&self, tenant_id: &str, records: Vec<CategoryRecord>) {
+    /// Replaces all categories for a tenant (used by `replace` imports),
+    /// enforcing the same name, slug, description, and uniqueness invariants as
+    /// [`Self::create_category`].
+    pub fn replace_categories(
+        &self,
+        tenant_id: &str,
+        records: Vec<CategoryRecord>,
+    ) -> Result<(), CatalogueError> {
+        if records.len() > MAX_IMPORT_CATEGORIES {
+            return Err(CatalogueError::Validation(format!(
+                "categories exceeds maximum batch size of {MAX_IMPORT_CATEGORIES}"
+            )));
+        }
+        let mut seen_slugs = BTreeSet::new();
+        for rec in &records {
+            let (trimmed_name, expected_slug) =
+                validate_category_fields(&rec.name, Some(&rec.slug), &rec.description)?;
+            if rec.name != trimmed_name || rec.slug != expected_slug {
+                return Err(CatalogueError::Validation(format!(
+                    "category `{}` has unnormalized name or slug",
+                    rec.name
+                )));
+            }
+            if !seen_slugs.insert(rec.slug.clone()) {
+                return Err(CatalogueError::Conflict(format!(
+                    "duplicate category slug `{}` in replacement set",
+                    rec.slug
+                )));
+            }
+        }
         let mut guard = self.lock_tenants();
         let bucket = guard.entry(tenant_id.to_owned()).or_default();
         bucket.categories.clear();
         for rec in records {
             bucket.categories.insert(rec.id.clone(), rec);
         }
+        Ok(())
     }
 
     /// Lists scheduled tasks for a tenant.
@@ -1372,6 +1696,46 @@ impl ApiCatalogueStore {
             })
             .cloned()
             .collect()
+    }
+
+    /// Validates and previews creating a scheduled task without mutating state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preview_create_scheduled_task(
+        &self,
+        id: String,
+        tenant_id: &str,
+        name: &str,
+        task_type: ScheduledTaskKind,
+        schedule_cron: &str,
+        target_group_ids: Vec<String>,
+        enabled: bool,
+        actor: &str,
+        now_rfc3339: &str,
+    ) -> Result<ScheduledTask, CatalogueError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || trimmed_name.len() > 120 {
+            return Err(CatalogueError::Validation(
+                "task name must be between 1 and 120 characters".to_owned(),
+            ));
+        }
+        validate_cron_expression(schedule_cron)?;
+        Ok(ScheduledTask {
+            id,
+            tenant_id: tenant_id.to_owned(),
+            name: trimmed_name.to_owned(),
+            task_type,
+            schedule_cron: schedule_cron.trim().to_owned(),
+            target_group_ids,
+            enabled,
+            status: ScheduledTaskStatus::Idle,
+            last_run_at: None,
+            last_run_id: None,
+            abort_reason: None,
+            run_count: 0,
+            created_by: actor.to_owned(),
+            created_at: now_rfc3339.to_owned(),
+            updated_at: now_rfc3339.to_owned(),
+        })
     }
 
     /// Creates a scheduled task in a tenant.
@@ -1418,6 +1782,26 @@ impl ApiCatalogueStore {
         Ok(task)
     }
 
+    /// Validates that a scheduled task can be triggered without mutating state.
+    pub(crate) fn preview_run_scheduled_task_now(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<(), CatalogueError> {
+        let guard = self.lock_tenants();
+        let Some(task) = guard.get(tenant_id).and_then(|b| b.scheduled_tasks.get(id)) else {
+            return Err(CatalogueError::NotFound(format!(
+                "scheduled task `{id}` not found"
+            )));
+        };
+        if task.status == ScheduledTaskStatus::Running {
+            return Err(CatalogueError::Conflict(format!(
+                "scheduled task `{id}` is already running"
+            )));
+        }
+        Ok(())
+    }
+
     /// Triggers an immediate execution of a tenant's scheduled task.
     pub fn run_scheduled_task_now(
         &self,
@@ -1449,6 +1833,27 @@ impl ApiCatalogueStore {
         task.run_count = task.run_count.saturating_add(1);
         task.updated_at = now_rfc3339.to_owned();
         Ok(task.clone())
+    }
+
+    /// Validates and previews aborting a scheduled task without mutating state.
+    pub(crate) fn preview_abort_scheduled_task(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        reason: Option<String>,
+        now_rfc3339: &str,
+    ) -> Result<ScheduledTask, CatalogueError> {
+        let guard = self.lock_tenants();
+        let Some(task) = guard.get(tenant_id).and_then(|b| b.scheduled_tasks.get(id)) else {
+            return Err(CatalogueError::NotFound(format!(
+                "scheduled task `{id}` not found"
+            )));
+        };
+        let mut after = task.clone();
+        after.status = ScheduledTaskStatus::Aborted;
+        after.abort_reason = reason;
+        after.updated_at = now_rfc3339.to_owned();
+        Ok(after)
     }
 
     /// Aborts a scheduled task within a tenant.
@@ -1484,6 +1889,72 @@ impl ApiCatalogueStore {
             .get(tenant_id)
             .map(|b| b.settings.clone())
             .unwrap_or_default()
+    }
+
+    /// Validates and previews a typed settings section update without mutating state.
+    pub(crate) fn preview_update_settings_section(
+        &self,
+        tenant_id: &str,
+        section: &str,
+        payload: serde_json::Value,
+    ) -> Result<(serde_json::Value, serde_json::Value), CatalogueError> {
+        let current = self.get_settings_bundle(tenant_id);
+        match section {
+            "smtp" => {
+                let parsed: SmtpSettings = serde_json::from_value(payload).map_err(|e| {
+                    CatalogueError::Validation(format!("invalid smtp settings: {e}"))
+                })?;
+                validate_smtp(&parsed)?;
+                Ok((
+                    serde_json::to_value(&current.smtp).unwrap_or_default(),
+                    serde_json::to_value(&parsed).unwrap_or_default(),
+                ))
+            }
+            "auth" => {
+                let parsed: AuthSettings = serde_json::from_value(payload).map_err(|e| {
+                    CatalogueError::Validation(format!("invalid auth settings: {e}"))
+                })?;
+                validate_auth(&parsed)?;
+                Ok((
+                    serde_json::to_value(&current.auth).unwrap_or_default(),
+                    serde_json::to_value(&parsed).unwrap_or_default(),
+                ))
+            }
+            "password_policy" => {
+                let parsed: PasswordPolicySettings =
+                    serde_json::from_value(payload).map_err(|e| {
+                        CatalogueError::Validation(format!("invalid password_policy settings: {e}"))
+                    })?;
+                validate_password_policy_settings(&parsed)?;
+                Ok((
+                    serde_json::to_value(&current.password_policy).unwrap_or_default(),
+                    serde_json::to_value(&parsed).unwrap_or_default(),
+                ))
+            }
+            "retention" => {
+                let parsed: RetentionSettings = serde_json::from_value(payload).map_err(|e| {
+                    CatalogueError::Validation(format!("invalid retention settings: {e}"))
+                })?;
+                validate_retention(&parsed)?;
+                Ok((
+                    serde_json::to_value(&current.retention).unwrap_or_default(),
+                    serde_json::to_value(&parsed).unwrap_or_default(),
+                ))
+            }
+            "proxy" => {
+                let parsed: ProxySettings = serde_json::from_value(payload).map_err(|e| {
+                    CatalogueError::Validation(format!("invalid proxy settings: {e}"))
+                })?;
+                validate_proxy(&parsed)?;
+                Ok((
+                    serde_json::to_value(&current.proxy).unwrap_or_default(),
+                    serde_json::to_value(&parsed).unwrap_or_default(),
+                ))
+            }
+            _ => Err(CatalogueError::NotFound(format!(
+                "unknown settings section `{section}`"
+            ))),
+        }
     }
 
     /// Updates a typed settings section for a tenant.
@@ -1615,7 +2086,55 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn normalize_slug(raw: &str) -> String {
+pub(crate) fn validate_category_fields(
+    name: &str,
+    slug: Option<&str>,
+    description: &str,
+) -> Result<(String, String), CatalogueError> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() || trimmed_name.len() > 120 {
+        return Err(CatalogueError::Validation(
+            "category name must be between 1 and 120 characters".to_owned(),
+        ));
+    }
+    if description.len() > MAX_CATEGORY_DESCRIPTION_LEN {
+        return Err(CatalogueError::Validation(format!(
+            "category description must be at most {MAX_CATEGORY_DESCRIPTION_LEN} characters"
+        )));
+    }
+    let normalized_slug = slug
+        .map(normalize_slug)
+        .unwrap_or_else(|| normalize_slug(trimmed_name));
+    if normalized_slug.is_empty() || normalized_slug.len() > 120 {
+        return Err(CatalogueError::Validation(
+            "category slug must contain 1 to 120 alphanumeric/hyphen characters".to_owned(),
+        ));
+    }
+    Ok((trimmed_name.to_owned(), normalized_slug))
+}
+
+/// Strips any embedded `userinfo@` credentials from an HTTP(S) proxy URL for
+/// safe export. Returns `None` if the URL has an invalid authority.
+pub(crate) fn scrub_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let tail = &rest[auth_end..];
+    if let Some(at_idx) = authority.rfind('@') {
+        let host_port = &authority[at_idx + 1..];
+        if host_port.is_empty() {
+            return None;
+        }
+        Some(format!("{scheme}://{host_port}{tail}"))
+    } else if authority.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+pub(crate) fn normalize_slug(raw: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;
     for ch in raw.trim().chars() {
@@ -1710,7 +2229,7 @@ fn validate_password_policy_settings(s: &PasswordPolicySettings) -> Result<(), C
     Ok(())
 }
 
-fn validate_retention(s: &RetentionSettings) -> Result<(), CatalogueError> {
+pub(crate) fn validate_retention(s: &RetentionSettings) -> Result<(), CatalogueError> {
     if s.events_days == 0 || s.audit_days == 0 || s.approvals_days == 0 || s.inventory_days == 0 {
         return Err(CatalogueError::Validation(
             "retention periods must each be at least 1 day".to_owned(),

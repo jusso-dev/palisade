@@ -11,10 +11,17 @@ use std::sync::PoisonError;
 use palisade_policy::dev_mode::{
     ActivationRequest, ClockSample, DevModeEndReason, DevModeError, DevModeSession, DevModeState,
     DevModeTransitionEvent, DevProfileLintReport, DeveloperProfile, DeviceContext, DeviceRiskLevel,
-    MAX_TENANT_DURATION_SECS, RenewalRequest, UserContext, lint_developer_profile,
+    EntryMethod, MAX_TENANT_DURATION_SECS, RenewalRequest, UserContext, lint_developer_profile,
 };
 use palisade_policy::model::Timestamp;
 use serde::{Deserialize, Serialize};
+
+/// Maximum number of developer-mode sessions retained per tenant.
+pub const MAX_DEV_MODE_SESSIONS_PER_TENANT: usize = 5_000;
+/// Maximum number of `(profile_id, sha256)` binary aggregates retained per tenant.
+pub const MAX_DEV_MODE_BINARIES_PER_TENANT: usize = 10_000;
+/// Maximum number of distinct users or devices tracked inside one binary aggregate.
+pub const MAX_BINARY_DISTINCT_SETS: usize = 1_000;
 
 /// Error returned by [`DevModeStore`] operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +37,8 @@ pub enum DevModeStoreError {
         /// Existing session identifier.
         session_id: String,
     },
+    /// Approver is the same principal as the requester or target developer.
+    SelfApprovalNotAllowed,
     /// Invalid field in an incoming request.
     InvalidField(String),
     /// Policy-layer state machine, device guard, or eligibility failure.
@@ -52,6 +61,9 @@ impl fmt::Display for DevModeStoreError {
                     f,
                     "a developer mode session ('{session_id}') is already open for this user session"
                 )
+            }
+            Self::SelfApprovalNotAllowed => {
+                f.write_str("approver cannot be the session requester or target user")
             }
             Self::InvalidField(msg) => f.write_str(msg),
             Self::Policy(err) => write!(f, "{err}"),
@@ -122,6 +134,12 @@ pub struct DevModeSessionRecord {
     pub username: String,
     /// Logon session identifier.
     pub logon_session_id: String,
+    /// Server-authenticated principal ID that submitted the request, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by_id: Option<String>,
+    /// Server-authenticated username that submitted the request, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
     /// Underlying policy state machine snapshot.
     pub session: DevModeSession,
     /// UTC timestamp when the request was recorded.
@@ -300,12 +318,135 @@ struct BinaryAggregate {
     last_seen_utc: i64,
 }
 
+mod binaries_map {
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    use serde::de::{MapAccess, SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserializer, Serializer};
+
+    use super::BinaryAggregate;
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<(String, String), BinaryAggregate>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(map.len()))?;
+        for (k, v) in map {
+            seq.serialize_element(&(k, v))?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(String, String), BinaryAggregate>, D::Error> {
+        struct BinariesVisitor;
+
+        impl<'de> Visitor<'de> for BinariesVisitor {
+            type Value = BTreeMap<(String, String), BinaryAggregate>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a sequence of ((profile_id, sha256), aggregate) entries or an empty map",
+                )
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) =
+                    seq.next_element::<((String, String), BinaryAggregate)>()?
+                {
+                    out.insert(k, v);
+                }
+                Ok(out)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                if map.next_entry::<String, serde_json::Value>()?.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "non-empty map encoding is unsupported for dev_mode binaries",
+                    ));
+                }
+                Ok(BTreeMap::new())
+            }
+        }
+
+        deserializer.deserialize_any(BinariesVisitor)
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct TenantDevModeState {
     profiles: BTreeMap<String, DeveloperProfile>,
     sessions: BTreeMap<String, DevModeSessionRecord>,
     /// Keyed by `(profile_id, sha256)`.
+    #[serde(default, with = "binaries_map")]
     binaries: BTreeMap<(String, String), BinaryAggregate>,
+}
+
+fn normalize_forbidden_device_tags(tags: &mut Vec<String>) {
+    let mut extras = Vec::new();
+    for tag in tags.iter() {
+        let norm: String = tag
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '-' | ' ' => '_',
+                other => other.to_ascii_lowercase(),
+            })
+            .collect();
+        match norm.as_str() {
+            "dc" | "domain_controller" => extras.push("server".to_owned()),
+            "paw" => extras.push("privileged_access_workstation".to_owned()),
+            _ => {}
+        }
+    }
+    for extra in extras {
+        if !tags.iter().any(|t| t.eq_ignore_ascii_case(&extra)) {
+            tags.push(extra);
+        }
+    }
+}
+
+fn evict_excess_sessions(tenant: &mut TenantDevModeState, keep_session_id: &str) {
+    if tenant.sessions.len() <= MAX_DEV_MODE_SESSIONS_PER_TENANT {
+        return;
+    }
+    let excess = tenant.sessions.len() - MAX_DEV_MODE_SESSIONS_PER_TENANT;
+    let mut candidates: Vec<((u8, i64, i64), String)> = tenant
+        .sessions
+        .iter()
+        .filter(|(id, _)| id.as_str() != keep_session_id)
+        .map(|(id, rec)| {
+            // Prefer evicting closed (`Off`) sessions before open sessions.
+            let tier = u8::from(rec.session.state != DevModeState::Off);
+            let ts = rec.ended_at_utc.unwrap_or(rec.requested_at_utc);
+            ((tier, ts, rec.requested_at_utc), id.clone())
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, evict_id) in candidates.into_iter().take(excess) {
+        tenant.sessions.remove(&evict_id);
+    }
+}
+
+fn evict_excess_binaries(tenant: &mut TenantDevModeState, keep_key: &(String, String)) {
+    if tenant.binaries.len() <= MAX_DEV_MODE_BINARIES_PER_TENANT {
+        return;
+    }
+    let excess = tenant.binaries.len() - MAX_DEV_MODE_BINARIES_PER_TENANT;
+    let mut candidates: Vec<((i64, u64), (String, String))> = tenant
+        .binaries
+        .iter()
+        .filter(|(k, _)| *k != keep_key)
+        .map(|(k, agg)| ((agg.last_seen_utc, agg.allow_count), k.clone()))
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, evict_key) in candidates.into_iter().take(excess) {
+        tenant.binaries.remove(&evict_key);
+    }
 }
 
 /// Thread-safe, tenant-isolated store backing all `/api/v1/dev-mode/*` endpoints.
@@ -371,6 +512,71 @@ impl DevModeStore {
         Ok(ProfileUpsertOutcome { profile, lint })
     }
 
+    /// Gets one stored developer profile for `tenant_id`.
+    #[must_use]
+    pub fn get_profile(&self, tenant_id: &str, profile_id: &str) -> Option<DeveloperProfile> {
+        let guard = self.lock_tenants();
+        guard
+            .get(tenant_id)
+            .and_then(|t| t.profiles.get(profile_id))
+            .cloned()
+    }
+
+    /// Restores or removes a developer profile (used to roll back on audit failure).
+    pub fn restore_profile(
+        &self,
+        tenant_id: &str,
+        profile_id: &str,
+        previous: Option<DeveloperProfile>,
+    ) {
+        let mut guard = self.lock_tenants();
+        if let Some(tenant) = guard.get_mut(tenant_id) {
+            match previous {
+                Some(p) => {
+                    tenant.profiles.insert(profile_id.to_owned(), p);
+                }
+                None => {
+                    tenant.profiles.remove(profile_id);
+                }
+            }
+        }
+    }
+
+    /// Gets one stored developer-mode session record for `tenant_id`.
+    #[must_use]
+    pub fn get_session(&self, tenant_id: &str, session_id: &str) -> Option<DevModeSessionRecord> {
+        let guard = self.lock_tenants();
+        guard
+            .get(tenant_id)
+            .and_then(|t| t.sessions.get(session_id))
+            .cloned()
+    }
+
+    /// Restores a previously snapshotted session record (rollback on audit failure).
+    pub fn restore_session(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        previous: Option<DevModeSessionRecord>,
+    ) {
+        let mut guard = self.lock_tenants();
+        if let Some(tenant) = guard.get_mut(tenant_id) {
+            match previous {
+                Some(rec) => {
+                    tenant.sessions.insert(session_id.to_owned(), rec);
+                }
+                None => {
+                    tenant.sessions.remove(session_id);
+                }
+            }
+        }
+    }
+
+    /// Removes a newly created session record (rollback on audit failure).
+    pub fn remove_session(&self, tenant_id: &str, session_id: &str) {
+        self.restore_session(tenant_id, session_id, None);
+    }
+
     /// Lists all developer profiles stored for `tenant_id`.
     #[must_use]
     pub fn list_profiles(&self, tenant_id: &str) -> Vec<DeveloperProfile> {
@@ -394,6 +600,25 @@ impl DevModeStore {
         input: DevModeRequestInput,
         now_utc: i64,
     ) -> Result<(DevModeSessionRecord, Vec<DevModeTransitionEvent>), DevModeStoreError> {
+        self.request_session_by(tenant_id, session_id, None, None, input, now_utc)
+    }
+
+    /// Requests (and activates if self-service/scheduled/always) a developer-mode session,
+    /// recording the server-authenticated requesting principal for separation of duties.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DevModeStoreError`] on missing profile, duplicate open session, hard
+    /// device guard rejection, eligibility mismatch, risk check failure, or invalid input.
+    pub fn request_session_by(
+        &self,
+        tenant_id: &str,
+        session_id: String,
+        requested_by_id: Option<String>,
+        requested_by: Option<String>,
+        mut input: DevModeRequestInput,
+        now_utc: i64,
+    ) -> Result<(DevModeSessionRecord, Vec<DevModeTransitionEvent>), DevModeStoreError> {
         if input.logon_session_id.trim().is_empty()
             || input.device.device_id.trim().is_empty()
             || input.user.user_sid.trim().is_empty()
@@ -402,6 +627,7 @@ impl DevModeStore {
                 "device_id, user_sid, and logon_session_id must be non-empty".to_owned(),
             ));
         }
+        normalize_forbidden_device_tags(&mut input.device.device_tags);
 
         let mut guard = self.lock_tenants();
         let tenant = guard.entry(tenant_id.to_owned()).or_default();
@@ -458,12 +684,15 @@ impl DevModeStore {
             user_sid: input.user.user_sid,
             username: input.user.username,
             logon_session_id: input.logon_session_id,
+            requested_by_id,
+            requested_by,
             session,
             requested_at_utc: now_utc,
             ended_at_utc: None,
             end_reason: None,
         };
-        tenant.sessions.insert(session_id, record.clone());
+        tenant.sessions.insert(session_id.clone(), record.clone());
+        evict_excess_sessions(tenant, &session_id);
         Ok((record, events))
     }
 
@@ -471,7 +700,8 @@ impl DevModeStore {
     ///
     /// # Errors
     ///
-    /// Returns [`DevModeStoreError`] if the session does not exist or cannot be approved.
+    /// Returns [`DevModeStoreError`] if the session does not exist, violates
+    /// separation of duties, or cannot be approved.
     pub fn approve_session(
         &self,
         tenant_id: &str,
@@ -480,6 +710,39 @@ impl DevModeStore {
         duration_secs: Option<u64>,
         now_utc: i64,
     ) -> Result<(DevModeSessionRecord, DevModeTransitionEvent), DevModeStoreError> {
+        self.approve_session_with_actor(
+            tenant_id,
+            session_id,
+            None,
+            approver,
+            duration_secs,
+            now_utc,
+        )
+    }
+
+    /// Approves a pending [`DevModeState::Requested`] session, enforcing
+    /// separation of duties against both the requesting principal and target user.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DevModeStoreError::SelfApprovalNotAllowed`] if the approver
+    /// matches the requester or target developer, or [`DevModeStoreError`] on
+    /// missing session or invalid transition.
+    pub fn approve_session_with_actor(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        approver_id: Option<&str>,
+        approver: String,
+        duration_secs: Option<u64>,
+        now_utc: i64,
+    ) -> Result<(DevModeSessionRecord, DevModeTransitionEvent), DevModeStoreError> {
+        let approver_clean = approver.trim();
+        if approver_clean.is_empty() {
+            return Err(DevModeStoreError::InvalidField(
+                "approver must be non-empty".to_owned(),
+            ));
+        }
         let mut guard = self.lock_tenants();
         let tenant = guard
             .get_mut(tenant_id)
@@ -501,8 +764,11 @@ impl DevModeStore {
             .sessions
             .get_mut(session_id)
             .ok_or_else(|| DevModeStoreError::SessionNotFound(session_id.to_owned()))?;
+        if Self::is_same_principal_or_target(rec, approver_id, approver_clean) {
+            return Err(DevModeStoreError::SelfApprovalNotAllowed);
+        }
         let ev = rec.session.approve(
-            approver,
+            approver_clean.to_owned(),
             duration_secs,
             max_duration,
             Self::server_clock(now_utc),
@@ -510,7 +776,32 @@ impl DevModeStore {
         Ok((rec.clone(), ev))
     }
 
+    fn is_same_principal_or_target(
+        rec: &DevModeSessionRecord,
+        actor_id: Option<&str>,
+        actor_username: &str,
+    ) -> bool {
+        let same_principal_id = actor_id
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .is_some_and(|a| {
+                rec.requested_by_id
+                    .as_deref()
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case(a))
+            });
+        let same_requester = rec
+            .requested_by
+            .as_deref()
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case(actor_username));
+        let same_target_user = !rec.username.trim().is_empty()
+            && rec.username.trim().eq_ignore_ascii_case(actor_username);
+        same_principal_id || same_requester || same_target_user
+    }
+
     /// Renews an active or expiring developer-mode session with a fresh justification.
+    ///
+    /// Sessions governed by [`EntryMethod::Approval`] require calling
+    /// [`Self::renew_session_with_actor`] so separation of duties is enforced.
     ///
     /// # Errors
     ///
@@ -519,6 +810,29 @@ impl DevModeStore {
         &self,
         tenant_id: &str,
         session_id: &str,
+        risk: DeviceRiskLevel,
+        req: RenewalRequest,
+        now_utc: i64,
+    ) -> Result<(DevModeSessionRecord, DevModeTransitionEvent), DevModeStoreError> {
+        self.renew_session_with_actor(tenant_id, session_id, None, None, risk, req, now_utc)
+    }
+
+    /// Renews an active or expiring developer-mode session, enforcing separation
+    /// of duties for [`EntryMethod::Approval`] profiles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DevModeStoreError::SelfApprovalNotAllowed`] when the acting
+    /// principal matches the requester or target developer on an approval-gated
+    /// profile, or [`DevModeStoreError`] on missing session/profile or policy
+    /// validation failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn renew_session_with_actor(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        actor_id: Option<&str>,
+        actor_username: Option<&str>,
         risk: DeviceRiskLevel,
         req: RenewalRequest,
         now_utc: i64,
@@ -545,9 +859,26 @@ impl DevModeStore {
             .sessions
             .get_mut(session_id)
             .ok_or_else(|| DevModeStoreError::SessionNotFound(session_id.to_owned()))?;
-        let ev = rec
-            .session
-            .renew(&profile, risk, req, Self::server_clock(now_utc))?;
+        let requires_approval = matches!(profile.dev_mode.entry, EntryMethod::Approval { .. })
+            || matches!(rec.session.entry_method, EntryMethod::Approval { .. });
+        let ev = if requires_approval {
+            let Some(actor_clean) = actor_username.map(str::trim).filter(|a| !a.is_empty()) else {
+                return Err(DevModeStoreError::Policy(DevModeError::ReapprovalRequired));
+            };
+            if Self::is_same_principal_or_target(rec, actor_id, actor_clean) {
+                return Err(DevModeStoreError::SelfApprovalNotAllowed);
+            }
+            rec.session.renew_with_approver(
+                &profile,
+                risk,
+                actor_clean.to_owned(),
+                req,
+                Self::server_clock(now_utc),
+            )?
+        } else {
+            rec.session
+                .renew(&profile, risk, req, Self::server_clock(now_utc))?
+        };
         Ok((rec.clone(), ev))
     }
 
@@ -743,42 +1074,51 @@ impl DevModeStore {
         }
 
         let key = (input.profile_id.clone(), sha256.clone());
-        let agg = tenant
-            .binaries
-            .entry(key)
-            .or_insert_with(|| BinaryAggregate {
-                binary_path: binary_path.clone(),
-                sha256: sha256.clone(),
-                publisher: input.publisher.clone(),
-                product: input.product.clone(),
-                profile_id: input.profile_id.clone(),
-                allow_count: 0,
-                users: BTreeSet::new(),
-                devices: BTreeSet::new(),
-                last_seen_utc: seen_at,
-            });
-        agg.allow_count = agg.allow_count.saturating_add(1);
-        agg.users.insert(input.user_sid.to_ascii_uppercase());
-        agg.devices.insert(input.device_id);
-        agg.last_seen_utc = agg.last_seen_utc.max(seen_at);
-        if agg.publisher.is_none() && input.publisher.is_some() {
-            agg.publisher = input.publisher;
-        }
-        if agg.product.is_none() && input.product.is_some() {
-            agg.product = input.product;
-        }
+        let user_upper = input.user_sid.to_ascii_uppercase();
+        let summary = {
+            let agg = tenant
+                .binaries
+                .entry(key.clone())
+                .or_insert_with(|| BinaryAggregate {
+                    binary_path: binary_path.clone(),
+                    sha256: sha256.clone(),
+                    publisher: input.publisher.clone(),
+                    product: input.product.clone(),
+                    profile_id: input.profile_id.clone(),
+                    allow_count: 0,
+                    users: BTreeSet::new(),
+                    devices: BTreeSet::new(),
+                    last_seen_utc: seen_at,
+                });
+            agg.allow_count = agg.allow_count.saturating_add(1);
+            if agg.users.len() < MAX_BINARY_DISTINCT_SETS {
+                agg.users.insert(user_upper);
+            }
+            if agg.devices.len() < MAX_BINARY_DISTINCT_SETS {
+                agg.devices.insert(input.device_id);
+            }
+            agg.last_seen_utc = agg.last_seen_utc.max(seen_at);
+            if agg.publisher.is_none() && input.publisher.is_some() {
+                agg.publisher = input.publisher;
+            }
+            if agg.product.is_none() && input.product.is_some() {
+                agg.product = input.product;
+            }
+            TopBinarySummary {
+                binary_path: agg.binary_path.clone(),
+                sha256: agg.sha256.clone(),
+                publisher: agg.publisher.clone(),
+                product: agg.product.clone(),
+                profile_id: agg.profile_id.clone(),
+                allow_count: agg.allow_count,
+                distinct_users: agg.users.len(),
+                distinct_devices: agg.devices.len(),
+                last_seen_utc: agg.last_seen_utc,
+            }
+        };
+        evict_excess_binaries(tenant, &key);
 
-        Ok(TopBinarySummary {
-            binary_path: agg.binary_path.clone(),
-            sha256: agg.sha256.clone(),
-            publisher: agg.publisher.clone(),
-            product: agg.product.clone(),
-            profile_id: agg.profile_id.clone(),
-            allow_count: agg.allow_count,
-            distinct_users: agg.users.len(),
-            distinct_devices: agg.devices.len(),
-            last_seen_utc: agg.last_seen_utc,
-        })
+        Ok(summary)
     }
 
     /// Returns the top binaries allowed by developer allowances for `tenant_id`,

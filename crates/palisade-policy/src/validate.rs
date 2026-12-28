@@ -376,6 +376,19 @@ impl PolicyDocument {
         })
     }
 
+    /// Validates a document unpacked from a compiled bundle (#43), where
+    /// server-only governance metadata (`rule.metadata` and
+    /// `PerfExclusion.owner` / `created_at`) has been stripped and replaced by
+    /// `metadata_digest`. Skips only those server-stripped presence checks
+    /// while still enforcing length limits on non-empty fields and every
+    /// security, pattern, and range check.
+    pub(crate) fn validate_bundle(self) -> Result<ValidatedPolicy, Vec<ValidationError>> {
+        self.validate_with(Validator {
+            stripped_metadata: true,
+            ..Validator::default()
+        })
+    }
+
     fn validate_with(mut self, mut v: Validator) -> Result<ValidatedPolicy, Vec<ValidationError>> {
         normalize_hashes(&mut self);
         v.document(&self);
@@ -404,6 +417,9 @@ struct Validator {
     /// document whose every criterion comes from documents that already
     /// passed validation ([`PolicyDocument::validate_assembled`]).
     compile_values: bool,
+    /// Whether server-only governance metadata has been stripped from the
+    /// document ([`PolicyDocument::validate_bundle`]).
+    stripped_metadata: bool,
     /// The tree limits the policy sets (#33), within the fixed maximums:
     /// criteria per rule, depth, and values per criterion.
     limits: (usize, usize, usize),
@@ -417,6 +433,7 @@ impl Default for Validator {
             findings: Vec::new(),
             compile_regexes: true,
             compile_values: true,
+            stripped_metadata: false,
             limits: (
                 MAX_CRITERIA_PER_RULE,
                 MAX_TREE_DEPTH,

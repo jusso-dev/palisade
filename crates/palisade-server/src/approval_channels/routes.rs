@@ -59,7 +59,7 @@ use super::{
 };
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{ActorKind, AuditCategory, AuditOutcome, AuditSeverity, AuthMethod};
-use crate::mgmt::auth::Principal;
+use crate::mgmt::auth::{AccountStatus, Principal};
 use crate::mgmt::routes::{
     RouteAccess, audit_action_required, authorize_request, client_ip_from_headers,
     decode_json_body, next_id_or_500, parse_query_map, problem_resp, request_id_from_headers,
@@ -411,35 +411,72 @@ async fn create_integration(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let now = state.now_secs();
     if let IntegrationSpec::InboundWebhook {
         service_approver_id,
         ..
     } = &input.spec
-        && state
+    {
+        let Some(user) = state
             .auth
             .get_user(service_approver_id)
-            .is_none_or(|u| u.tenant_id != p.acting_tenant)
-    {
-        return problem_resp(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation",
-            "Validation failed",
-            "service_approver_id must be a user of this tenant",
-        );
+            .filter(|u| u.tenant_id == p.acting_tenant)
+        else {
+            return problem_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation",
+                "Validation failed",
+                "service_approver_id must be a user of this tenant",
+            );
+        };
+        if user.status != AccountStatus::Active
+            || user.expires_at_secs.is_some_and(|exp| now >= exp)
+        {
+            return problem_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation",
+                "Validation failed",
+                "service_approver_id must be an active, non-expired user",
+            );
+        }
+        if user.is_break_glass || user.is_instance_operator {
+            return problem_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation",
+                "Validation failed",
+                "service_approver_id cannot be a break-glass or instance-operator account",
+            );
+        }
+        let ancestors = state.tenants.ancestors_of(&p.acting_tenant);
+        let target_perms =
+            state
+                .rbac
+                .effective_permissions(&user.id, &p.acting_tenant, &ancestors, now);
+        let over = crate::api_auth::grant_ceiling_violations(target_perms, p.permissions);
+        if !over.is_empty() {
+            return problem_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Forbidden",
+                format!(
+                    "cannot bind service_approver_id with permissions you do not hold: {}",
+                    over.join(", ")
+                ),
+            );
+        }
     }
     let id = match next_id_or_500(&state) {
         Ok(v) => v.to_string(),
         Err(r) => return *r,
     };
-    let (integration, secret) = match state.approval_channels.create_integration(
-        &p.acting_tenant,
-        id,
-        input,
-        state.now_secs(),
-    ) {
-        Ok(v) => v,
-        Err(e) => return channel_error(e),
-    };
+    let (integration, secret) =
+        match state
+            .approval_channels
+            .create_integration(&p.acting_tenant, id, input, now)
+        {
+            Ok(v) => v,
+            Err(e) => return channel_error(e),
+        };
     let view = integration.view();
     if let Err(r) = audit_config(
         &state,
@@ -824,6 +861,14 @@ async fn chat_callback(
     else {
         return not_found("integration");
     };
+    if body.len() > chat_cards::MAX_CALLBACK_BODY_LEN {
+        return problem_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload-too-large",
+            "Payload too large",
+            "chat callback bodies are limited to 64 KiB",
+        );
+    }
     if let Err(r) = rate_limit(&state, &id, "approval_channel_chat", CALLBACKS_PER_MIN) {
         return *r;
     }
@@ -833,7 +878,12 @@ async fn chat_callback(
     let sig = header_str(&headers, SIGNATURE_HEADER).unwrap_or_default();
     let verified = match ts {
         Some(ts) => chat_cards::verify_callback(integration.secret(), ts, &body, sig, now)
-            .and_then(|()| state.approval_channels.chat.accept_once(&id, sig, now)),
+            .and_then(|canonical| {
+                state
+                    .approval_channels
+                    .chat
+                    .accept_once(&id, &canonical, now)
+            }),
         None => Err(chat_cards::CallbackError::BadSignature),
     };
     if let Err(e) = verified {
@@ -1242,31 +1292,34 @@ async fn inbound(
     }
     let ctx = signed_ctx(&headers);
     let now = state.now_secs();
-    if let Err(e) = inbound_webhook::verify(
+    let ts = match inbound_webhook::verify(
         integration.secret(),
         header_str(&headers, SIGNATURE_HEADER),
         &body,
         now,
     ) {
-        audit_refusal(
-            &state,
-            &integration.tenant_id,
-            &format!("integration:{id}"),
-            ActorKind::ApiClient,
-            &ctx,
-            ChannelKind::InboundWebhook,
-            "approval.channel.inbound_rejected",
-            &id,
-            json!({ "reason": e.to_string() }),
-        )
-        .await;
-        return problem_resp(
-            StatusCode::UNAUTHORIZED,
-            "bad-signature",
-            "Unauthorized",
-            e.to_string(),
-        );
-    }
+        Ok(ts) => ts,
+        Err(e) => {
+            audit_refusal(
+                &state,
+                &integration.tenant_id,
+                &format!("integration:{id}"),
+                ActorKind::ApiClient,
+                &ctx,
+                ChannelKind::InboundWebhook,
+                "approval.channel.inbound_rejected",
+                &id,
+                json!({ "reason": e.to_string() }),
+            )
+            .await;
+            return problem_resp(
+                StatusCode::UNAUTHORIZED,
+                "bad-signature",
+                "Unauthorized",
+                e.to_string(),
+            );
+        }
+    };
     let Some(key) = header_str(&headers, IDEMPOTENCY_HEADER)
         .map(str::trim)
         .filter(|k| valid_idempotency_key(k))
@@ -1283,7 +1336,7 @@ async fn inbound(
     match state
         .approval_channels
         .inbound
-        .claim(&id, &key, &digest, now)
+        .claim_signed(&id, ts, &key, &digest, now)
     {
         IdempotencyClaim::Fresh => {}
         IdempotencyClaim::Replay(stored) => {
@@ -1294,6 +1347,26 @@ async fn inbound(
                 axum::http::HeaderValue::from_static("true"),
             );
             return r;
+        }
+        IdempotencyClaim::SignatureReplay => {
+            audit_refusal(
+                &state,
+                &integration.tenant_id,
+                &format!("integration:{id}"),
+                ActorKind::ApiClient,
+                &ctx,
+                ChannelKind::InboundWebhook,
+                "approval.channel.inbound_rejected",
+                &id,
+                json!({ "reason": "signed request replay with different Idempotency-Key" }),
+            )
+            .await;
+            return problem_resp(
+                StatusCode::UNAUTHORIZED,
+                "replay-detected",
+                "Unauthorized",
+                "signed inbound request was already processed",
+            );
         }
         IdempotencyClaim::Conflict | IdempotencyClaim::InFlight => {
             return problem_resp(
@@ -1317,7 +1390,10 @@ async fn inbound(
     )
     .await;
     if status.is_server_error() {
-        state.approval_channels.inbound.release(&id, &key);
+        state
+            .approval_channels
+            .inbound
+            .release_signed(&id, ts, &key, &digest);
     } else {
         state.approval_channels.inbound.complete(
             &id,

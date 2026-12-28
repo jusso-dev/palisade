@@ -533,9 +533,17 @@ pub fn validate_spec(spec: &ConnectionSpec, now: i64) -> Result<(), IdentityErro
     }
     for h in &spec.network_allowlist {
         check_text("network_allowlist entry", h, 253)?;
-        if h.contains(['/', ':', '@', ' ']) && h.parse::<std::net::IpAddr>().is_err() {
+        let parsed_ip = h.trim().parse::<std::net::IpAddr>();
+        if h.contains(['/', ':', '@', ' ']) && parsed_ip.is_err() {
             return Err(invalid(
                 "network_allowlist entries are bare host names or IPs",
+            ));
+        }
+        if let Ok(ip) = parsed_ip
+            && net::is_always_blocked_ip(ip)
+        {
+            return Err(invalid(
+                "network_allowlist cannot include link-local or metadata addresses",
             ));
         }
     }

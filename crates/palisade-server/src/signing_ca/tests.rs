@@ -37,7 +37,12 @@ use super::service::{
 use super::trust::{
     OsNativeRuleKind, TrustRuleError, TrustRuleRequest, WARN_BARE_INTERNAL_CA_RULE,
 };
-use super::tsa::{TimestampRequest, TsaConfig, TsaError};
+use super::tsa::{
+    CONTENT_TYPE_TIMESTAMP_QUERY, CONTENT_TYPE_TIMESTAMP_REPLY, DEFAULT_TSA_POLICY_OID,
+    ExternalTsaClient, TimestampRequest, TsaConfig, TsaError, TsaTokenSource,
+    build_rfc3161_timestamp_resp, build_timestamp_req_der, issue_timestamp_token,
+    parse_and_verify_timestamp_resp, parse_timestamp_req_der, verify_external_timestamp_token,
+};
 use crate::mgmt::MgmtState;
 use crate::token::CreateTokenRequest;
 
@@ -1392,13 +1397,55 @@ fn service_enforces_presign_policies_mfa_malware_and_two_person_approval() {
 
     // Self-approval rejected (separation of duties).
     assert!(matches!(
-        svc.approve_signing_job(TENANT, &pending.id, "alice", BASE_TIME + 5010),
+        svc.approve_signing_job_with_mfa(
+            TENANT,
+            &pending.id,
+            "alice",
+            Some(BASE_TIME + 5000),
+            BASE_TIME + 5010
+        ),
         Err(SigningError::ApprovalError(_))
     ));
 
-    // Distinct second approver succeeds.
+    // Release-tier approval without step-up MFA is rejected.
+    assert!(matches!(
+        svc.approve_signing_job(TENANT, &pending.id, "bob", BASE_TIME + 5020),
+        Err(SigningError::MfaStepUpRequired { .. })
+    ));
+
+    // Release-tier approval with stale MFA (> max_mfa_age_secs) is rejected.
+    assert!(matches!(
+        svc.approve_signing_job_with_mfa(
+            TENANT,
+            &pending.id,
+            "bob",
+            Some(BASE_TIME + 1000),
+            BASE_TIME + 5020
+        ),
+        Err(SigningError::MfaStepUpRequired { .. })
+    ));
+
+    // Approval before certificate not_before_secs is rejected.
+    assert!(matches!(
+        svc.approve_signing_job_with_mfa(
+            TENANT,
+            &pending.id,
+            "bob",
+            Some(BASE_TIME - 10),
+            BASE_TIME - 1
+        ),
+        Err(SigningError::PolicyDenied(_))
+    ));
+
+    // Distinct second approver with fresh step-up MFA succeeds.
     let approved = svc
-        .approve_signing_job(TENANT, &pending.id, "bob", BASE_TIME + 5020)
+        .approve_signing_job_with_mfa(
+            TENANT,
+            &pending.id,
+            "bob",
+            Some(BASE_TIME + 5000),
+            BASE_TIME + 5020,
+        )
         .unwrap();
     assert_eq!(approved.status, SigningJobStatus::Signed);
     assert_eq!(approved.approved_by.as_deref(), Some("bob"));
@@ -1702,10 +1749,109 @@ fn issue_bearer(state: &MgmtState, scopes: Vec<&str>) -> String {
 
 #[tokio::test]
 async fn http_signing_ca_end_to_end_lifecycle() {
+    use crate::mgmt::auth::{CSRF_HEADER_NAME, TotpAlgorithm, base32_decode, hotp_code};
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+
     let state = MgmtState::for_tests();
     let admin = issue_bearer(&state, vec!["admin:all"]);
-    let approver = issue_bearer(&state, vec!["policy.approve_change"]);
+    let approver_bearer = issue_bearer(&state, vec!["policy.approve_change"]);
+
+    // Create a human second approver with enrolled & verified TOTP MFA.
+    let approver_user = state
+        .auth
+        .create_user(
+            state.next_id(),
+            state.root_tenant_id.to_string(),
+            "release-approver".to_owned(),
+            "approver@acme.example".to_owned(),
+            "Release Approver".to_owned(),
+            "palisade-release-approver-passphrase-2026",
+            false,
+            false,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: approver_user.id.clone(),
+                role_id: "Super Admin".to_owned(),
+                scope: RoleScope {
+                    tenant_id: state.root_tenant_id.to_string(),
+                    scope_kind: ScopeKind::TenantAndDescendants,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let enrol = state
+        .auth
+        .enrol_totp(
+            state.next_id(),
+            &approver_user.id,
+            "Palisade",
+            "Approver TOTP".to_owned(),
+            TotpAlgorithm::Sha1,
+        )
+        .unwrap();
+    let secret = base32_decode(&enrol.secret_base32).unwrap();
+    let now_u64 = u64::try_from(state.now_secs().max(60)).unwrap();
+    let enrol_code = format!(
+        "{:06}",
+        hotp_code(
+            &secret,
+            (now_u64 / 30).saturating_sub(1),
+            6,
+            TotpAlgorithm::Sha1
+        )
+    );
+    state
+        .auth
+        .verify_totp_enrolment(&approver_user.id, &enrol.factor_id, &enrol_code, now_u64)
+        .unwrap();
+    let login_code = format!(
+        "{:06}",
+        hotp_code(&secret, now_u64 / 30, 6, TotpAlgorithm::Sha1)
+    );
+
     let app = crate::mgmt::routes::router(state);
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "release-approver",
+                        "password": "palisade-release-approver-passphrase-2026",
+                        "totp_code": login_code
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let approver_cookies: Vec<String> = login_resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    let approver_cookie_hdr = approver_cookies.join("; ");
+    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
+    let login_body: Value = serde_json::from_slice(&login_bytes).unwrap();
+    let approver_csrf = login_body["csrf_token"].as_str().unwrap().to_owned();
 
     // 1. Status before creation -> configured=false.
     let (st, body) = send_json(
@@ -1794,11 +1940,23 @@ async fn http_signing_ca_end_to_end_lifecycle() {
     assert_eq!(st, StatusCode::ACCEPTED, "{job_body}");
     let job_id = job_body["id"].as_str().unwrap().to_owned();
 
-    // 5. Distinct second approver approves -> Signed!
+    // 5a. Bearer token without step-up MFA is refused for release-tier approval!
+    let (st, mfa_err_body) = send_json(
+        &app,
+        Request::post(format!("/api/v1/signing/jobs/{job_id}/approve"))
+            .header(header::AUTHORIZATION, &approver_bearer)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{mfa_err_body}");
+
+    // 5b. Distinct human approver with fresh TOTP step-up MFA approves -> Signed!
     let (st, approved_body) = send_json(
         &app,
         Request::post(format!("/api/v1/signing/jobs/{job_id}/approve"))
-            .header(header::AUTHORIZATION, &approver)
+            .header(header::COOKIE, &approver_cookie_hdr)
+            .header(CSRF_HEADER_NAME, &approver_csrf)
             .body(Body::empty())
             .unwrap(),
     )
@@ -1905,4 +2063,1660 @@ async fn http_signing_ca_end_to_end_lifecycle() {
     .await;
     assert_eq!(st, StatusCode::OK, "{crl_body}");
     assert_eq!(crl_body["entries"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn msix_publisher_requires_exact_cn_rdn_equality() {
+    let (svc, _) = setup_hsm_service();
+    let cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Store App".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "apps@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+    let cn = cert.subject_cn.clone();
+    let submit = |pub_str: &str, ts: i64| {
+        svc.submit_signing_job(
+            TENANT,
+            machine_requester("ci-msix", "release-ci", "org/store-app"),
+            SubmitSigningJobRequest {
+                signing_cert_id: cert.id.clone(),
+                format: SigningFormat::Msix,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"PK\x03\x04msix"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    msix_publisher: Some(pub_str.to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: false,
+                external_tsa_url: None,
+            },
+            ts,
+        )
+    };
+
+    // Exact CN= RDN variants (and X.500 2.5.4.3 OID) succeed.
+    assert!(submit(&format!("CN={cn}"), BASE_TIME + 1).is_ok());
+    assert!(submit(&format!("CN={cn}, O=Acme Corp, C=AU"), BASE_TIME + 2).is_ok());
+    assert!(submit(&format!("O=Acme Corp, CN=\"{cn}\""), BASE_TIME + 3).is_ok());
+    assert!(submit(&format!("2.5.4.3={cn}"), BASE_TIME + 4).is_ok());
+    assert!(submit(&cn, BASE_TIME + 5).is_ok());
+
+    // Substring spoofing, O= masquerading, duplicate CN=/2.5.4.3, multi-valued RDNs (`+`),
+    // embedded quotes, and unescaped `=` are DENIED.
+    for bad in [
+        format!("CN=Evil {cn}"),
+        format!("CN={cn} Evil"),
+        format!("O={cn}, CN=Evil Signer"),
+        format!("CN={cn}, CN=Evil Signer"),
+        format!("CN={cn}+OU=Evil"),
+        format!("O=Acme+CN=Attacker, CN={cn}"),
+        format!("2.5.4.3=Evil, CN={cn}"),
+        format!("OID.2.5.4.3=Evil, CN={cn}"),
+        format!("O=\"a\"\"b\", CN={cn}"),
+        format!("O=a=b, CN={cn}"),
+        format!("OU={cn}"),
+    ] {
+        assert!(
+            matches!(
+                submit(&bad, BASE_TIME + 10),
+                Err(SigningError::PolicyDenied(_))
+            ),
+            "expected MSIX publisher '{bad}' to be denied"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_two_person_approval_requires_mfa_even_when_not_release_tier() {
+    use crate::mgmt::auth::{CSRF_HEADER_NAME, TotpAlgorithm, base32_decode, hotp_code};
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+
+    let state = MgmtState::for_tests();
+    let admin = issue_bearer(&state, vec!["admin:all"]);
+    let approver_bearer = issue_bearer(&state, vec!["policy.approve_change"]);
+
+    // Human second approver with TOTP MFA.
+    let approver_user = state
+        .auth
+        .create_user(
+            state.next_id(),
+            state.root_tenant_id.to_string(),
+            "non-release-approver".to_owned(),
+            "approver2@acme.example".to_owned(),
+            "Approver Two".to_owned(),
+            "palisade-non-release-approver-passphrase-2026",
+            false,
+            false,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: approver_user.id.clone(),
+                role_id: "Super Admin".to_owned(),
+                scope: RoleScope {
+                    tenant_id: state.root_tenant_id.to_string(),
+                    scope_kind: ScopeKind::TenantAndDescendants,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let enrol = state
+        .auth
+        .enrol_totp(
+            state.next_id(),
+            &approver_user.id,
+            "Palisade",
+            "Approver TOTP".to_owned(),
+            TotpAlgorithm::Sha1,
+        )
+        .unwrap();
+    let secret = base32_decode(&enrol.secret_base32).unwrap();
+    let now_u64 = u64::try_from(state.now_secs().max(60)).unwrap();
+    let enrol_code = format!(
+        "{:06}",
+        hotp_code(
+            &secret,
+            (now_u64 / 30).saturating_sub(1),
+            6,
+            TotpAlgorithm::Sha1
+        )
+    );
+    state
+        .auth
+        .verify_totp_enrolment(&approver_user.id, &enrol.factor_id, &enrol_code, now_u64)
+        .unwrap();
+    let login_code = format!(
+        "{:06}",
+        hotp_code(&secret, now_u64 / 30, 6, TotpAlgorithm::Sha1)
+    );
+
+    let app = crate::mgmt::routes::router(state);
+
+    let (st, _) = send_json(
+        &app,
+        Request::post("/api/v1/signing/ca")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "organisation": "Acme NonRelease",
+                    "algorithm": "rsa_2048",
+                    "offline_root_passphrase": "acme-nonrelease-passphrase-2026",
+                    "owner": "pki@acme.example"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Issue a cert with require_two_person_approval=true, release_tier=false.
+    let (st, cert_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/certs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "profile": "code_signing",
+                    "product_or_team": "Internal Tool",
+                    "algorithm": "rsa_2048",
+                    "owner": "tools@acme.example",
+                    "signing_policy": {
+                        "release_tier": false,
+                        "require_two_person_approval": true
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cert_body}");
+    let cert_id = cert_body["id"].as_str().unwrap().to_owned();
+
+    let (st, job_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/jobs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "signing_cert_id": cert_id,
+                    "format": "detached_pkcs7",
+                    "input": {
+                        "mode": "full_artefact",
+                        "payload_b64": B64.encode(b"payload")
+                    },
+                    "timestamp": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{job_body}");
+    let job_id = job_body["id"].as_str().unwrap().to_owned();
+
+    // Bearer token without human step-up MFA is refused (403) even though release_tier=false!
+    let (st, err_body) = send_json(
+        &app,
+        Request::post(format!("/api/v1/signing/jobs/{job_id}/approve"))
+            .header(header::AUTHORIZATION, &approver_bearer)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{err_body}");
+
+    // Human approver with fresh TOTP MFA succeeds (200).
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "non-release-approver",
+                        "password": "palisade-non-release-approver-passphrase-2026",
+                        "totp_code": login_code
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let cookies: Vec<String> = login_resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    let cookie_hdr = cookies.join("; ");
+    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
+    let login_body: Value = serde_json::from_slice(&login_bytes).unwrap();
+    let csrf = login_body["csrf_token"].as_str().unwrap().to_owned();
+
+    let (st, ok_body) = send_json(
+        &app,
+        Request::post(format!("/api/v1/signing/jobs/{job_id}/approve"))
+            .header(header::COOKIE, &cookie_hdr)
+            .header(CSRF_HEADER_NAME, &csrf)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_body}");
+    assert_eq!(ok_body["status"], "signed");
+}
+
+#[tokio::test]
+async fn service_account_cannot_spoof_workload_repository_or_pipeline_from_metadata() {
+    use crate::api_auth::{CredentialBinding, NewApiClient};
+    use crate::mgmt::rbac::ScopeKind;
+
+    // 1. Direct service test: MachineWorkload ignores spoofed req.metadata.repository
+    //    and req.metadata.pipeline_name.
+    let (svc, _) = setup_hsm_service();
+    let repo_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Repo Bound".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy {
+                    allowed_repositories: vec!["org/trusted".to_owned()],
+                    expected_pipelines: vec!["release-ci".to_owned()],
+                    ..CertSigningPolicy::default()
+                },
+                owner: "sec@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+
+    // MachineWorkload bound to evil/repo trying to spoof metadata.repository = org/trusted -> Denied.
+    let spoof_repo = svc.submit_signing_job(
+        TENANT,
+        machine_requester("runner-rogue", "rogue-ci", "evil/repo"),
+        SubmitSigningJobRequest {
+            signing_cert_id: repo_cert.id.clone(),
+            format: SigningFormat::DetachedPkcs7,
+            input: SigningInput::FullArtefact {
+                payload_b64: B64.encode(b"payload"),
+                declared_size_bytes: None,
+            },
+            digest_algorithm: None,
+            metadata: BuildMetadata {
+                repository: Some("org/trusted".to_owned()),
+                pipeline_name: Some("release-ci".to_owned()),
+                ..BuildMetadata::default()
+            },
+            signed_metadata: SignedMetadataAttributes::default(),
+            timestamp: false,
+            external_tsa_url: None,
+        },
+        BASE_TIME + 5,
+    );
+    assert!(matches!(spoof_repo, Err(SigningError::PolicyDenied(_))));
+
+    // MachineWorkload bound to org/trusted but running in rogue-ci trying to spoof
+    // metadata.pipeline_name = release-ci -> still flags OffPipeline anomaly!
+    let spoof_pipe = svc
+        .submit_signing_job(
+            TENANT,
+            machine_requester("runner-1", "rogue-ci", "org/trusted"),
+            SubmitSigningJobRequest {
+                signing_cert_id: repo_cert.id,
+                format: SigningFormat::DetachedPkcs7,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"payload"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    pipeline_name: Some("release-ci".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: false,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 6,
+        )
+        .unwrap();
+    assert!(
+        spoof_pipe
+            .anomalies
+            .iter()
+            .any(|a| a.kind == SigningAnomalyKind::OffPipeline),
+        "expected OffPipeline anomaly despite spoofed metadata.pipeline_name"
+    );
+
+    // 2. HTTP route test: an API client (ServiceAccount) cannot bypass allowed_repositories
+    //    or suppress OffPipeline via untrusted req.metadata.
+    let state = MgmtState::for_tests();
+    let tenant_id = state.root_tenant_id.to_string();
+    let admin = issue_bearer(&state, vec!["admin:all"]);
+    let (_, svc_secret, _) = state
+        .api_auth
+        .create_client(
+            &tenant_id,
+            true,
+            NewApiClient {
+                name: "arbitrary-svc-account".to_owned(),
+                description: "service account without OIDC repo claim".to_owned(),
+                owner_user_id: Some("admin".to_owned()),
+                contact: "sec@acme.example".to_owned(),
+                aup_accepted: true,
+                bindings: vec![CredentialBinding {
+                    tenant_id: tenant_id.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    role: None,
+                    scopes: vec!["policy.edit_draft".to_owned()],
+                }],
+                expires_in_days: Some(30),
+                inactivity_expiry_days: Some(0),
+                allowed_cidrs: vec![],
+                cert_thumbprint: None,
+                token_ttl_secs: None,
+            },
+            "admin",
+            state.now_secs(),
+        )
+        .unwrap();
+    let svc_bearer = format!("Bearer {}", svc_secret.expose());
+    let app = crate::mgmt::routes::router(state);
+
+    // Create CA + two certs: one with allowed_repositories, one with expected_pipelines.
+    let (st, _) = send_json(
+        &app,
+        Request::post("/api/v1/signing/ca")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "organisation": "Acme Spoof Test",
+                    "algorithm": "rsa_2048",
+                    "offline_root_passphrase": "acme-spoof-root-passphrase-2026",
+                    "owner": "pki@acme.example"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, repo_cert_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/certs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "profile": "code_signing",
+                    "product_or_team": "Repo Policy App",
+                    "algorithm": "rsa_2048",
+                    "owner": "sec@acme.example",
+                    "signing_policy": {
+                        "allowed_repositories": ["org/allowed-repo"]
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{repo_cert_body}");
+    let repo_cert_id = repo_cert_body["id"].as_str().unwrap().to_owned();
+
+    let (st, pipe_cert_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/certs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "profile": "code_signing",
+                    "product_or_team": "Pipeline Policy App",
+                    "algorithm": "rsa_2048",
+                    "owner": "sec@acme.example",
+                    "signing_policy": {
+                        "expected_pipelines": ["release-ci"]
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pipe_cert_body}");
+    let pipe_cert_id = pipe_cert_body["id"].as_str().unwrap().to_owned();
+
+    // ServiceAccount trying to spoof metadata.repository -> 403 Forbidden.
+    let (st, denied_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/jobs")
+            .header(header::AUTHORIZATION, &svc_bearer)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "signing_cert_id": repo_cert_id,
+                    "format": "detached_pkcs7",
+                    "input": {
+                        "mode": "full_artefact",
+                        "payload_b64": B64.encode(b"payload")
+                    },
+                    "metadata": {
+                        "repository": "org/allowed-repo",
+                        "pipeline_name": "release-ci"
+                    },
+                    "timestamp": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied_body}");
+
+    // ServiceAccount trying to suppress OffPipeline via metadata.pipeline_name -> OffPipeline still recorded.
+    let (st, pipe_job_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/jobs")
+            .header(header::AUTHORIZATION, &svc_bearer)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "signing_cert_id": pipe_cert_id,
+                    "format": "detached_pkcs7",
+                    "input": {
+                        "mode": "full_artefact",
+                        "payload_b64": B64.encode(b"payload")
+                    },
+                    "metadata": {
+                        "pipeline_name": "release-ci"
+                    },
+                    "timestamp": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pipe_job_body}");
+    let anomalies = pipe_job_body["anomalies"].as_array().unwrap();
+    assert!(
+        anomalies.iter().any(|a| a["kind"] == "off_pipeline"),
+        "expected off_pipeline anomaly, got {anomalies:?}"
+    );
+}
+
+// ============================================================================
+// 8. SSRF-guarded external RFC 3161 TSA client tests
+// ============================================================================
+
+#[test]
+fn tsa_req_and_resp_roundtrip_verifies_cms_signature_and_fields() {
+    let (svc, created) = setup_hsm_service();
+    let tsa_cert = created.tsa_cert.as_ref().unwrap();
+    let imprint = vec![0xab; 32];
+    let imprint_hex = "ab".repeat(32);
+    let nonce = 0x0123_4567_89ab_cdef;
+
+    let tsq = build_timestamp_req_der(DigestAlgorithm::Sha256, &imprint, nonce).unwrap();
+    let (parsed_alg, parsed_imprint, parsed_nonce) = parse_timestamp_req_der(&tsq).unwrap();
+    assert_eq!(parsed_alg, DigestAlgorithm::Sha256);
+    assert_eq!(parsed_imprint, imprint);
+    assert_eq!(parsed_nonce, Some(nonce));
+
+    // PKIStatus::granted (0) and grantedWithMods (1) must both verify.
+    for status in [0u8, 1u8] {
+        let tsr = build_rfc3161_timestamp_resp(
+            tsa_cert,
+            svc.keystore(),
+            status,
+            DEFAULT_TSA_POLICY_OID,
+            DigestAlgorithm::Sha256,
+            &imprint,
+            777,
+            BASE_TIME + 100,
+            Some(nonce),
+            true,
+        )
+        .unwrap();
+
+        let tok = parse_and_verify_timestamp_resp(
+            &tsr,
+            "https://tsa.example.org/rfc3161",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        )
+        .unwrap();
+        assert_eq!(tok.source, TsaTokenSource::External);
+        assert_eq!(
+            tok.external_tsa_url.as_deref(),
+            Some("https://tsa.example.org/rfc3161")
+        );
+        assert_eq!(tok.nonce, Some(nonce));
+        assert_eq!(tok.serial_number, 777);
+        assert_eq!(tok.gen_time_secs, BASE_TIME + 100);
+        assert_eq!(tok.tsa_subject_cn, tsa_cert.subject_cn);
+        assert!(tok.timestamp_token_der_b64.is_some());
+        assert!(tok.fallback_reason.is_none());
+
+        verify_external_timestamp_token(&tok, &imprint_hex, DigestAlgorithm::Sha256, Some(nonce))
+            .unwrap();
+
+        // Tampering with signature in the token fails external verification.
+        let mut tampered = tok.clone();
+        tampered.signature[0] ^= 0xff;
+        assert!(matches!(
+            verify_external_timestamp_token(
+                &tampered,
+                &imprint_hex,
+                DigestAlgorithm::Sha256,
+                Some(nonce),
+            ),
+            Err(TsaError::VerificationFailed(_))
+        ));
+    }
+}
+
+#[test]
+fn tsa_resp_rejects_mismatched_nonce_digest_alg_pki_status_and_missing_eku() {
+    let (svc, created) = setup_hsm_service();
+    let tsa_cert = created.tsa_cert.as_ref().unwrap();
+    let imprint = vec![0x42; 32];
+    let other_imprint = vec![0x99; 32];
+    let nonce = 12345;
+
+    // 1. Mismatched nonce
+    let bad_nonce_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        1,
+        BASE_TIME + 10,
+        Some(nonce + 1),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &bad_nonce_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 2. Missing nonce
+    let missing_nonce_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        2,
+        BASE_TIME + 10,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &missing_nonce_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 3. Mismatched digest
+    let bad_digest_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &other_imprint,
+        3,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &bad_digest_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 4. Mismatched hash algorithm (SHA-384 response for SHA-256 request)
+    let sha384_imprint = vec![0x42; 48];
+    let wrong_alg_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha384,
+        &sha384_imprint,
+        4,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &wrong_alg_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 5. PKIStatus::rejection (2)
+    let rejected_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        2,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        5,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &rejected_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::ExternalTsaFailed(_))
+    ));
+
+    // 6. Embedded cert lacking id-kp-timeStamping EKU (using a code-signing cert)
+    let code_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "NotATsa".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "sec@acme.example".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME + 5,
+        )
+        .unwrap();
+    let bad_eku_tsr = build_rfc3161_timestamp_resp(
+        &code_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        6,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &bad_eku_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 7. Trailing DER bytes rejected
+    let mut with_trailing = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        7,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    with_trailing.push(0x00);
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &with_trailing,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 8. Omitted signer certificate (embed_cert = false) must fail closed
+    let omitted_cert_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        8,
+        BASE_TIME + 10,
+        Some(nonce),
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &omitted_cert_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(m)) if m.contains("omitted signer certificate")
+    ));
+}
+
+#[tokio::test]
+async fn tsa_external_ssrf_blocks_private_loopback_metadata_and_dns_rebinding() {
+    use crate::notify::egress::tests::StaticResolver;
+
+    let resolver = Arc::new(StaticResolver::with(&[
+        ("rebind-meta.example.org", "169.254.169.254"),
+        ("rebind-loopback.example.org", "127.0.0.1"),
+        ("rebind-rfc1918.example.org", "10.20.30.40"),
+        ("rebind-mixed.example.org", "93.184.216.34"),
+        ("rebind-mixed.example.org", "192.168.1.5"),
+    ]));
+    let client = ExternalTsaClient::new().with_resolver(resolver);
+    let req = TimestampRequest {
+        message_imprint_hex: "aa".repeat(32),
+        hash_algorithm: DigestAlgorithm::Sha256,
+        nonce: Some(42),
+        external_tsa_url: None,
+    };
+
+    for blocked_url in [
+        "https://127.0.0.1/ts",
+        "https://[::1]/ts",
+        "https://10.0.0.5/ts",
+        "https://172.16.0.1/ts",
+        "https://192.168.1.1/ts",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[fd00:ec2::254]/ts",
+        "https://[::ffff:127.0.0.1]/ts",
+        "https://localhost/ts",
+        "https://tsa.local/ts",
+        "https://tsa.internal/ts",
+        "https://rebind-meta.example.org/ts",
+        "https://rebind-loopback.example.org/ts",
+        "https://rebind-rfc1918.example.org/ts",
+        "https://rebind-mixed.example.org/ts",
+    ] {
+        let err = client
+            .request_timestamp(blocked_url, &req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TsaError::SsrfBlocked(_)),
+            "expected SsrfBlocked for {blocked_url}, got {err:?}"
+        );
+    }
+
+    // Plain HTTP is refused as InvalidExternalUrl.
+    assert!(matches!(
+        client
+            .request_timestamp("http://tsa.example.org/ts", &req)
+            .await,
+        Err(TsaError::InvalidExternalUrl(_))
+    ));
+
+    // Even when fallback_to_internal is enabled, SSRF blocks MUST fail closed (no fallback).
+    let (base_svc, _) = setup_hsm_service();
+    let rebind_resolver = Arc::new(StaticResolver::with(&[(
+        "tsa.example.org",
+        "169.254.169.254",
+    )]));
+    let svc =
+        base_svc.with_external_tsa_client(ExternalTsaClient::new().with_resolver(rebind_resolver));
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url: "https://tsa.example.org/rfc3161".to_owned(),
+            fallback_to_internal: true,
+        },
+    )
+    .unwrap();
+    let err = svc
+        .issue_timestamp_async(TENANT, &req, BASE_TIME + 20)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TsaError::SsrfBlocked(_)),
+        "expected SSRF fail-closed without fallback, got {err:?}"
+    );
+}
+
+async fn spawn_loopback_http_tsa<F, Fut>(handler: F) -> std::net::SocketAddr
+where
+    F: Fn(hyper::Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = hyper::Response<http_body_util::Full<hyper::body::Bytes>>>
+        + Send
+        + 'static,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req| {
+                    let h = Arc::clone(&h);
+                    async move { Ok::<_, std::convert::Infallible>(h(req).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn tsa_external_loopback_tls_roundtrip_and_signing_job() {
+    use std::str::FromStr as _;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use palisade_proto::events::{DnsName, Timestamp};
+    use rustls::ServerConfig;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::TlsAcceptor;
+
+    use crate::notify::channels::tls_client_config;
+    use crate::notify::egress::tests::StaticResolver;
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    // Issue an ephemeral TLS server cert valid right now for `tsa.example.test`.
+    let now_ts = jiff::Timestamp::now();
+    let now_secs = now_ts.as_second();
+    let proto_now = Timestamp::from_unix_micros(now_secs * 1_000_000).unwrap();
+    let names = [DnsName::from_str("tsa.example.test").unwrap()];
+    let pki = crate::enrol::Authority::generate(proto_now, &names).unwrap();
+    let chain: Vec<CertificateDer<'static>> = pki
+        .server_chain
+        .iter()
+        .map(|d| CertificateDer::from(d.clone()))
+        .collect();
+    let root_der = CertificateDer::from(pki.authority.root_der().to_vec());
+    let server_tls = ServerConfig::builder_with_provider(Arc::new(crate::tls::provider(
+        crate::config::CryptoProfile::Default,
+    )))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        chain,
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.server_key.expose().to_vec())),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+
+    // Create a separate TSA signing CA valid at `now_secs` to back the mock external TSA server.
+    let external_tsa_svc = SigningCaService::for_tests();
+    let ext_created = external_tsa_svc
+        .create_managed_ca(
+            "ext-tsa",
+            CreateManagedCaRequest {
+                organisation: "External RFC 3161 TSA".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: Some(DigestAlgorithm::Sha256),
+                root_validity_days: Some(365),
+                issuing_validity_days: Some(180),
+                offline_root_passphrase: "ext-tsa-passphrase-123".to_owned(),
+                owner: "tsa-ops@example.org".to_owned(),
+                review_date: None,
+                issue_tsa_cert: true,
+            },
+            now_secs - 60,
+        )
+        .unwrap();
+    let ext_tsa_cert = Arc::new(ext_created.tsa_cert.unwrap());
+    let ext_tsa_cn = ext_tsa_cert.subject_cn.clone();
+    let ext_tsa_ks = Arc::clone(external_tsa_svc.keystore());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_ct = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_ct_srv = Arc::clone(&seen_ct);
+
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let cert = Arc::clone(&ext_tsa_cert);
+            let ks = Arc::clone(&ext_tsa_ks);
+            let seen = Arc::clone(&seen_ct_srv);
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let cert = Arc::clone(&cert);
+                        let ks = Arc::clone(&ks);
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let ct = req
+                                .headers()
+                                .get(hyper::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            seen.lock().unwrap().push(ct);
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let (alg, imprint, nonce) = parse_timestamp_req_der(&body).unwrap();
+                            assert!(
+                                nonce.is_some_and(|n| n != 0),
+                                "client must send a fresh non-zero CSPRNG nonce"
+                            );
+                            let resp_der = build_rfc3161_timestamp_resp(
+                                &cert,
+                                &ks,
+                                0,
+                                DEFAULT_TSA_POLICY_OID,
+                                alg,
+                                &imprint,
+                                9001,
+                                now_secs,
+                                nonce,
+                                true,
+                            )
+                            .unwrap();
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header(
+                                        hyper::header::CONTENT_TYPE,
+                                        CONTENT_TYPE_TIMESTAMP_REPLY,
+                                    )
+                                    .body(Full::new(Bytes::from(resp_der)))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls_stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let client_tls = tls_client_config(false, &[root_der]).unwrap();
+    let tsa_client = ExternalTsaClient::new()
+        .with_ssrf_policy(SsrfPolicy {
+            allow_hosts: vec!["tsa.example.test".to_owned()],
+            allow_cidrs: Vec::new(),
+        })
+        .with_resolver(Arc::new(StaticResolver::with(&[(
+            "tsa.example.test",
+            "127.0.0.1",
+        )])))
+        .with_tls_config(client_tls);
+
+    let tsa_url = format!("https://tsa.example.test:{}/rfc3161", addr.port());
+
+    let svc = SigningCaService::for_tests().with_external_tsa_client(tsa_client);
+    svc.create_managed_ca(
+        TENANT,
+        CreateManagedCaRequest {
+            organisation: "Acme Corp".to_owned(),
+            algorithm: SigningKeyAlgorithm::Rsa2048,
+            digest_algorithm: Some(DigestAlgorithm::Sha256),
+            root_validity_days: Some(365),
+            issuing_validity_days: Some(180),
+            offline_root_passphrase: "acme-root-passphrase-123".to_owned(),
+            owner: "sec@acme.example".to_owned(),
+            review_date: None,
+            issue_tsa_cert: true,
+        },
+        now_secs - 60,
+    )
+    .unwrap();
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url: tsa_url.clone(),
+            fallback_to_internal: false,
+        },
+    )
+    .unwrap();
+
+    // 1. Direct async timestamp request over real loopback TLS
+    let imprint = "cd".repeat(32);
+    let token = svc
+        .issue_timestamp_async(
+            TENANT,
+            &TimestampRequest {
+                message_imprint_hex: imprint.clone(),
+                hash_algorithm: DigestAlgorithm::Sha256,
+                nonce: None,
+                external_tsa_url: None,
+            },
+            now_secs,
+        )
+        .await
+        .unwrap();
+    assert_eq!(token.source, TsaTokenSource::External);
+    assert_eq!(token.external_tsa_url.as_deref(), Some(tsa_url.as_str()));
+    assert_eq!(token.tsa_subject_cn, ext_tsa_cn);
+    assert!(token.nonce.is_some_and(|n| n != 0));
+    assert!(token.timestamp_token_der_b64.is_some());
+    svc.verify_timestamp(
+        TENANT,
+        &token,
+        &imprint,
+        DigestAlgorithm::Sha256,
+        token.nonce,
+    )
+    .unwrap();
+
+    // 2. End-to-end async signing job timestamped by the real loopback TLS TSA
+    let leaf = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "TlsTsaApp".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "eng@acme.example".to_owned(),
+                review_date: None,
+            },
+            now_secs - 10,
+        )
+        .unwrap();
+    let job = svc
+        .submit_signing_job_async(
+            TENANT,
+            machine_requester("ci-1", "release-ci", "acme/app"),
+            SubmitSigningJobRequest {
+                signing_cert_id: leaf.id,
+                format: SigningFormat::DetachedPkcs7,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"signed-binary-payload"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: Some(DigestAlgorithm::Sha256),
+                timestamp: true,
+                external_tsa_url: None,
+                metadata: BuildMetadata::default(),
+                signed_metadata: SignedMetadataAttributes::default(),
+            },
+            now_secs,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.status, SigningJobStatus::Signed);
+    let job_ts = job.output.unwrap().timestamp_token.unwrap();
+    assert_eq!(job_ts.source, TsaTokenSource::External);
+    assert_eq!(job_ts.external_tsa_url.as_deref(), Some(tsa_url.as_str()));
+    assert!(job_ts.timestamp_token_der_b64.is_some());
+    svc.verify_timestamp(
+        TENANT,
+        &job_ts,
+        &job_ts.message_imprint_hex,
+        DigestAlgorithm::Sha256,
+        job_ts.nonce,
+    )
+    .unwrap();
+
+    // Both requests must have used `application/timestamp-query`.
+    let cts = seen_ct.lock().unwrap().clone();
+    assert_eq!(cts.len(), 2);
+    assert!(cts.iter().all(|ct| ct == CONTENT_TYPE_TIMESTAMP_QUERY));
+}
+
+#[tokio::test]
+async fn tsa_external_loopback_rejects_5xx_redirect_wrong_ct_oversized_timeout_and_bad_nonce() {
+    use std::time::Duration;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    let (svc, created) = setup_hsm_service();
+    let tsa_cert = Arc::new(created.tsa_cert.unwrap());
+    let ks = Arc::clone(svc.keystore());
+
+    let loopback_client = || {
+        ExternalTsaClient::new()
+            .with_ssrf_policy(SsrfPolicy {
+                allow_cidrs: vec!["127.0.0.1/32".to_owned()],
+                allow_hosts: Vec::new(),
+            })
+            .with_allow_http_for_tests(true)
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
+    };
+
+    let req = TimestampRequest {
+        message_imprint_hex: "ef".repeat(32),
+        hash_algorithm: DigestAlgorithm::Sha256,
+        nonce: Some(8888),
+        external_tsa_url: None,
+    };
+
+    // 1. HTTP 503
+    let addr_503 = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(503)
+            .body(Full::new(Bytes::from_static(b"unavailable")))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .request_timestamp(&format!("http://{addr_503}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("503")
+    ));
+
+    // 2. HTTP 302 redirect (must be refused, never followed)
+    let addr_302 = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(302)
+            .header(hyper::header::LOCATION, "https://169.254.169.254/latest")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .request_timestamp(&format!("http://{addr_302}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("redirect")
+    ));
+
+    // 3. Wrong Content-Type
+    let addr_ct = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(200)
+            .header(hyper::header::CONTENT_TYPE, "text/html")
+            .body(Full::new(Bytes::from_static(b"<html>nope</html>")))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .request_timestamp(&format!("http://{addr_ct}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("Content-Type")
+    ));
+
+    // 4a. Oversized response body (> configured cap, with Content-Length)
+    let addr_big = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(200)
+            .header(hyper::header::CONTENT_TYPE, CONTENT_TYPE_TIMESTAMP_REPLY)
+            .body(Full::new(Bytes::from(vec![0x30u8; 4096])))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .with_max_response_bytes(1024)
+            .request_timestamp(&format!("http://{addr_big}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("limit")
+    ));
+
+    // 4b. Oversized chunked response body (no Content-Length header -> Limited enforces cap)
+    let chunked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        if let Ok((mut s, _)) = chunked_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let chunk = vec![b'A'; 2048];
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE_TIMESTAMP_REPLY}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                chunk.len()
+            );
+            let _ = s.write_all(header.as_bytes()).await;
+            let _ = s.write_all(&chunk).await;
+            let _ = s.write_all(b"\r\n0\r\n\r\n").await;
+        }
+    });
+    assert!(matches!(
+        loopback_client()
+            .with_max_response_bytes(1024)
+            .request_timestamp(&format!("http://{chunked_addr}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("limit")
+    ));
+
+    // 5. Timeout
+    let addr_slow = spawn_loopback_http_tsa(|_req| async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        hyper::Response::builder()
+            .status(200)
+            .header(hyper::header::CONTENT_TYPE, CONTENT_TYPE_TIMESTAMP_REPLY)
+            .body(Full::new(Bytes::from_static(b"late")))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .with_timeouts(Duration::from_millis(80), Duration::from_millis(80))
+            .request_timestamp(&format!("http://{addr_slow}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("timed out")
+    ));
+
+    // 6. Mismatched nonce from live loopback TSA
+    let cert_bad_nonce = Arc::clone(&tsa_cert);
+    let ks_bad_nonce = Arc::clone(&ks);
+    let addr_bad_nonce = spawn_loopback_http_tsa(move |req| {
+        let cert = Arc::clone(&cert_bad_nonce);
+        let ks = Arc::clone(&ks_bad_nonce);
+        async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let (alg, imprint, nonce) = parse_timestamp_req_der(&body).unwrap();
+            let resp_der = build_rfc3161_timestamp_resp(
+                &cert,
+                &ks,
+                0,
+                DEFAULT_TSA_POLICY_OID,
+                alg,
+                &imprint,
+                10,
+                BASE_TIME + 50,
+                nonce.map(|n| n.wrapping_add(1)),
+                true,
+            )
+            .unwrap();
+            hyper::Response::builder()
+                .status(200)
+                .header(hyper::header::CONTENT_TYPE, CONTENT_TYPE_TIMESTAMP_REPLY)
+                .body(Full::new(Bytes::from(resp_der)))
+                .unwrap()
+        }
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .request_timestamp(&format!("http://{addr_bad_nonce}/ts"), &req)
+            .await,
+        Err(TsaError::VerificationFailed(_))
+    ));
+}
+
+#[tokio::test]
+async fn tsa_external_fallback_semantics_and_no_silent_forging() {
+    use std::time::Duration;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    let addr_500 = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(500)
+            .body(Full::new(Bytes::from_static(b"internal error")))
+            .unwrap()
+    })
+    .await;
+    let url = format!("http://{addr_500}/ts");
+
+    let client = ExternalTsaClient::new()
+        .with_ssrf_policy(SsrfPolicy {
+            allow_cidrs: vec!["127.0.0.1/32".to_owned()],
+            allow_hosts: Vec::new(),
+        })
+        .with_allow_http_for_tests(true)
+        .with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+
+    let (base_svc, created) = setup_hsm_service();
+    let tsa_cert = created.tsa_cert.unwrap();
+    let svc = base_svc.with_external_tsa_client(client);
+
+    let req = TimestampRequest {
+        message_imprint_hex: "11".repeat(32),
+        hash_algorithm: DigestAlgorithm::Sha256,
+        nonce: Some(31415),
+        external_tsa_url: None,
+    };
+
+    // Low-level internal signer refuses external_tsa_url (never silently forges).
+    let mut req_with_url = req.clone();
+    req_with_url.external_tsa_url = Some("https://tsa.example.org/ts".to_owned());
+    assert!(matches!(
+        issue_timestamp_token(&tsa_cert, svc.keystore(), &req_with_url, 1, BASE_TIME + 50),
+        Err(TsaError::ExternalTsaFailed(_))
+    ));
+
+    // 1. fallback_to_internal = false: fails cleanly on both async and sync paths.
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url: url.clone(),
+            fallback_to_internal: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        svc.issue_timestamp_async(TENANT, &req, BASE_TIME + 50)
+            .await,
+        Err(TsaError::ExternalTsaFailed(_))
+    ));
+    assert!(matches!(
+        svc.issue_timestamp(TENANT, &req, BASE_TIME + 50),
+        Err(TsaError::ExternalTsaFailed(_))
+    ));
+
+    // 2. fallback_to_internal = true: falls back with explicit InternalFallback provenance
+    //    and external_tsa_url == None (never claims the external URL signed it).
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url,
+            fallback_to_internal: true,
+        },
+    )
+    .unwrap();
+    let fallback_tok = svc
+        .issue_timestamp_async(TENANT, &req, BASE_TIME + 50)
+        .await
+        .unwrap();
+    assert_eq!(fallback_tok.source, TsaTokenSource::InternalFallback);
+    assert!(fallback_tok.external_tsa_url.is_none());
+    assert!(
+        fallback_tok
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("500")),
+        "expected fallback_reason mentioning HTTP 500, got {:?}",
+        fallback_tok.fallback_reason
+    );
+    svc.verify_timestamp(
+        TENANT,
+        &fallback_tok,
+        &req.message_imprint_hex,
+        DigestAlgorithm::Sha256,
+        req.nonce,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn http_tsa_timestamp_route_blocks_ssrf_external_url() {
+    let state = MgmtState::for_tests();
+    let admin = issue_bearer(&state, vec!["admin:all"]);
+    let app = crate::mgmt::routes::router(state);
+
+    let (st, body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/tsa/timestamp")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "message_imprint_hex": "aa".repeat(32),
+                    "hash_algorithm": "sha256",
+                    "external_tsa_url": "https://169.254.169.254/latest/meta-data/"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+#[tokio::test]
+async fn tsa_external_slow_dns_and_mid_flight_cert_revocation_are_handled() {
+    use std::net::IpAddr;
+    use std::time::Duration;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+
+    use crate::notify::BoxFuture;
+    use crate::notify::egress::Resolver;
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    // 1. Slow DNS resolver must be bounded by `total_timeout`.
+    struct SlowResolver;
+    impl Resolver for SlowResolver {
+        fn lookup<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, std::io::Result<Vec<IpAddr>>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            })
+        }
+    }
+
+    let dns_client = ExternalTsaClient::new()
+        .with_resolver(Arc::new(SlowResolver))
+        .with_timeouts(Duration::from_millis(80), Duration::from_millis(80));
+    let ts_req = TimestampRequest {
+        message_imprint_hex: "aa".repeat(32),
+        hash_algorithm: DigestAlgorithm::Sha256,
+        nonce: Some(7),
+        external_tsa_url: None,
+    };
+    assert!(matches!(
+        dns_client
+            .request_timestamp("https://slow-dns.example.org/ts", &ts_req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("timed out")
+    ));
+
+    // 2. Certificate revoked while `submit_signing_job_async` awaits external TSA must fail closed in Phase 3.
+    let (base_svc, created) = setup_hsm_service();
+    let tsa_cert = Arc::new(created.tsa_cert.unwrap());
+    let ks = Arc::clone(base_svc.keystore());
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+    let addr = spawn_loopback_http_tsa(move |req| {
+        let cert = Arc::clone(&tsa_cert);
+        let ks = Arc::clone(&ks);
+        let entered_tx = Arc::clone(&entered_tx);
+        let release_rx = Arc::clone(&release_rx);
+        async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let (alg, imprint, nonce) = parse_timestamp_req_der(&body).unwrap();
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().await.take() {
+                let _ = rx.await;
+            }
+            let resp_der = build_rfc3161_timestamp_resp(
+                &cert,
+                &ks,
+                0,
+                DEFAULT_TSA_POLICY_OID,
+                alg,
+                &imprint,
+                42,
+                BASE_TIME + 50,
+                nonce,
+                true,
+            )
+            .unwrap();
+            hyper::Response::builder()
+                .status(200)
+                .header(hyper::header::CONTENT_TYPE, CONTENT_TYPE_TIMESTAMP_REPLY)
+                .body(Full::new(Bytes::from(resp_der)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let svc = Arc::new(
+        base_svc.with_external_tsa_client(
+            ExternalTsaClient::new()
+                .with_ssrf_policy(SsrfPolicy {
+                    allow_cidrs: vec!["127.0.0.1/32".to_owned()],
+                    allow_hosts: Vec::new(),
+                })
+                .with_allow_http_for_tests(true),
+        ),
+    );
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url: format!("http://{addr}/ts"),
+            fallback_to_internal: false,
+        },
+    )
+    .unwrap();
+
+    let leaf = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "ToctouApp".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "eng@acme.example".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME + 5,
+        )
+        .unwrap();
+    let leaf_id = leaf.id.clone();
+    let svc_task = Arc::clone(&svc);
+    let submit_handle = tokio::spawn(async move {
+        svc_task
+            .submit_signing_job_async(
+                TENANT,
+                machine_requester("ci-toctou", "release-ci", "acme/app"),
+                SubmitSigningJobRequest {
+                    signing_cert_id: leaf_id,
+                    format: SigningFormat::DetachedPkcs7,
+                    input: SigningInput::FullArtefact {
+                        payload_b64: B64.encode(b"payload"),
+                        declared_size_bytes: None,
+                    },
+                    digest_algorithm: Some(DigestAlgorithm::Sha256),
+                    timestamp: true,
+                    external_tsa_url: None,
+                    metadata: BuildMetadata::default(),
+                    signed_metadata: SignedMetadataAttributes::default(),
+                },
+                BASE_TIME + 50,
+            )
+            .await
+    });
+
+    // Wait until the request is actively awaiting the external TSA, then revoke the cert.
+    entered_rx.await.unwrap();
+    svc.revoke_certificate(
+        TENANT,
+        &leaf.id,
+        RevocationReason::KeyCompromise,
+        None,
+        BASE_TIME + 45,
+    )
+    .unwrap();
+    let _ = release_tx.send(());
+
+    let res = submit_handle.await.unwrap();
+    assert!(
+        matches!(res, Err(SigningError::PolicyDenied(_))),
+        "expected PolicyDenied when cert is revoked mid-flight, got {res:?}"
+    );
 }

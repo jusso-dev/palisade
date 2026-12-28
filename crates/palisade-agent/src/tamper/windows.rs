@@ -27,8 +27,8 @@ fn now() -> Timestamp {
     })
 }
 
-fn data_dir() -> Option<PathBuf> {
-    crate::comms::data_dir(|k| std::env::var(k).ok()).ok()
+fn data_dir() -> Result<PathBuf, String> {
+    crate::comms::data_dir(|k| std::env::var(k).ok())
 }
 
 /// Installed updater entry point for a journal- and package-bound recovery
@@ -64,12 +64,22 @@ pub type ServiceGuard = (
 /// enrolled. `None` (with the reason logged) means tamper protection is off:
 /// there is no trust set to verify an unlock token against.
 ///
-/// An identity that exists but cannot be read is not "not enrolled": the
-/// guard is built locked anyway, with no initial floor, so `STOP` stays
-/// closed (fail closed); a token cannot be verified until the identity is
-/// repaired.
+/// An identity that exists but cannot be read, or a data directory that cannot
+/// be resolved, is not "not enrolled": the guard is built locked anyway so
+/// `STOP` stays closed (fail closed); a token cannot be verified until the
+/// identity and store configuration are repaired.
 pub fn service_guard() -> Option<ServiceGuard> {
-    let dir = data_dir()?;
+    let dir = match data_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "cannot resolve the agent data directory; stop stays locked"
+            );
+            let locked: Arc<dyn TamperGuard> = Arc::new(super::Locked::default());
+            return Some((locked, None, None));
+        }
+    };
     let initial_floor = match enrolled_device(&dir, Box::new(Dpapi), now()) {
         Ok(None) => {
             tracing::info!("not enrolled: tamper protection is off until enrolment");
@@ -328,9 +338,12 @@ impl TamperWatcher for WindowsTamperWatcher {
 
 /// `--unlock-stop=<token>` / `--unlock-uninstall=<token>`.
 pub fn run_unlock(op: Operation, token: &TokenText) -> ExitCode {
-    let Some(dir) = data_dir() else {
-        eprintln!("palisade-agent: cannot find the data folder (ProgramData)");
-        return ExitCode::FAILURE;
+    let dir = match data_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("palisade-agent: cannot find the data folder: {e}");
+            return ExitCode::FAILURE;
+        }
     };
     let store = match StateStore::in_dir(&dir, Box::new(Dpapi)) {
         Ok(store) => store,

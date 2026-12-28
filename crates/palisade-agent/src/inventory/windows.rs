@@ -10,8 +10,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::fs::File;
+use std::fs::OpenOptions;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use palisade_core::platform::Clock as _;
@@ -25,7 +25,14 @@ use palisade_fileid::identity::{
 };
 use palisade_fileid::win::file::list_streams;
 use palisade_fileid::win::journal::JournalVolume;
-use palisade_fileid::win::links::{final_path_of, open_link_itself, read_meta};
+use palisade_fileid::win::links::{
+    MAX_SNIFFED_STREAMS, final_path_of, open_link_itself, read_meta,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SECURITY_ANONYMOUS,
+    SECURITY_SQOS_PRESENT,
+};
 
 use super::ResolvedIdentityEnv;
 use super::changes_from_journal;
@@ -371,7 +378,7 @@ impl Identifier for FileidIdentifier {
         self.identity(key, Some(budget))
     }
 
-    fn enumerate_streams(&mut self, key: EntryKey, path: &str) -> Vec<StreamSummary> {
+    fn enumerate_streams(&mut self, key: EntryKey, _path: &str) -> Vec<StreamSummary> {
         let Ok(file) = self.volume.open_file_by_id(key.file_id) else {
             return Vec::new();
         };
@@ -379,11 +386,47 @@ impl Identifier for FileidIdentifier {
             return Vec::new();
         };
         let mut streams = FsStreams::from_list(&list);
-        for info in &mut streams.streams {
-            let mut ads_path = OsString::from(path);
-            ads_path.push(":");
-            ads_path.push(&info.name);
-            if let Ok(mut ads_file) = File::open(&ads_path) {
+        if streams.streams.is_empty() {
+            return Vec::new();
+        }
+        // Bind every stream open to the opened handle's verified final path
+        // and 128-bit file ID (T-agent-13), never the caller's cached path.
+        let bound = read_meta(&file)
+            .ok()
+            .and_then(|meta| Some((meta.volume_serial?, meta.file_id?)))
+            .filter(|&(serial, id)| {
+                serial == key.volume_serial && id == key.file_id && id != [0; 16]
+            })
+            .and_then(|(serial, id)| {
+                let final_path = final_path_of(&file).ok()?.to_win32_string();
+                let verbatim = local_verbatim_stream_base(&final_path)?;
+                Some((serial, id, verbatim))
+            });
+        if let Some((volume_serial, file_id, verbatim_base)) = bound {
+            let flags = FILE_FLAG_SEQUENTIAL_SCAN
+                | FILE_FLAG_OPEN_REPARSE_POINT
+                | FILE_FLAG_OPEN_NO_RECALL
+                | SECURITY_SQOS_PRESENT
+                | SECURITY_ANONYMOUS;
+            for info in streams.streams.iter_mut().take(MAX_SNIFFED_STREAMS) {
+                if info.name.is_empty() || info.name.contains(['\\', '/', ':', '\0']) {
+                    continue;
+                }
+                let ads_path = format!("{verbatim_base}:{}:$DATA", info.name);
+                let Ok(mut ads_file) = OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                    .custom_flags(flags)
+                    .open(&ads_path)
+                else {
+                    continue;
+                };
+                let same = read_meta(&ads_file).is_ok_and(|m| {
+                    m.volume_serial == Some(volume_serial) && m.file_id == Some(file_id)
+                });
+                if !same {
+                    continue;
+                }
                 info.is_executable_content = Some(sniff_stream(&mut ads_file, &info.name));
             }
         }
@@ -397,6 +440,44 @@ impl Identifier for FileidIdentifier {
             })
             .collect()
     }
+}
+
+/// Converts a local file's final path to a verbatim `\\?\` base path suitable
+/// for appending `:<stream>:$DATA`, rejecting UNC paths, trailing separators,
+/// and paths that already carry a stream suffix.
+fn local_verbatim_stream_base(final_path: &str) -> Option<String> {
+    if final_path.is_empty() || final_path.ends_with(['\\', '/']) {
+        return None;
+    }
+    let verbatim = if let Some(rest) = final_path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        let is_volume_guid = rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("Volume{"));
+        if !is_drive && !is_volume_guid {
+            return None;
+        }
+        final_path.to_owned()
+    } else {
+        let bytes = final_path.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
+            return None;
+        }
+        format!(r"\\?\{final_path}")
+    };
+    let last = verbatim.rsplit('\\').next().unwrap_or("");
+    if last.is_empty() || last.contains(':') {
+        return None;
+    }
+    Some(verbatim)
 }
 
 impl FileidIdentifier {

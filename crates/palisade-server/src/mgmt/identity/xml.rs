@@ -269,6 +269,7 @@ impl Builder {
         let (prefix, local) = split_qname(&qname)?;
 
         let mut ns_decls: Vec<(String, String)> = Vec::new();
+        let mut seen_ns: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut raw_attrs: Vec<(String, String, String)> = Vec::new();
         for a in e.attributes() {
             let a = a.map_err(|e| err(format!("malformed attribute: {e}")))?;
@@ -279,6 +280,9 @@ impl Builder {
                 .into_owned();
             check_chars(&value)?;
             if key == "xmlns" {
+                if !seen_ns.insert(String::new()) {
+                    return Err(err("duplicate default namespace declaration"));
+                }
                 if value == XML_NS || value == "http://www.w3.org/2000/xmlns/" {
                     return Err(err("reserved namespace bound as default"));
                 }
@@ -286,6 +290,11 @@ impl Builder {
             } else if let Some(p) = key.strip_prefix("xmlns:") {
                 if p.is_empty() || p.contains(':') {
                     return Err(err("malformed namespace prefix"));
+                }
+                if !seen_ns.insert(p.to_owned()) {
+                    return Err(err(format!(
+                        "duplicate namespace declaration for prefix '{p}'"
+                    )));
                 }
                 if p == "xmlns" || (p == "xml" && value != XML_NS) {
                     return Err(err("reserved namespace prefix redeclared"));
@@ -821,5 +830,17 @@ mod tests {
     fn line_endings_are_normalized() {
         let doc = parse(b"<r>a\r\nb\rc</r>").unwrap();
         assert_eq!(doc.text(0), "a\nb\nc");
+    }
+
+    #[test]
+    fn duplicate_xmlns_declarations_are_rejected() {
+        assert!(parse(b"<a:r xmlns:a=\"urn:first\" xmlns:a=\"urn:second\"/>").is_err());
+        assert!(parse(b"<r xmlns=\"urn:first\" xmlns=\"urn:second\"/>").is_err());
+        assert!(
+            parse(
+                b"<r xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xmlns:xml=\"http://www.w3.org/XML/1998/namespace\"/>"
+            )
+            .is_err()
+        );
     }
 }

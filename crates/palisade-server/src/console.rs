@@ -11,7 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -35,7 +38,7 @@ use palisade_console::pages::computers::{
 use palisade_console::pages::dashboard::{DashboardView, RankedCount, render_dashboard_page};
 use palisade_console::pages::events::{EventsSearchView, ExecutionEventRow, render_events_page};
 use palisade_console::pages::files::render_files_list_page;
-use palisade_console::pages::login::{LoginView, render_login_page};
+use palisade_console::pages::login::{LoginView, SsoProviderButton, render_login_page};
 use palisade_console::pages::osquery::{
     LiveQueryRow, NodeResultView, OsqueryNodeRow, OsqueryView, QueryResultView, SavedQueryRow,
     TargetOption, render_osquery_page,
@@ -68,21 +71,25 @@ use crate::mgmt::audit::{
     ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
 };
 use crate::mgmt::auth::{
-    CSRF_COOKIE_NAME, CSRF_HEADER_NAME, Principal, SESSION_COOKIE_NAME, clear_cookie, ct_eq,
-    extract_cookie_from_headers, format_csrf_cookie, format_session_cookie, random_token_256,
+    AccountStatus, AuthError, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, Principal, SESSION_COOKIE_NAME,
+    clear_cookie, ct_eq, extract_cookie_from_headers, format_csrf_cookie, format_session_cookie,
+    ip_matches_binding, random_token_256,
 };
 use crate::mgmt::deploy::DeploymentState;
 use crate::mgmt::groups::{EnforcementMode, ManagedComputer};
+use crate::mgmt::identity::ConnectionKind;
 use crate::mgmt::m2_controls::{
     MaintenanceWindowRecord, OverrideCodeGrantRecord, OverrideCodeStatus,
 };
 use crate::mgmt::policy_lifecycle::{DraftStatus, ManagedPolicy};
 use crate::mgmt::pql::PqlDomain;
+use crate::mgmt::rbac::PermSet;
 use crate::mgmt::routes::{
     RouteAccess, audit_action, authorize_request, client_ip_from_headers, next_id_or_500,
     parse_query_map, problem_resp, request_id_from_headers, resolve_client_ip_middleware,
     resolve_principal, user_agent_from_headers,
 };
+use crate::mgmt::tenants::{SupportAccessVerdict, check_ip_access, evaluate_support_access};
 
 mod pages;
 mod reports;
@@ -102,7 +109,10 @@ pub fn router(state: MgmtState) -> Router {
         .route("/logout", post(console_logout_post))
         .route("/dashboard", get(console_dashboard))
         .route("/tenant", post(pages::console_tenant_post))
-        .route("/tenant/reset", get(pages::console_tenant_reset))
+        .route(
+            "/tenant/reset",
+            get(pages::console_tenant_reset_get).post(pages::console_tenant_reset_post),
+        )
         .route("/live/summary", get(pages::console_live_summary))
         .route("/search", get(pages::console_search))
         .route("/computers", get(console_computers))
@@ -527,6 +537,40 @@ async fn console_root(State(state): State<MgmtState>, headers: HeaderMap) -> Res
     }
 }
 
+fn login_sso_providers(state: &MgmtState, tenant_id: &str) -> (bool, bool, Vec<SsoProviderButton>) {
+    let mut providers: Vec<SsoProviderButton> = state
+        .identity
+        .list_connections(tenant_id)
+        .into_iter()
+        .filter(|c| c.enabled)
+        .filter_map(|c| {
+            let protocol = match c.kind {
+                ConnectionKind::Oidc(_) => "oidc",
+                ConnectionKind::Saml(_) => "saml",
+                ConnectionKind::Ldap(_) | ConnectionKind::Scim(_) => return None,
+            };
+            Some(SsoProviderButton {
+                id: c.id,
+                label: c.name,
+                protocol: protocol.to_owned(),
+            })
+        })
+        .collect();
+    providers.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+    let oidc_enabled = providers.iter().any(|p| p.protocol == "oidc");
+    let saml_enabled = providers.iter().any(|p| p.protocol == "saml");
+    (oidc_enabled, saml_enabled, providers)
+}
+
+/// Whether everyone in the tenant may sign in with a password, not only its
+/// break-glass administrators.
+fn password_for_all(state: &MgmtState, tenant_id: &str) -> bool {
+    state
+        .tenants
+        .get(tenant_id)
+        .is_none_or(|t| !t.settings.sso_only)
+}
+
 async fn console_login_get(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -542,11 +586,25 @@ async fn console_login_get(
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
     };
+    let root_id = state.root_tenant_id.to_string();
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|k| state.tenants.get(k))
+        .map_or(root_id, |t| t.id);
+    let tenant_settings = state
+        .tenants
+        .get(&tenant_id)
+        .map(|t| t.settings)
+        .unwrap_or_default();
+    let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &tenant_id);
     let ctx = build_unauthenticated_context(&state, csrf_token.clone());
     let view = LoginView {
-        local_login_enabled: true,
-        oidc_enabled: false,
-        saml_enabled: false,
+        local_login_enabled: !tenant_settings.sso_only,
+        oidc_enabled,
+        saml_enabled,
+        sso_providers,
         error_message: None,
         require_totp_field: true,
         next_path: q.get("next").cloned(),
@@ -592,6 +650,38 @@ async fn console_login_post(
         );
     }
 
+    let client_ip = client_ip_from_headers(&headers);
+    let user_agent = user_agent_from_headers(&headers);
+    let now_secs = state.now_secs();
+    let csrf_val = cookie_csrf.unwrap_or("").to_owned();
+
+    if let Err(retry_after_secs) =
+        state
+            .rate_limiter
+            .check_and_record(&client_ip, "auth_login", 60, now_secs)
+    {
+        let root_id = state.root_tenant_id.to_string();
+        let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &root_id);
+        let ctx = build_unauthenticated_context(&state, csrf_val);
+        let view = LoginView {
+            local_login_enabled: password_for_all(&state, &root_id),
+            oidc_enabled,
+            saml_enabled,
+            sso_providers,
+            error_message: Some("Too many sign-in attempts. Please wait and try again.".to_owned()),
+            require_totp_field: true,
+            next_path: form.get("next").cloned(),
+        };
+        let mut res = html_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            render_login_page(&ctx, &view),
+        );
+        if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return res;
+    }
+
     let username = form.get("username").map(String::as_str).unwrap_or("");
     let password = form.get("password").map(String::as_str).unwrap_or("");
     let totp = form
@@ -603,38 +693,57 @@ async fn console_login_post(
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .map_or_else(|| state.root_tenant_id.to_string(), str::to_owned);
-    let tenant_id = state
-        .tenants
-        .get(&tenant_key)
-        .map_or_else(|| state.root_tenant_id.to_string(), |t| t.id);
-    let tenant_settings = state
-        .tenants
-        .get(&tenant_id)
-        .map(|t| t.settings)
-        .unwrap_or_default();
+    let Some(tenant) = state.tenants.get(&tenant_key) else {
+        let root_id = state.root_tenant_id.to_string();
+        let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &root_id);
+        let ctx = build_unauthenticated_context(&state, csrf_val);
+        let view = LoginView {
+            local_login_enabled: password_for_all(&state, &root_id),
+            oidc_enabled,
+            saml_enabled,
+            sso_providers,
+            error_message: Some("Invalid username, password, or verification code.".to_owned()),
+            require_totp_field: true,
+            next_path: form.get("next").cloned(),
+        };
+        return html_response(StatusCode::UNAUTHORIZED, render_login_page(&ctx, &view));
+    };
+    let tenant_id = tenant.id;
+    let tenant_settings = tenant.settings;
+    let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &tenant_id);
+
+    if !check_ip_access(&tenant_settings, &client_ip) {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "ip-restricted",
+            "Forbidden",
+            "source IP is blocked by tenant policy",
+        );
+    }
 
     let session_id = match next_id_or_500(&state) {
         Ok(id) => id,
         Err(r) => return *r,
     };
-    let client_ip = client_ip_from_headers(&headers);
-    let user_agent = user_agent_from_headers(&headers);
-    let now_secs = state.now_secs();
 
-    match state.auth.login_with_policy(
-        &tenant_id,
-        username,
-        password,
-        totp,
-        &client_ip,
-        &user_agent,
-        tenant_settings.sso_only,
-        tenant_settings.mfa_required,
-        tenant_settings.idle_timeout_mins * 60,
-        tenant_settings.absolute_timeout_mins * 60,
-        session_id,
-        now_secs,
-    ) {
+    match state
+        .auth
+        .login_with_policy_async(
+            tenant_id.clone(),
+            username.to_owned(),
+            password.to_owned(),
+            totp.map(str::to_owned),
+            client_ip.clone(),
+            user_agent.clone(),
+            tenant_settings.sso_only,
+            tenant_settings.mfa_required,
+            tenant_settings.idle_timeout_mins * 60,
+            tenant_settings.absolute_timeout_mins * 60,
+            session_id,
+            now_secs,
+        )
+        .await
+    {
         Ok((user, issued)) => {
             let tenant_uuid = tenant_id.parse().unwrap_or(state.root_tenant_id);
             let _ = state
@@ -644,7 +753,7 @@ async fn console_login_post(
                     actor_id: user.id.clone(),
                     actor_kind: ActorKind::User,
                     actor_display: user.display_name.clone(),
-                    auth_method: if totp.is_some() {
+                    auth_method: if issued.summary.auth_method == "password+totp" {
                         AuthMethod::PasswordTotp
                     } else {
                         AuthMethod::Password
@@ -656,7 +765,11 @@ async fn console_login_post(
                     action: "console.login".to_owned(),
                     category: AuditCategory::Auth,
                     outcome: AuditOutcome::Success,
-                    severity: AuditSeverity::Info,
+                    severity: if user.is_break_glass {
+                        AuditSeverity::Critical
+                    } else {
+                        AuditSeverity::Info
+                    },
                     target_type: "session".to_owned(),
                     target_id: issued.summary.id.clone(),
                     target_display: user.username.clone(),
@@ -689,18 +802,86 @@ async fn console_login_post(
             }
             res
         }
-        Err(_) => {
-            let csrf_val = cookie_csrf.unwrap_or("").to_owned();
+        Err(AuthError::LockedOut { retry_after_secs }) => {
             let ctx = build_unauthenticated_context(&state, csrf_val);
             let view = LoginView {
                 local_login_enabled: !tenant_settings.sso_only,
-                oidc_enabled: false,
-                saml_enabled: false,
-                error_message: Some("Invalid username, password, or verification code.".to_owned()),
+                oidc_enabled,
+                saml_enabled,
+                sso_providers,
+                error_message: Some(
+                    "Too many failed sign-in attempts. Please wait and try again.".to_owned(),
+                ),
                 require_totp_field: true,
                 next_path: form.get("next").cloned(),
             };
-            html_response(StatusCode::UNAUTHORIZED, render_login_page(&ctx, &view))
+            let mut res = html_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                render_login_page(&ctx, &view),
+            );
+            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+                res.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            res
+        }
+        Err(err) => {
+            if err == AuthError::InvalidCredentials {
+                let target_user: String = username.chars().take(256).collect();
+                let _ = state
+                    .record_audit(NewAuditRecord {
+                        tenant_id: tenant_id.parse().unwrap_or(state.root_tenant_id),
+                        on_behalf_of_tenant: None,
+                        actor_id: "unknown".to_owned(),
+                        actor_kind: ActorKind::User,
+                        actor_display: target_user.clone(),
+                        auth_method: AuthMethod::Password,
+                        session_id: None,
+                        source_ip: client_ip,
+                        user_agent,
+                        channel: AuditChannel::Console,
+                        action: "console.login.failure".to_owned(),
+                        category: AuditCategory::Auth,
+                        outcome: AuditOutcome::Failed,
+                        severity: AuditSeverity::Warning,
+                        target_type: "session".to_owned(),
+                        target_id: String::new(),
+                        target_display: target_user,
+                        before: None,
+                        after: None,
+                        reason: None,
+                        ticket_ref: None,
+                        request_id: request_id_from_headers(&headers),
+                        correlation_id: None,
+                    })
+                    .await;
+            }
+            // With `sso_only`, any other answer to a right password would tell
+            // whether the account is a break-glass one.
+            let (status, message) = match err {
+                AuthError::MfaEnrollmentRequired if !tenant_settings.sso_only => (
+                    StatusCode::FORBIDDEN,
+                    "Multi-factor authentication enrolment is required for this tenant.",
+                ),
+                AuthError::MfaRequired if !tenant_settings.sso_only => (
+                    StatusCode::UNAUTHORIZED,
+                    "Enter your 6-digit verification code or recovery code to sign in.",
+                ),
+                _ => (
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid username, password, or verification code.",
+                ),
+            };
+            let ctx = build_unauthenticated_context(&state, csrf_val);
+            let view = LoginView {
+                local_login_enabled: !tenant_settings.sso_only,
+                oidc_enabled,
+                saml_enabled,
+                sso_providers,
+                error_message: Some(message.to_owned()),
+                require_totp_field: true,
+                next_path: form.get("next").cloned(),
+            };
+            html_response(status, render_login_page(&ctx, &view))
         }
     }
 }
@@ -755,6 +936,23 @@ async fn console_logout_post(
     }
 
     state.auth.revoke_session(&sess.id, now_secs);
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "console.logout",
+        AuditCategory::Auth,
+        AuditOutcome::Success,
+        AuditSeverity::Info,
+        "session",
+        &sess.id,
+        &principal.username,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
     let mut res = Redirect::to("/login").into_response();
     if let Ok(v) = HeaderValue::from_str(&clear_cookie(SESSION_COOKIE_NAME)) {
         res.headers_mut().append(header::SET_COOKIE, v);
@@ -2030,22 +2228,26 @@ async fn console_settings(
         .as_ref()
         .map(|t| t.settings.clone())
         .unwrap_or_default();
-    let users: Vec<UserRoleRow> = state
-        .auth
-        .list_users(tid)
-        .into_iter()
-        .map(|u| UserRoleRow {
-            username: u.username,
-            roles: vec![role_names(&state, &u.id)],
-            scope: ctx.active_tenant_name.clone(),
-            mfa_status: if u.mfa_enabled {
-                "TOTP Enrolled".to_owned()
-            } else {
-                "Not enrolled".to_owned()
-            },
-            state: format!("{:?}", u.status).to_ascii_lowercase(),
-        })
-        .collect();
+    let users: Vec<UserRoleRow> = if principal.permissions.contains("user.view") {
+        state
+            .auth
+            .list_users(tid)
+            .into_iter()
+            .map(|u| UserRoleRow {
+                username: u.username,
+                roles: vec![role_names(&state, &u.id)],
+                scope: ctx.active_tenant_name.clone(),
+                mfa_status: if u.mfa_enabled {
+                    "TOTP Enrolled".to_owned()
+                } else {
+                    "Not enrolled".to_owned()
+                },
+                state: format!("{:?}", u.status).to_ascii_lowercase(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let sessions_and_tokens: Vec<SessionTokenRow> = state
         .auth
         .list_user_sessions(&principal.id)
@@ -2326,22 +2528,359 @@ async fn assets_file(Path(file): Path<String>, headers: HeaderMap) -> Response {
 // Tenant-Scoped Server-Sent Events Stream (/api/v1/stream, #136)
 // ============================================================================
 
-struct MpscSseStream(mpsc::Receiver<Result<SseEvent, Infallible>>);
+/// Default SSE keepalive and credential re-validation interval.
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum concurrent SSE streams allowed per server instance.
+const MAX_GLOBAL_SSE_CONNECTIONS: usize = 1024;
+/// Maximum concurrent SSE streams allowed per tenant.
+const MAX_TENANT_SSE_CONNECTIONS: usize = 128;
+/// Maximum concurrent SSE streams allowed per authenticated principal.
+const MAX_PRINCIPAL_SSE_CONNECTIONS: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+struct SseConnectionLimits {
+    max_global: usize,
+    max_per_tenant: usize,
+    max_per_principal: usize,
+}
+
+impl SseConnectionLimits {
+    const DEFAULT: Self = Self {
+        max_global: MAX_GLOBAL_SSE_CONNECTIONS,
+        max_per_tenant: MAX_TENANT_SSE_CONNECTIONS,
+        max_per_principal: MAX_PRINCIPAL_SSE_CONNECTIONS,
+    };
+}
+
+#[derive(Default)]
+struct SseInstanceCounts {
+    global: usize,
+    per_tenant: BTreeMap<String, usize>,
+    per_principal: BTreeMap<String, usize>,
+}
+
+#[derive(Default)]
+struct SseConnectionRegistry {
+    instances: Mutex<BTreeMap<usize, SseInstanceCounts>>,
+}
+
+impl SseConnectionRegistry {
+    fn global() -> &'static Self {
+        static REGISTRY: OnceLock<SseConnectionRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(Self::default)
+    }
+
+    fn try_acquire(
+        &'static self,
+        instance_id: usize,
+        tenant_id: String,
+        principal_id: String,
+        limits: SseConnectionLimits,
+    ) -> Result<SseConnectionGuard, &'static str> {
+        let mut guard = self
+            .instances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.entry(instance_id).or_default();
+        if entry.global >= limits.max_global {
+            return Err("global live-stream connection limit reached");
+        }
+        let tenant_count = entry.per_tenant.get(&tenant_id).copied().unwrap_or(0);
+        if tenant_count >= limits.max_per_tenant {
+            return Err("tenant live-stream connection limit reached");
+        }
+        let principal_count = entry.per_principal.get(&principal_id).copied().unwrap_or(0);
+        if principal_count >= limits.max_per_principal {
+            return Err("principal live-stream connection limit reached");
+        }
+        entry.global += 1;
+        entry.per_tenant.insert(tenant_id.clone(), tenant_count + 1);
+        entry
+            .per_principal
+            .insert(principal_id.clone(), principal_count + 1);
+        Ok(SseConnectionGuard {
+            slot: Arc::new(SseConnectionSlot {
+                registry: self,
+                instance_id,
+                tenant_id,
+                principal_id,
+                released: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    fn release(&self, instance_id: usize, tenant_id: &str, principal_id: &str) {
+        let mut guard = self
+            .instances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let remove_instance = if let Some(entry) = guard.get_mut(&instance_id) {
+            entry.global = entry.global.saturating_sub(1);
+            decrement_map_entry(&mut entry.per_tenant, tenant_id);
+            decrement_map_entry(&mut entry.per_principal, principal_id);
+            entry.global == 0 && entry.per_tenant.is_empty() && entry.per_principal.is_empty()
+        } else {
+            false
+        };
+        if remove_instance {
+            guard.remove(&instance_id);
+        }
+    }
+}
+
+fn decrement_map_entry(map: &mut BTreeMap<String, usize>, key: &str) {
+    if let Some(count) = map.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(key);
+        }
+    }
+}
+
+struct SseConnectionSlot {
+    registry: &'static SseConnectionRegistry,
+    instance_id: usize,
+    tenant_id: String,
+    principal_id: String,
+    released: AtomicBool,
+}
+
+impl SseConnectionSlot {
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.registry
+                .release(self.instance_id, &self.tenant_id, &self.principal_id);
+        }
+    }
+}
+
+impl Drop for SseConnectionSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[derive(Clone)]
+struct SseConnectionGuard {
+    slot: Arc<SseConnectionSlot>,
+}
+
+impl SseConnectionGuard {
+    fn release(&self) {
+        self.slot.release();
+    }
+}
+
+struct MpscSseStream {
+    rx: mpsc::Receiver<Result<SseEvent, Infallible>>,
+    guard: SseConnectionGuard,
+}
 
 impl Stream for MpscSseStream {
     type Item = Result<SseEvent, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+        self.rx.poll_recv(cx)
     }
+}
+
+impl Drop for MpscSseStream {
+    fn drop(&mut self) {
+        self.guard.release();
+    }
+}
+
+/// Returns the RBAC permission required to receive a [`LiveEvent`] of type
+/// `event_type` over SSE, or `None` for any unmapped/unknown event type
+/// (fail-closed: unknown events are never forwarded).
+#[must_use]
+fn sse_event_required_permission(event_type: &str) -> Option<&'static str> {
+    match event_type {
+        "approval.created"
+        | "approval.updated"
+        | "approval.escalated"
+        | "armed_install.created" => Some("approval.view"),
+        "override_code.issued" => Some("override.view_usage"),
+        "window.created" => Some("maintenance.start_end"),
+        "exception.created" | "exception.expired" => Some("exception.view"),
+        "dev_exception.created"
+        | "dev_exception.approved"
+        | "dev_exception.retired"
+        | "dev_exception.expired" => Some("policy.view"),
+        "branding.updated" => Some("tenant.view"),
+        "policy.published" | "policy.rolled_back" => Some("policy.view"),
+        "deployment.started" | "deployment.updated" => Some("deploy.view"),
+        "identity.sync.completed" => Some("idp.view"),
+        "devmode.requested" | "devmode.activated" | "devmode.renewed" | "devmode.ended"
+        | "devmode.expired" | "devmode.suspended" => Some("elevation.view"),
+        "governance.campaign_completed" | "governance.notification" => Some("governance.view"),
+        "gitops.drift_detected" | "gitops.sync_failed" | "gitops.sync_succeeded" => {
+            Some("policy.view")
+        }
+        "itsm.sync_failed" => Some("integration.view"),
+        _ => None,
+    }
+}
+
+/// Verifies that the SSE credential is still active and returns
+/// `(principal_id, home_tenant, is_instance_operator, token_perms)` without
+/// extending session idle timeouts.
+fn revalidate_sse_identity(
+    state: &MgmtState,
+    initial: &Principal,
+    auth_headers: &HeaderMap,
+    client_ip: &str,
+    user_agent: &str,
+    now_secs: i64,
+) -> Option<(String, String, bool, Option<PermSet>)> {
+    if let Some(session_id) = initial.session_id.as_deref() {
+        // Read-only session verification so periodic SSE keepalive ticks do
+        // not extend `idle_expires_secs` indefinitely.
+        let user = state.auth.get_user(&initial.id)?;
+        if user.status != AccountStatus::Active {
+            return None;
+        }
+        let sess = state
+            .auth
+            .list_user_sessions(&initial.id)
+            .into_iter()
+            .find(|s| s.id == session_id)?;
+        if sess.revoked
+            || now_secs >= sess.idle_expires_secs
+            || now_secs >= sess.absolute_expires_secs
+        {
+            return None;
+        }
+        let home_settings = state
+            .tenants
+            .get(&user.tenant_id)
+            .map(|t| t.settings)
+            .unwrap_or_default();
+        if !ip_matches_binding(home_settings.session_bind_ip, &sess.client_ip, client_ip) {
+            return None;
+        }
+        Some((user.id, user.tenant_id, user.is_instance_operator, None))
+    } else {
+        let live = resolve_principal(state, auth_headers, client_ip, user_agent, now_secs).ok()?;
+        Some((
+            live.id,
+            live.home_tenant,
+            live.is_instance_operator,
+            Some(live.permissions),
+        ))
+    }
+}
+
+/// Re-validates the SSE subscriber's session/token, tenant network/support
+/// policies, and current tenant-wide RBAC permissions without extending session
+/// idle timeouts. Returns `None` once the credential is expired, revoked,
+/// disabled, or loses `tenant.view` on `acting_tenant`.
+fn revalidate_sse_permissions(
+    state: &MgmtState,
+    initial: &Principal,
+    auth_headers: &HeaderMap,
+    acting_tenant: &str,
+) -> Option<PermSet> {
+    let now_secs = state.now_secs();
+    let client_ip = client_ip_from_headers(auth_headers);
+    let user_agent = user_agent_from_headers(auth_headers);
+    let (principal_id, home_tenant, is_instance_operator, token_perms) = revalidate_sse_identity(
+        state,
+        initial,
+        auth_headers,
+        &client_ip,
+        &user_agent,
+        now_secs,
+    )?;
+
+    let tenant = state.tenants.get(acting_tenant)?;
+    if !check_ip_access(&tenant.settings, &client_ip) {
+        return None;
+    }
+    if is_instance_operator {
+        if evaluate_support_access(&tenant.settings, false, now_secs)
+            != SupportAccessVerdict::Allowed
+        {
+            return None;
+        }
+        if tenant.settings.support_pin_hash.is_some() {
+            let supplied = auth_headers
+                .get("x-palisade-support-pin")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or("");
+            if supplied.is_empty() || !state.tenants.verify_support_pin(&tenant.id, supplied) {
+                return None;
+            }
+        }
+    }
+
+    let acting_ancestors = state.tenants.ancestors_of(acting_tenant);
+    let perms = if acting_tenant == home_tenant {
+        match token_perms {
+            Some(p) => p,
+            None => state.rbac.effective_tenant_permissions(
+                &principal_id,
+                acting_tenant,
+                &acting_ancestors,
+                now_secs,
+            ),
+        }
+    } else {
+        let direct_wide = state.rbac.effective_tenant_permissions(
+            &principal_id,
+            acting_tenant,
+            &acting_ancestors,
+            now_secs,
+        );
+        let home_wide = match token_perms {
+            Some(p) => p,
+            None => {
+                let home_ancestors = state.tenants.ancestors_of(&home_tenant);
+                state.rbac.effective_tenant_permissions(
+                    &principal_id,
+                    &home_tenant,
+                    &home_ancestors,
+                    now_secs,
+                )
+            }
+        };
+        if state.tenants.is_descendant(&home_tenant, acting_tenant)
+            && home_wide.contains("tenant.impersonate")
+        {
+            home_wide.union(direct_wide)
+        } else if !direct_wide.to_names().is_empty() {
+            direct_wide
+        } else {
+            return None;
+        }
+    };
+
+    perms.contains("tenant.view").then_some(perms)
 }
 
 /// Authenticated, tenant-scoped Server-Sent Events live stream (`GET /api/v1/stream`).
 pub(crate) async fn sse_stream(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    sse_stream_with_options(
+        state,
+        headers,
+        SseConnectionLimits::DEFAULT,
+        SSE_KEEPALIVE_INTERVAL,
+    )
+    .await
+}
+
+async fn sse_stream_with_options(
+    state: MgmtState,
+    headers: HeaderMap,
+    limits: SseConnectionLimits,
+    keepalive_interval: Duration,
+) -> Response {
     // `EventSource` cannot send headers, so honour the tenant switcher's cookie.
+    let auth_headers = with_selected_tenant(&headers);
     let principal = match authorize_request(
         &state,
-        &with_selected_tenant(&headers),
+        &auth_headers,
         &Method::GET,
         RouteAccess::Permission {
             perm: "tenant.view",
@@ -2356,6 +2895,24 @@ pub(crate) async fn sse_stream(State(state): State<MgmtState>, headers: HeaderMa
     };
 
     let acting_tenant = principal.acting_tenant.clone();
+    let instance_id = Arc::as_ptr(&state.auth) as usize;
+    let stream_guard = match SseConnectionRegistry::global().try_acquire(
+        instance_id,
+        acting_tenant.clone(),
+        principal.id.clone(),
+        limits,
+    ) {
+        Ok(g) => g,
+        Err(detail) => {
+            return problem_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too-many-streams",
+                "Too many requests",
+                detail,
+            );
+        }
+    };
+    let task_guard = stream_guard.clone();
     let mut rx = state.subscribe_live_events();
     let (tx, mpsc_rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
 
@@ -2366,11 +2923,15 @@ pub(crate) async fn sse_stream(State(state): State<MgmtState>, headers: HeaderMa
         .data(connected_payload)));
 
     tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+        let mut keepalive = tokio::time::interval(keepalive_interval);
         keepalive.tick().await;
         loop {
             tokio::select! {
+                () = tx.closed() => break,
                 _ = keepalive.tick() => {
+                    if revalidate_sse_permissions(&state, &principal, &auth_headers, &acting_tenant).is_none() {
+                        break;
+                    }
                     if tx.send(Ok(SseEvent::default().comment("keep-alive"))).await.is_err() {
                         break;
                     }
@@ -2380,6 +2941,20 @@ pub(crate) async fn sse_stream(State(state): State<MgmtState>, headers: HeaderMa
                         Ok(ev) => {
                             // Strict tenant isolation: never deliver another tenant's events.
                             if ev.tenant_id != acting_tenant {
+                                continue;
+                            }
+                            let Some(perms) = revalidate_sse_permissions(
+                                &state,
+                                &principal,
+                                &auth_headers,
+                                &acting_tenant,
+                            ) else {
+                                break;
+                            };
+                            let Some(required_perm) = sse_event_required_permission(&ev.event_type) else {
+                                continue;
+                            };
+                            if !perms.contains(required_perm) {
                                 continue;
                             }
                             let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
@@ -2397,9 +2972,14 @@ pub(crate) async fn sse_stream(State(state): State<MgmtState>, headers: HeaderMa
                 }
             }
         }
+        task_guard.release();
     });
 
-    Sse::new(MpscSseStream(mpsc_rx)).into_response()
+    Sse::new(MpscSseStream {
+        rx: mpsc_rx,
+        guard: stream_guard,
+    })
+    .into_response()
 }
 
 #[cfg(test)]
@@ -2518,6 +3098,90 @@ mod tests {
             format!("{SESSION_COOKIE_NAME}={sess}; {CSRF_COOKIE_NAME}={csrf}"),
             csrf,
         )
+    }
+
+    async fn body_text(res: Response) -> String {
+        let body = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sso_only_keeps_an_emergency_sign_in_that_does_not_say_who_may_use_it() {
+        const PASSWORD: &str = "strong-console-pass-14+";
+        let state = MgmtState::for_tests();
+        let root = state.root_tenant_id.to_string();
+        let set_policy = |mfa_required: bool| {
+            let mut tenant = state.tenants.get(&root).unwrap();
+            tenant.settings.sso_only = true;
+            tenant.settings.mfa_required = mfa_required;
+            state.tenants.upsert_hydrated(tenant);
+        };
+        set_policy(true);
+        for (name, break_glass) in [("rescue", true), ("carol", false)] {
+            state
+                .auth
+                .create_user(
+                    state.next_id(),
+                    root.clone(),
+                    name.to_owned(),
+                    format!("{name}@example.test"),
+                    name.to_owned(),
+                    PASSWORD,
+                    break_glass,
+                    false,
+                )
+                .unwrap();
+        }
+        let app = full_admin_router(state.clone());
+
+        let res = app
+            .clone()
+            .oneshot(Request::get("/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let csrf = extract_set_cookies(res.headers())[LOGIN_CSRF_COOKIE].clone();
+        let page = body_text(res).await;
+        assert!(page.contains("<details><summary>"), "{page}");
+        assert!(page.contains("action=\"/login\""), "{page}");
+
+        // The right password of either account, a wrong one, an unknown
+        // account and an unknown tenant all get the same page.
+        let mut answers = Vec::new();
+        for (name, password, tenant) in [
+            ("rescue", PASSWORD, ""),
+            ("carol", PASSWORD, ""),
+            ("rescue", "not-the-password-14+", ""),
+            ("nobody", PASSWORD, ""),
+            ("rescue", PASSWORD, "no-such-tenant"),
+        ] {
+            let form = form_urlencoded::Serializer::new(String::new())
+                .append_pair("csrf_token", &csrf)
+                .append_pair("username", name)
+                .append_pair("password", password)
+                .append_pair("tenant", tenant)
+                .finish();
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post("/login")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header(header::COOKIE, format!("{LOGIN_CSRF_COOKIE}={csrf}"))
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{name} {tenant}");
+            answers.push(body_text(res).await);
+        }
+        assert!(answers[0].contains("<details open>"), "{}", answers[0]);
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:#?}");
+
+        // The break-glass account does get in.
+        set_policy(false);
+        let (cookies, _) = login_cookie_header(&app, "rescue", PASSWORD).await;
+        assert!(cookies.contains(SESSION_COOKIE_NAME));
     }
 
     #[tokio::test]
@@ -3469,5 +4133,737 @@ mod tests {
         )
         .unwrap();
         assert!(html.contains("osquery advisory evidence"));
+    }
+
+    #[tokio::test]
+    async fn console_login_rejects_unknown_tenant_enforces_ip_audits_and_renders_sso_links() {
+        let state = MgmtState::for_tests();
+        let root_tid = state.root_tenant_id.to_string();
+        let bg_id = state.next_id();
+        state
+            .auth
+            .create_user(
+                bg_id,
+                root_tid.clone(),
+                "breakglass".to_owned(),
+                "bg@palisade.test".to_owned(),
+                "Break Glass".to_owned(),
+                "break-glass-passphrase-14+",
+                true,
+                false,
+            )
+            .unwrap();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: bg_id.to_string(),
+                    role_id: "builtin:super_admin".to_owned(),
+                    scope: RoleScope {
+                        tenant_id: root_tid.clone(),
+                        scope_kind: ScopeKind::TenantAndDescendants,
+                        group_ids: Vec::new(),
+                        policy_ids: Vec::new(),
+                        rule_group_ids: Vec::new(),
+                    },
+                    source: BindingSource::Manual,
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    granted_by: Some("seed".to_owned()),
+                },
+                None,
+            )
+            .unwrap();
+
+        // Register an enabled OIDC provider and verify GET /login links to `/api/v1/sso/{id}/login`.
+        let conn = state
+            .identity
+            .create_connection(
+                state.next_id().to_string(),
+                &root_tid,
+                crate::mgmt::identity::ConnectionSpec {
+                    name: "Corp OIDC".to_owned(),
+                    enabled: true,
+                    jit_provisioning: false,
+                    network_allowlist: Vec::new(),
+                    kind: crate::mgmt::identity::ConnectionKind::Oidc(
+                        crate::mgmt::identity::OidcSettings {
+                            issuer: "https://idp.example.test".to_owned(),
+                            client_id: "palisade".to_owned(),
+                            client_auth: crate::mgmt::identity::OidcClientAuthMethod::None,
+                            client_secret_ref: None,
+                            redirect_uri: "https://console.example.test/api/v1/sso/callback"
+                                .to_owned(),
+                            scopes: vec![
+                                "openid".to_owned(),
+                                "profile".to_owned(),
+                                "email".to_owned(),
+                            ],
+                            groups_claim: "groups".to_owned(),
+                            email_claim: "email".to_owned(),
+                            name_claim: "name".to_owned(),
+                            step_up_acr_values: Vec::new(),
+                        },
+                    ),
+                },
+                state.now_secs(),
+            )
+            .unwrap();
+
+        let app = full_admin_router(state.clone());
+        let login_page = app
+            .clone()
+            .oneshot(Request::get("/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(login_page.status(), StatusCode::OK);
+        let cookies = extract_set_cookies(login_page.headers());
+        let login_csrf = cookies.get(LOGIN_CSRF_COOKIE).unwrap().clone();
+        let login_html = String::from_utf8(
+            to_bytes(login_page.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            login_html.contains(&format!("/api/v1/sso/{}/login", conn.id)),
+            "expected real SSO route in login page"
+        );
+        assert!(!login_html.contains("/api/v1/auth/oidc/start"));
+
+        // Explicit unknown tenant is rejected instead of falling back to root.
+        let unknown_tenant_form = form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf_token", &login_csrf)
+            .append_pair("tenant", "does-not-exist")
+            .append_pair("username", "breakglass")
+            .append_pair("password", "break-glass-passphrase-14+")
+            .finish();
+        let bad_tenant = app
+            .clone()
+            .oneshot(
+                Request::post("/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("{LOGIN_CSRF_COOKIE}={login_csrf}"))
+                    .body(Body::from(unknown_tenant_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_tenant.status(), StatusCode::UNAUTHORIZED);
+
+        // Failed login records `console.login.failure`.
+        let wrong_pw = form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf_token", &login_csrf)
+            .append_pair("username", "breakglass")
+            .append_pair("password", "wrong-passphrase-14+")
+            .finish();
+        let failed = app
+            .clone()
+            .oneshot(
+                Request::post("/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("{LOGIN_CSRF_COOKIE}={login_csrf}"))
+                    .body(Body::from(wrong_pw))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            state
+                .audit
+                .list(&root_tid, None, 100)
+                .iter()
+                .any(|e| e.action == "console.login.failure")
+        );
+
+        // Break-glass login succeeds and is audited with Critical severity; logout is audited too.
+        let (cookie_hdr, csrf) =
+            login_cookie_header(&app, "breakglass", "break-glass-passphrase-14+").await;
+        assert!(state.audit.list(&root_tid, None, 100).iter().any(|e| {
+            e.action == "console.login" && e.severity == AuditSeverity::Critical.as_str()
+        }));
+        let logout_form = form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf_token", &csrf)
+            .finish();
+        let logout_res = app
+            .clone()
+            .oneshot(
+                Request::post("/logout")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .body(Body::from(logout_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status(), StatusCode::SEE_OTHER);
+        assert!(
+            state
+                .audit
+                .list(&root_tid, None, 100)
+                .iter()
+                .any(|e| e.action == "console.logout")
+        );
+
+        // Tenant IP allowlist blocks disallowed client IPs on POST /login.
+        let mut settings = state.tenants.get(&root_tid).unwrap().settings;
+        settings.ip_allowlist = vec!["198.51.100.0/24".to_owned()];
+        state
+            .tenants
+            .update_tenant(&root_tid, None, Some(settings), None)
+            .unwrap();
+        let ok_form = form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf_token", &login_csrf)
+            .append_pair("username", "breakglass")
+            .append_pair("password", "break-glass-passphrase-14+")
+            .finish();
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::post("/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("{LOGIN_CSRF_COOKIE}={login_csrf}"))
+                    .body(Body::from(ok_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_enforces_per_event_rbac_and_fail_closed_unknown_events() {
+        let state = MgmtState::for_tests();
+        let root_tid = state.root_tenant_id.to_string();
+        let minimal_role = state
+            .rbac
+            .create_role(
+                state.next_id(),
+                root_tid.clone(),
+                "Tenant View Only".to_owned(),
+                String::new(),
+                vec!["tenant.view".to_owned()],
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        let policy_role = state
+            .rbac
+            .create_role(
+                state.next_id(),
+                root_tid.clone(),
+                "Policy Viewer".to_owned(),
+                String::new(),
+                vec!["tenant.view".to_owned(), "policy.view".to_owned()],
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        seed_user_with_role(
+            &state,
+            &root_tid,
+            "tenant_viewer",
+            "tenant-view-pass-14+",
+            &minimal_role.id,
+        );
+        seed_user_with_role(
+            &state,
+            &root_tid,
+            "policy_viewer",
+            "policy-view-pass-14+",
+            &policy_role.id,
+        );
+        let app = full_admin_router(state.clone());
+
+        let (min_cookie, _) =
+            login_cookie_header(&app, "tenant_viewer", "tenant-view-pass-14+").await;
+        let (pol_cookie, _) =
+            login_cookie_header(&app, "policy_viewer", "policy-view-pass-14+").await;
+
+        let min_res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/stream")
+                    .header(header::COOKIE, &min_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(min_res.status(), StatusCode::OK);
+
+        let pol_res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/stream")
+                    .header(header::COOKIE, &pol_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pol_res.status(), StatusCode::OK);
+
+        // Publish privileged and unmapped events followed by a `branding.updated` sentinel.
+        state.publish_live_event(
+            &root_tid,
+            "override_code.issued",
+            json!({ "marker": "SECRET-OVERRIDE" }),
+        );
+        state.publish_live_event(
+            &root_tid,
+            "window.created",
+            json!({ "marker": "SECRET-WINDOW" }),
+        );
+        state.publish_live_event(
+            &root_tid,
+            "exception.created",
+            json!({ "marker": "SECRET-EXCEPTION" }),
+        );
+        state.publish_live_event(
+            &root_tid,
+            "approval.created",
+            json!({ "marker": "SECRET-APPROVAL" }),
+        );
+        state.publish_live_event(
+            &root_tid,
+            "policy.published",
+            json!({ "marker": "POLICY-EVENT" }),
+        );
+        state.publish_live_event(
+            &root_tid,
+            "unmapped.future_secret_event",
+            json!({ "marker": "UNKNOWN-EVENT" }),
+        );
+        state.publish_live_event(
+            &root_tid,
+            "branding.updated",
+            json!({ "marker": "BRANDING-SENTINEL" }),
+        );
+
+        use tokio_stream::StreamExt as _;
+        let mut min_stream = min_res.into_body().into_data_stream();
+        let mut min_collected = String::new();
+        for _ in 0..8 {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), min_stream.next())
+                .await
+                .unwrap();
+            if let Some(Ok(bytes)) = chunk {
+                min_collected.push_str(&String::from_utf8_lossy(&bytes));
+                if min_collected.contains("BRANDING-SENTINEL") {
+                    break;
+                }
+            }
+        }
+        assert!(min_collected.contains("BRANDING-SENTINEL"));
+        assert!(!min_collected.contains("SECRET-OVERRIDE"));
+        assert!(!min_collected.contains("SECRET-WINDOW"));
+        assert!(!min_collected.contains("SECRET-EXCEPTION"));
+        assert!(!min_collected.contains("SECRET-APPROVAL"));
+        assert!(!min_collected.contains("POLICY-EVENT"));
+        assert!(!min_collected.contains("UNKNOWN-EVENT"));
+
+        let mut pol_stream = pol_res.into_body().into_data_stream();
+        let mut pol_collected = String::new();
+        for _ in 0..8 {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), pol_stream.next())
+                .await
+                .unwrap();
+            if let Some(Ok(bytes)) = chunk {
+                pol_collected.push_str(&String::from_utf8_lossy(&bytes));
+                if pol_collected.contains("BRANDING-SENTINEL") {
+                    break;
+                }
+            }
+        }
+        assert!(pol_collected.contains("POLICY-EVENT"));
+        assert!(pol_collected.contains("BRANDING-SENTINEL"));
+        assert!(!pol_collected.contains("SECRET-OVERRIDE"));
+        assert!(!pol_collected.contains("UNKNOWN-EVENT"));
+    }
+
+    #[tokio::test]
+    async fn sse_stream_terminates_on_logout_disable_idle_expiry_and_rbac_revocation() {
+        use tokio_stream::StreamExt as _;
+
+        #[derive(Debug)]
+        struct StepClock(Mutex<i64>);
+        impl palisade_proto::pki::Clock for StepClock {
+            fn now(&self) -> palisade_proto::events::Timestamp {
+                let secs = *self.0.lock().unwrap();
+                palisade_proto::events::Timestamp::from_unix_micros(secs * 1_000_000).unwrap()
+            }
+        }
+
+        let clock = Arc::new(StepClock(Mutex::new(1_780_000_000)));
+        let state = MgmtState::new(
+            crate::mgmt::auth::Argon2Params::for_tests(),
+            Arc::new(crate::token::MemoryTokenStore::default()),
+            None,
+            None,
+            clock.clone(),
+        );
+        let root_tid = state.root_tenant_id.to_string();
+        let uid = seed_user_with_role(
+            &state,
+            &root_tid,
+            "sse_user",
+            "sse-lifecycle-pass-14+",
+            "builtin:super_admin",
+        );
+        let app = full_admin_router(state.clone());
+
+        // 1. Logout / session revocation terminates stream on next keepalive tick.
+        let (cookie_hdr, _) = login_cookie_header(&app, "sse_user", "sse-lifecycle-pass-14+").await;
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::COOKIE, HeaderValue::from_str(&cookie_hdr).unwrap());
+        let res = sse_stream_with_options(
+            state.clone(),
+            hdrs.clone(),
+            SseConnectionLimits::DEFAULT,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut stream = res.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("event: connected"));
+
+        // Keepalive tick must NOT extend `idle_expires_secs`.
+        let initial_idle = state.auth.list_user_sessions(&uid)[0].idle_expires_secs;
+        let _ka = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let after_ka_idle = state.auth.list_user_sessions(&uid)[0].idle_expires_secs;
+        assert_eq!(
+            after_ka_idle, initial_idle,
+            "SSE keepalive must not extend idle session timeout"
+        );
+
+        // Revoke session -> stream closes promptly without delivering new events.
+        let sess_id = state.auth.list_user_sessions(&uid)[0].id.clone();
+        assert!(state.auth.revoke_session(&sess_id, state.now_secs()));
+        state.publish_live_event(&root_tid, "policy.published", json!({ "after": "revoke" }));
+        let mut saw_after_revoke = false;
+        let mut ended = false;
+        for _ in 0..4 {
+            match tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .unwrap()
+            {
+                Some(Ok(bytes)) => {
+                    if String::from_utf8_lossy(&bytes).contains("after") {
+                        saw_after_revoke = true;
+                    }
+                }
+                None => {
+                    ended = true;
+                    break;
+                }
+                Some(Err(e)) => panic!("unexpected stream error: {e}"),
+            }
+        }
+        assert!(!saw_after_revoke);
+        assert!(
+            ended,
+            "stream must terminate promptly after session revocation"
+        );
+
+        // 2. Idle expiry terminates stream when clock advances past idle timeout.
+        let (cookie2, _) = login_cookie_header(&app, "sse_user", "sse-lifecycle-pass-14+").await;
+        let mut hdrs2 = HeaderMap::new();
+        hdrs2.insert(header::COOKIE, HeaderValue::from_str(&cookie2).unwrap());
+        let res2 = sse_stream_with_options(
+            state.clone(),
+            hdrs2,
+            SseConnectionLimits::DEFAULT,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(res2.status(), StatusCode::OK);
+        let mut stream2 = res2.into_body().into_data_stream();
+        let _ = tokio::time::timeout(Duration::from_secs(1), stream2.next())
+            .await
+            .unwrap();
+        *clock.0.lock().unwrap() += 3600;
+        let mut ended2 = false;
+        for _ in 0..4 {
+            if tokio::time::timeout(Duration::from_secs(1), stream2.next())
+                .await
+                .unwrap()
+                .is_none()
+            {
+                ended2 = true;
+                break;
+            }
+        }
+        assert!(
+            ended2,
+            "stream must terminate when session idle timeout expires"
+        );
+
+        // 3. Dynamic RBAC permission revocation stops delivery of revoked domain events
+        //    and terminates the stream once `tenant.view` is revoked.
+        let role_pol = state
+            .rbac
+            .create_role(
+                state.next_id(),
+                root_tid.clone(),
+                "Dynamic Policy".to_owned(),
+                String::new(),
+                vec!["policy.view".to_owned()],
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        let role_ten = state
+            .rbac
+            .create_role(
+                state.next_id(),
+                root_tid.clone(),
+                "Dynamic Tenant".to_owned(),
+                String::new(),
+                vec!["tenant.view".to_owned()],
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        let uid2 = seed_user_with_role(
+            &state,
+            &root_tid,
+            "rbac_user",
+            "sse-rbac-revoke-14+",
+            &role_ten.id,
+        );
+        let pol_binding_id = state.next_id().to_string();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: pol_binding_id.clone(),
+                    principal_id: uid2.clone(),
+                    role_id: role_pol.id,
+                    scope: RoleScope {
+                        tenant_id: root_tid.clone(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: Vec::new(),
+                        policy_ids: Vec::new(),
+                        rule_group_ids: Vec::new(),
+                    },
+                    source: BindingSource::Manual,
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    granted_by: Some("seed".to_owned()),
+                },
+                None,
+            )
+            .unwrap();
+        let (cookie3, _) = login_cookie_header(&app, "rbac_user", "sse-rbac-revoke-14+").await;
+        let mut hdrs3 = HeaderMap::new();
+        hdrs3.insert(header::COOKIE, HeaderValue::from_str(&cookie3).unwrap());
+        let res3 = sse_stream_with_options(
+            state.clone(),
+            hdrs3,
+            SseConnectionLimits::DEFAULT,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(res3.status(), StatusCode::OK);
+        let mut stream3 = res3.into_body().into_data_stream();
+        let _ = tokio::time::timeout(Duration::from_secs(1), stream3.next())
+            .await
+            .unwrap();
+
+        // Revoke `policy.view` binding while keeping `tenant.view`.
+        assert!(state.rbac.revoke_binding(&pol_binding_id));
+        state.publish_live_event(
+            &root_tid,
+            "policy.published",
+            json!({ "marker": "REVOKED-POL" }),
+        );
+        state.publish_live_event(
+            &root_tid,
+            "branding.updated",
+            json!({ "marker": "STILL-ALLOWED" }),
+        );
+        let mut collected3 = String::new();
+        for _ in 0..8 {
+            if let Some(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(1), stream3.next())
+                .await
+                .unwrap()
+            {
+                collected3.push_str(&String::from_utf8_lossy(&bytes));
+                if collected3.contains("STILL-ALLOWED") {
+                    break;
+                }
+            }
+        }
+        assert!(collected3.contains("STILL-ALLOWED"));
+        assert!(!collected3.contains("REVOKED-POL"));
+
+        // Disable user -> stream terminates immediately on next event/keepalive.
+        assert!(
+            state
+                .auth
+                .set_user_active(&uid2, false, state.now_secs())
+                .is_ok()
+        );
+        state.publish_live_event(
+            &root_tid,
+            "branding.updated",
+            json!({ "marker": "POST-DISABLE" }),
+        );
+        let mut ended3 = false;
+        for _ in 0..4 {
+            match tokio::time::timeout(Duration::from_secs(1), stream3.next())
+                .await
+                .unwrap()
+            {
+                Some(Ok(bytes)) => {
+                    assert!(!String::from_utf8_lossy(&bytes).contains("POST-DISABLE"));
+                }
+                None => {
+                    ended3 = true;
+                    break;
+                }
+                Some(Err(e)) => panic!("unexpected stream error: {e}"),
+            }
+        }
+        assert!(
+            ended3,
+            "stream must terminate once user account is disabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_stream_enforces_global_tenant_and_principal_connection_caps_with_raii_release() {
+        let state = MgmtState::for_tests();
+        let root_tid = state.root_tenant_id.to_string();
+        let child = state
+            .tenants
+            .create_tenant(
+                state.next_id(),
+                Some(root_tid.clone()),
+                TenantKind::Organisation,
+                "sse-child".to_owned(),
+                "SSE Child".to_owned(),
+                TenantSettings::default(),
+                None,
+            )
+            .unwrap();
+        let app = full_admin_router(state.clone());
+
+        let make_headers = |username: &str, tenant_id: &str| {
+            seed_user_with_role(
+                &state,
+                tenant_id,
+                username,
+                "sse-cap-passphrase-14+",
+                "builtin:super_admin",
+            );
+            (username.to_owned(), tenant_id.to_owned())
+        };
+        let u1 = make_headers("cap_u1", &root_tid);
+        let u2 = make_headers("cap_u2", &root_tid);
+        let u3 = make_headers("cap_u3", &root_tid);
+        let c1 = make_headers("cap_c1", &child.id);
+        let c2 = make_headers("cap_c2", &child.id);
+
+        let login_hdrs = |user: (String, String)| {
+            let app = app.clone();
+            async move {
+                let form = form_urlencoded::Serializer::new(String::new())
+                    .append_pair("csrf_token", "cap-csrf")
+                    .append_pair("tenant", &user.1)
+                    .append_pair("username", &user.0)
+                    .append_pair("password", "sse-cap-passphrase-14+")
+                    .finish();
+                let res = app
+                    .oneshot(
+                        Request::post("/login")
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .header(header::COOKIE, format!("{LOGIN_CSRF_COOKIE}=cap-csrf"))
+                            .body(Body::from(form))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::SEE_OTHER);
+                let cookies = extract_set_cookies(res.headers());
+                let sess = cookies.get(SESSION_COOKIE_NAME).unwrap();
+                let csrf = cookies.get(CSRF_COOKIE_NAME).unwrap();
+                let mut h = HeaderMap::new();
+                h.insert(
+                    header::COOKIE,
+                    HeaderValue::from_str(&format!(
+                        "{SESSION_COOKIE_NAME}={sess}; {CSRF_COOKIE_NAME}={csrf}"
+                    ))
+                    .unwrap(),
+                );
+                h
+            }
+        };
+
+        let h_u1 = login_hdrs(u1).await;
+        let h_u2 = login_hdrs(u2).await;
+        let h_u3 = login_hdrs(u3).await;
+        let h_c1 = login_hdrs(c1).await;
+        let h_c2 = login_hdrs(c2).await;
+
+        let limits = SseConnectionLimits {
+            max_global: 3,
+            max_per_tenant: 2,
+            max_per_principal: 1,
+        };
+
+        // Principal cap: u1 gets 1 stream, 2nd returns 429.
+        let s_u1 =
+            sse_stream_with_options(state.clone(), h_u1.clone(), limits, Duration::from_secs(15))
+                .await;
+        assert_eq!(s_u1.status(), StatusCode::OK);
+        let s_u1_dup =
+            sse_stream_with_options(state.clone(), h_u1.clone(), limits, Duration::from_secs(15))
+                .await;
+        assert_eq!(s_u1_dup.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Tenant cap (2): u2 succeeds, u3 in same tenant returns 429.
+        let s_u2 =
+            sse_stream_with_options(state.clone(), h_u2.clone(), limits, Duration::from_secs(15))
+                .await;
+        assert_eq!(s_u2.status(), StatusCode::OK);
+        let s_u3 =
+            sse_stream_with_options(state.clone(), h_u3.clone(), limits, Duration::from_secs(15))
+                .await;
+        assert_eq!(s_u3.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Global cap (3): c1 in child tenant succeeds, c2 in child tenant returns 429.
+        let s_c1 =
+            sse_stream_with_options(state.clone(), h_c1.clone(), limits, Duration::from_secs(15))
+                .await;
+        assert_eq!(s_c1.status(), StatusCode::OK);
+        let s_c2 =
+            sse_stream_with_options(state.clone(), h_c2.clone(), limits, Duration::from_secs(15))
+                .await;
+        assert_eq!(s_c2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Dropping s_u1 releases the RAII guard immediately so u1 can reconnect.
+        drop(s_u1);
+        let s_u1_again =
+            sse_stream_with_options(state.clone(), h_u1, limits, Duration::from_secs(15)).await;
+        assert_eq!(s_u1_again.status(), StatusCode::OK);
+        drop((s_u1_again, s_u2, s_c1));
     }
 }

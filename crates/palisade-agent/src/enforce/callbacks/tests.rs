@@ -100,6 +100,77 @@ fn acceptance_word_processor_spawning_cmd_is_denied_with_lineage() {
 }
 
 #[test]
+fn unresolved_creator_never_falls_back_to_spoofed_parent() {
+    let mut d = decider(SubsystemProcessMode::Allow);
+    d.record_existing(
+        DriverProcessKey {
+            pid: 1000,
+            start_key: 10,
+        },
+        r"C:\Windows\explorer.exe",
+        &ImageFacts::default(),
+    );
+
+    // Creator PID 9999 was started before the driver (or evicted from tracker)
+    // and spoofs explorer.exe (1000, 10) as parent_pid.
+    let spoofed = create(
+        10,
+        3001,
+        31,
+        (1000, 10),
+        (9999, 99),
+        r"C:\Windows\System32\cmd.exe",
+        "cmd.exe /c whoami",
+    );
+    let decision = d.decide(&spoofed, &ImageFacts::default(), 3_000, TraceId([3; 16]));
+    let lineage = &decision.verdict.lineage;
+    assert_eq!(lineage.declared_parent.as_deref(), Some("explorer.exe"));
+    assert_eq!(
+        lineage.creator, None,
+        "unresolved creator must not be replaced by spoofed declared_parent"
+    );
+    assert!(lineage.unresolved_creator);
+    assert!(lineage.parent_spoof_detected);
+
+    // PID-reuse mismatch (same PID 1000, different start_key 99) also flags spoof.
+    let reused_spoof = create(
+        11,
+        3002,
+        32,
+        (1000, 10),
+        (1000, 99),
+        r"C:\Windows\System32\cmd.exe",
+        "cmd.exe /c whoami",
+    );
+    let reused_decision = d.decide(
+        &reused_spoof,
+        &ImageFacts::default(),
+        3_100,
+        TraceId([4; 16]),
+    );
+    assert!(reused_decision.verdict.lineage.unresolved_creator);
+    assert!(reused_decision.verdict.lineage.parent_spoof_detected);
+
+    // When creator_pid == 0 (no creator supplied), declared_parent is used without false spoof.
+    let no_creator = create(
+        12,
+        3003,
+        33,
+        (1000, 10),
+        (0, 0),
+        r"C:\Windows\System32\notepad.exe",
+        "notepad.exe",
+    );
+    let clean = d.decide(&no_creator, &ImageFacts::default(), 3_200, TraceId([5; 16]));
+    assert!(!clean.verdict.lineage.parent_spoof_detected);
+    assert!(!clean.verdict.lineage.unresolved_creator);
+    assert_eq!(
+        clean.verdict.lineage.creator.as_deref(),
+        Some("explorer.exe")
+    );
+}
+
+#[test]
 fn acceptance_subsystem_process_policy() {
     let mut pico = create(9, 4000, 40, (1000, 10), (1000, 10), "", "");
     pico.flags |= PROCESS_FLAG_SUBSYSTEM;

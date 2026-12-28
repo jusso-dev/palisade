@@ -25,11 +25,12 @@ use palisade_core::driver_abi::{
     CallbackConfigMsg, DriverFailureMode, IMAGE_FLAG_CONFLICTING_ARCH,
     IMAGE_FLAG_HAS_SECTION_VERDICT, IMAGE_FLAG_MAIN_IMAGE_MISMATCH, IMAGE_FLAG_PRIMARY_IMAGE,
     IMAGE_FLAG_SECTION_SYNC_OFF, IMAGE_FLAG_SYSTEM_MODE, IMAGE_FLAG_UNATTRIBUTED, ImageLoadMsg,
-    PROCESS_FLAG_APPCONTAINER, PROCESS_FLAG_CMDLINE_TRUNCATED, PROCESS_FLAG_FILE_OBJECT_MISSING,
-    PROCESS_FLAG_IMAGE_PATH_TRUNCATED, PROCESS_FLAG_SUBSYSTEM, PROCESS_TAG_SUBSYSTEM,
-    ProcessCreateMsg, ProcessExitMsg, ProtectProcessMsg, SubsystemProcessMode,
-    THREAD_FLAG_IMAGE_BACKED, THREAD_FLAG_INJECTION_ORIGIN, THREAD_FLAG_REMOTE,
-    THREAD_FLAG_START_UNKNOWN, ThreadCreateMsg, VerdictAction, VerdictReply,
+    MAX_ABI_PATH_BYTES, PROCESS_FLAG_APPCONTAINER, PROCESS_FLAG_CMDLINE_TRUNCATED,
+    PROCESS_FLAG_FILE_OBJECT_MISSING, PROCESS_FLAG_IMAGE_PATH_TRUNCATED, PROCESS_FLAG_SUBSYSTEM,
+    PROCESS_TAG_POLICY_PROTECTED, PROCESS_TAG_PROTECTED, PROCESS_TAG_SUBSYSTEM,
+    PROCESS_TAG_TRUSTED, ProcessCreateMsg, ProcessExitMsg, ProtectProcessMsg, RegistryOperation,
+    SelectorKind, SubsystemProcessMode, THREAD_FLAG_IMAGE_BACKED, THREAD_FLAG_INJECTION_ORIGIN,
+    THREAD_FLAG_REMOTE, THREAD_FLAG_START_UNKNOWN, ThreadCreateMsg, VerdictAction, VerdictReply,
 };
 
 use crate::context::{ContextTable, ProcessContext};
@@ -39,6 +40,12 @@ use crate::ring::{AsyncRecord, EventRing};
 
 /// Longest break-glass window the driver honours, whatever the agent asks (4 hours).
 pub const MAX_BREAK_GLASS_MS: u64 = 4 * 60 * 60 * 1_000;
+
+/// Process tags that mark a context entry as security-protected and
+/// non-evictable under table pressure (`PROCESS_TAG_SUBSYSTEM` alone is
+/// evictable so untrusted subsystem processes cannot exhaust the table).
+const NON_EVICTABLE_TAGS: u32 =
+    PROCESS_TAG_PROTECTED | PROCESS_TAG_TRUSTED | PROCESS_TAG_POLICY_PROTECTED;
 
 /// Process ID of the System process; it and the idle process are never
 /// treated as remote-thread creators or registry tamperers.
@@ -178,6 +185,11 @@ pub struct HandleOp {
     pub caller_pid: u32,
     /// Caller start key, or `0` when not read (the PID alone is used).
     pub caller_start_key: u64,
+    /// For duplications, the process receiving the duplicated handle (`0` when
+    /// not a duplication or unknown).
+    pub duplicate_target_pid: u32,
+    /// Start key of the process receiving the duplicated handle (`0` when unknown).
+    pub duplicate_target_start_key: u64,
     /// Target process (owning process for thread objects).
     pub target_pid: u32,
     /// Target start key, or `0` when not read (the PID alone is used).
@@ -310,23 +322,92 @@ impl<const P: usize, const R: usize> CallbackEngine<P, R> {
         true
     }
 
+    fn image_matches_any_rule(&self, image_file_id: &[u8; 16]) -> bool {
+        if *image_file_id == [0; 16] {
+            return false;
+        }
+        let img_kind = SelectorKind::ImageFileId as u32;
+        self.config.active_rules().iter().any(|rule| {
+            rule.objects != 0
+                && rule.rights_mask != 0
+                && ((rule.source.kind == img_kind && rule.source.file_id == *image_file_id)
+                    || (rule.target.kind == img_kind && rule.target.file_id == *image_file_id))
+        })
+    }
+
+    /// Evicts one non-protected process context slot to make room for a
+    /// protected, trusted, or rule-matched process when the table is full.
+    ///
+    /// Entries carrying any [`NON_EVICTABLE_TAGS`] bit (`PROTECTED`, `TRUSTED`,
+    /// `POLICY_PROTECTED`) are never evicted. Eviction priority prefers:
+    /// 1. Untagged (`tags == 0`), non-rule-matched entries;
+    /// 2. Subsystem-only (`PROCESS_TAG_SUBSYSTEM` without protection tags),
+    ///    non-rule-matched entries;
+    /// 3. When `allow_rule_matched` is `true` (used by [`Self::protect_process`]),
+    ///    any remaining non-protected entry (including rule-matched ones).
+    fn evict_unprotected_slot(&mut self, allow_rule_matched: bool) -> bool {
+        let mut plain_victim: Option<(u32, u64)> = None;
+        let mut subsystem_victim: Option<(u32, u64)> = None;
+        let mut rule_victim: Option<(u32, u64)> = None;
+        for ctx in self.contexts.iter() {
+            if ctx.tags & NON_EVICTABLE_TAGS != 0 {
+                continue;
+            }
+            if !self.image_matches_any_rule(&ctx.image_file_id) {
+                if ctx.tags == 0 {
+                    if plain_victim.is_none_or(|(_, key)| ctx.start_key < key) {
+                        plain_victim = Some((ctx.pid, ctx.start_key));
+                    }
+                } else if subsystem_victim.is_none_or(|(_, key)| ctx.start_key < key) {
+                    subsystem_victim = Some((ctx.pid, ctx.start_key));
+                }
+            } else if allow_rule_matched && rule_victim.is_none_or(|(_, key)| ctx.start_key < key) {
+                rule_victim = Some((ctx.pid, ctx.start_key));
+            }
+        }
+        let Some((pid, start_key)) = plain_victim.or(subsystem_victim).or(rule_victim) else {
+            return false;
+        };
+        self.contexts.remove(pid, start_key).is_some()
+    }
+
     /// Sets and clears protection tags on one live process instance. A
     /// process the table does not know yet (it started before the driver)
-    /// gets an entry. Returns `false` when the table is full.
+    /// gets an entry; if the table is full and the resulting entry carries
+    /// protection or trust tags, an unprotected slot (including untrusted
+    /// subsystem-only processes) is evicted so untrusted PID churn cannot cause
+    /// self-protection to fail open. Returns `false` when the ABI major version
+    /// differs, another live instance already occupies `msg.pid`, or every slot
+    /// holds a protected/trusted process.
     pub fn protect_process(&mut self, msg: &ProtectProcessMsg) -> bool {
+        if crate::abi_major(msg.abi_version) != crate::abi_major(ABI_VERSION) {
+            return false;
+        }
         if let Some(ctx) = self.contexts.get_instance_mut(msg.pid, msg.start_key) {
             ctx.tags = (ctx.tags | msg.add_tags) & !msg.remove_tags;
             return true;
+        }
+        if self.contexts.get(msg.pid).is_some() {
+            // A different live instance already owns this PID; refuse to clobber
+            // it with a stale ProtectProcess message.
+            return false;
         }
         let mut ctx = ProcessContext::new(msg.pid, msg.start_key, [0; 16]);
         ctx.tags = msg.add_tags & !msg.remove_tags;
         ctx.primary_image_seen = true;
         ctx.initial_thread_seen = true;
+        if self.contexts.len() >= P && ctx.tags & NON_EVICTABLE_TAGS != 0 {
+            let _ = self.evict_unprotected_slot(true);
+        }
         self.contexts.insert(ctx).is_ok()
     }
 
-    /// Opens or closes a break-glass maintenance window (E09).
+    /// Opens or closes a break-glass maintenance window (E09). A message for
+    /// another ABI major version is ignored.
     pub fn break_glass(&mut self, msg: &BreakGlassMsg, now_ms: u64) {
+        if crate::abi_major(msg.abi_version) != crate::abi_major(ABI_VERSION) {
+            return;
+        }
         self.break_glass_until_ms = (msg.active != 0)
             .then(|| now_ms.saturating_add(u64::from(msg.duration_ms).min(MAX_BREAK_GLASS_MS)));
     }
@@ -421,6 +502,12 @@ impl<const P: usize, const R: usize> CallbackEngine<P, R> {
         ctx.creator_pid = info.creator_pid;
         if info.is_subsystem_process {
             ctx.tags |= PROCESS_TAG_SUBSYSTEM;
+        }
+        if self.contexts.len() >= P
+            && self.contexts.get(info.pid).is_none()
+            && self.image_matches_any_rule(&info.image_file_id)
+        {
+            let _ = self.evict_unprotected_slot(false);
         }
         // A full table only loses attribution; it never blocks a launch.
         let _ = self.contexts.insert(ctx);
@@ -604,8 +691,11 @@ impl<const P: usize, const R: usize> CallbackEngine<P, R> {
 
     /// Handle pre-operation: returns the access mask to grant.
     pub fn on_handle(&mut self, op: &HandleOp, now_ms: u64) -> HandleDecision {
+        let duplicate_target = (op.duplicate && op.duplicate_target_pid != 0)
+            .then(|| self.party(op.duplicate_target_pid, op.duplicate_target_start_key));
         let req = HandleRequest {
             caller: self.party(op.caller_pid, op.caller_start_key),
+            duplicate_target,
             target: self.party(op.target_pid, op.target_start_key),
             thread_object: op.thread_object,
             duplicate: op.duplicate,
@@ -632,10 +722,12 @@ impl<const P: usize, const R: usize> CallbackEngine<P, R> {
         decision
     }
 
-    /// Registry pre-operation for a write. Returns the verdict; a reported
-    /// or denied write is queued as a record.
-    pub fn on_registry(&mut self, write: &RegistryWrite<'_>, now_ms: u64) -> RegistryVerdict {
-        let target = registry::classify(write.key_path);
+    fn evaluate_registry_target(
+        &mut self,
+        write: &RegistryWrite<'_>,
+        target: RegistryTarget,
+        now_ms: u64,
+    ) -> RegistryVerdict {
         if target == RegistryTarget::ImageExecutionOptions
             && self.config.flags & CONFIG_FLAG_REPORT_IFEO == 0
         {
@@ -666,6 +758,84 @@ impl<const P: usize, const R: usize> CallbackEngine<P, R> {
             self.ring.push(AsyncRecord::RegistryAccess(rec));
         }
         verdict
+    }
+
+    /// Registry pre-operation for a write. Returns the verdict; a reported
+    /// or denied write is queued as a record.
+    pub fn on_registry(&mut self, write: &RegistryWrite<'_>, now_ms: u64) -> RegistryVerdict {
+        let target = registry::classify(write.key_path);
+        self.evaluate_registry_target(write, target, now_ms)
+    }
+
+    /// Registry pre-operation for whole-subtree mutations (`RestoreKey`,
+    /// `ReplaceKey`, `UnLoadKey`), blocking writes targeting ancestors of
+    /// protected keys in addition to the protected keys themselves.
+    pub fn on_registry_subtree(
+        &mut self,
+        write: &RegistryWrite<'_>,
+        now_ms: u64,
+    ) -> RegistryVerdict {
+        let target = registry::classify_subtree_op(write.key_path);
+        self.evaluate_registry_target(write, target, now_ms)
+    }
+
+    /// Registry pre-operation for `RenameKey`, checking both the source key
+    /// path (including ancestors of protected keys) and the destination key
+    /// path formed by replacing the source leaf with `new_name`.
+    pub fn on_registry_rename(
+        &mut self,
+        write: &RegistryWrite<'_>,
+        new_name: &str,
+        now_ms: u64,
+    ) -> RegistryVerdict {
+        let src_target = registry::classify_subtree_op(write.key_path);
+        if src_target == RegistryTarget::AgentKey {
+            return self.evaluate_registry_target(write, src_target, now_ms);
+        }
+        let dest =
+            registry::rename_destination_path::<MAX_ABI_PATH_BYTES>(write.key_path, new_name);
+        let dest_target = registry::classify_subtree_op(dest.as_str());
+        if dest_target == RegistryTarget::AgentKey {
+            let dest_write = RegistryWrite {
+                key_path: dest.as_str(),
+                ..*write
+            };
+            return self.evaluate_registry_target(&dest_write, dest_target, now_ms);
+        }
+        if src_target == RegistryTarget::ImageExecutionOptions {
+            return self.evaluate_registry_target(write, src_target, now_ms);
+        }
+        if dest_target == RegistryTarget::ImageExecutionOptions {
+            let dest_write = RegistryWrite {
+                key_path: dest.as_str(),
+                ..*write
+            };
+            return self.evaluate_registry_target(&dest_write, dest_target, now_ms);
+        }
+        RegistryVerdict::Allow
+    }
+
+    /// Registry pre-operation when the key object's kernel path could not be
+    /// resolved (for example `CmCallbackGetKeyObjectIDEx` failed).
+    ///
+    /// Fails closed for untrusted user-mode callers when registry protection
+    /// is enabled and break-glass is inactive, while preserving safe System,
+    /// trusted, break-glass, and unprotected operations.
+    pub fn on_registry_unresolvable(
+        &mut self,
+        caller_pid: u32,
+        caller_start_key: u64,
+        operation: RegistryOperation,
+        now_ms: u64,
+    ) -> RegistryVerdict {
+        let write = RegistryWrite {
+            caller_pid,
+            caller_start_key,
+            operation,
+            key_path: "<unresolvable>",
+            value_name: "",
+        };
+        self.evaluate_registry_target(&write, RegistryTarget::AgentKey, now_ms)
     }
 }
 

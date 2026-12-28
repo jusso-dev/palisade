@@ -942,7 +942,7 @@ fn block_map_coverage_limits_and_deflate_boundaries() {
         }
     }
 
-    // Stream without final empty DEFLATE block is corrupt.
+    // Stream without final empty DEFLATE block is corrupt (in both zip::read and fused blockmap::verify).
     let cut = AppxBuilder::package().build_with(&ZipStyle {
         no_final_block: true,
         ..ZipStyle::default()
@@ -952,6 +952,44 @@ fn block_map_coverage_limits_and_deflate_boundaries() {
         ca.read(ca.member("assets/big.bin").unwrap()),
         Err(ZipError::Corrupt(_))
     ));
+    let raw_no_final = raw[..raw.len() - 2].to_vec();
+    let no_final_pkg = AppxBuilder::package().build_with(&ZipStyle {
+        raw_deflate: Some(("assets/big.bin".into(), raw_no_final)),
+        ..ZipStyle::packaging_tool()
+    });
+    let nfa = Archive::parse(&no_final_pkg).unwrap();
+    let nfa_xml = with_block_sizes(&block_map_xml(&nfa), "assets\\big.bin", Some(&sizes));
+    assert!(matches!(
+        blockmap::verify(&blockmap::parse(nfa_xml.as_bytes()).unwrap(), &nfa),
+        Err(BlockMapError::Size(_))
+    ));
+
+    // Package-wide expansion-ratio budget rejects highly compressible zip bombs before inflating.
+    // 512 * 64 KiB = 32 MiB uncompressed from ~216 KiB compressed (exceeds 32x + 16 MiB headroom).
+    let (raw_bomb, bomb_sizes) = deflate_zero_blocks(512);
+    let mut bomb = AppxBuilder::package();
+    bomb.files.push(File {
+        name: "assets/bomb.bin".into(),
+        data: vec![0_u8; 512 * 65536],
+        deflate: true,
+    });
+    let bomb_data = bomb.build_with(&ZipStyle {
+        raw_deflate: Some(("assets/bomb.bin".into(), raw_bomb)),
+        ..ZipStyle::packaging_tool()
+    });
+    let bomb_archive = Archive::parse(&bomb_data).unwrap();
+    let bomb_xml = with_block_sizes(
+        &block_map_xml(&bomb_archive),
+        "assets\\bomb.bin",
+        Some(&bomb_sizes),
+    );
+    assert_eq!(
+        blockmap::verify(
+            &blockmap::parse(bomb_xml.as_bytes()).unwrap(),
+            &bomb_archive
+        ),
+        Err(BlockMapError::ExpansionLimit)
+    );
 
     // Cut mid-DEFLATE-block where data happens to contain `00 00 ff ff`.
     fn stored(data: &[u8]) -> Vec<u8> {

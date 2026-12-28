@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::branding::BrandingConfig;
-use crate::html::{Html, bidi_ltr_code, el};
+use crate::html::{Html, bidi_ltr_code, el, url_encode};
 use crate::i18n::{LocaleCatalogue, TranslationLintReport};
 use crate::shell::{
     ApiAction, ConsoleContext, api_form, form_field, render_api_button, render_app_shell,
@@ -120,7 +120,7 @@ pub fn render_settings_page(ctx: &ConsoleContext, view: &SettingsView) -> Html {
         .opt_child(ctx.can("tenant.update").then(|| {
             api_form(
                 "PATCH",
-                &format!("/api/v1/tenants/{}", view.tenant_id),
+                &format!("/api/v1/tenants/{}", url_encode(&view.tenant_id)),
                 "Tenant settings saved",
             )
             .child(form_field(
@@ -249,7 +249,7 @@ pub fn render_settings_page(ctx: &ConsoleContext, view: &SettingsView) -> Html {
                         label: "Revoke",
                         class: "btn btn-danger-quiet",
                         method: "DELETE",
-                        path: &format!("/api/v1/auth/sessions/{}", s.id),
+                        path: &format!("/api/v1/auth/sessions/{}", url_encode(&s.id)),
                         body: "",
                         reason_field: None,
                         consequence: "Whoever uses this session is signed out at once.",

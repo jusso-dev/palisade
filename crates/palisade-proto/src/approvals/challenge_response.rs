@@ -40,6 +40,14 @@ pub const HARD_MAX_GRANT_DAYS: u16 = 120;
 pub const DEFAULT_MAX_ATTEMPTS: u8 = 3;
 /// Default lockout duration after failed attempts (1 hour).
 pub const DEFAULT_LOCKOUT_SECS: i64 = 3_600;
+/// Maximum accepted base64url length for a sealed `PLR1.` long request (16 KiB).
+pub const MAX_LONG_REQUEST_WIRE_BYTES: usize = 16 * 1024;
+/// Maximum accepted base64url length for a `.palgrant` payload (16 KiB).
+pub const MAX_PALGRANT_PAYLOAD_B64_LEN: usize = 16 * 1024;
+/// Maximum accepted base64url length for an Ed25519 `.palgrant` signature.
+const MAX_PALGRANT_SIGNATURE_B64_LEN: usize = 128;
+/// Maximum concurrent request IDs tracked by [`ChallengeAttemptTracker`].
+const MAX_TRACKED_REQUESTS: usize = 4_096;
 /// Challenge/response 8-digit modulus (`10^8`).
 const CODE_MODULUS_8: u64 = 100_000_000;
 
@@ -689,10 +697,24 @@ pub struct SealedLongRequest {
 impl SealedLongRequest {
     /// Seals `payload` to `helpdesk_public_key` using X25519 + HKDF-SHA256 +
     /// ChaCha20-Poly1305.
+    ///
+    /// # Errors
+    ///
+    /// [`CrError::Malformed`] if the wire string would be longer than
+    /// [`Self::from_wire_string`] accepts, or [`CrError::Crypto`].
     pub fn seal(
         payload: &LongRequestPayload,
         helpdesk_public_key: &[u8; 32],
     ) -> Result<Self, CrError> {
+        let mut buf = serde_json::to_vec(payload)
+            .map_err(|_| CrError::Malformed("long request serialization failed"))?;
+        // Key, nonce and tag travel with the text, all base64url-encoded.
+        let raw_len = buf
+            .len()
+            .saturating_add(32 + 12 + CHACHA20_POLY1305.tag_len());
+        if base64::encoded_len(raw_len, false).is_none_or(|len| len > MAX_LONG_REQUEST_WIRE_BYTES) {
+            return Err(CrError::Malformed("long request exceeds size limit"));
+        }
         let (ephemeral_public, shared) = crypto::x25519_ephemeral_agree(helpdesk_public_key)
             .map_err(|e| CrError::Crypto(e.0))?;
         let key_bytes = derive_long_request_key(&shared, &ephemeral_public, helpdesk_public_key)?;
@@ -703,8 +725,6 @@ impl SealedLongRequest {
         let aead_key = UnboundKey::new(&CHACHA20_POLY1305, &*key_bytes)
             .map(LessSafeKey::new)
             .map_err(|_| CrError::Crypto("invalid ChaCha20-Poly1305 key"))?;
-        let mut buf = serde_json::to_vec(payload)
-            .map_err(|_| CrError::Malformed("long request serialization failed"))?;
         aead_key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
@@ -735,6 +755,9 @@ impl SealedLongRequest {
             .trim()
             .strip_prefix(LONG_REQUEST_PREFIX)
             .ok_or(CrError::Malformed("missing PLR1. prefix"))?;
+        if b64.len() > MAX_LONG_REQUEST_WIRE_BYTES {
+            return Err(CrError::Malformed("sealed request exceeds size limit"));
+        }
         let raw = URL_SAFE_NO_PAD
             .decode(b64)
             .map_err(|_| CrError::Malformed("invalid base64url payload"))?;
@@ -822,7 +845,7 @@ impl ProactiveGrant {
             ));
         }
         if lifetime > max_secs {
-            let days = u16::try_from((lifetime + 86_399) / 86_400).unwrap_or(u16::MAX);
+            let days = u16::try_from(lifetime.saturating_add(86_399) / 86_400).unwrap_or(u16::MAX);
             return Err(CrError::GrantExceedsMaxDays {
                 requested_days: days,
                 max_days: HARD_MAX_GRANT_DAYS,
@@ -845,17 +868,27 @@ pub struct SignedPalGrant {
 
 impl SignedPalGrant {
     /// Signs `grant` with an Ed25519 PKCS#8 private key document.
+    ///
+    /// # Errors
+    ///
+    /// [`CrError::Malformed`] if the encoded payload is longer than
+    /// [`Self::verify_and_decode`] accepts, or another [`CrError`] for an
+    /// invalid lifetime or key.
     pub fn sign_ed25519(grant: &ProactiveGrant, pkcs8_der: &[u8]) -> Result<Self, CrError> {
         grant.validate()?;
         let keypair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8_der)
             .map_err(|_| CrError::Crypto("invalid Ed25519 PKCS#8 key"))?;
         let payload_bytes = serde_json::to_vec(grant)
             .map_err(|_| CrError::Malformed("grant JSON serialization failed"))?;
+        let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_bytes);
+        if payload_b64.len() > MAX_PALGRANT_PAYLOAD_B64_LEN {
+            return Err(CrError::Malformed("payload exceeds size limit"));
+        }
         let signing_input = palgrant_signing_input(&payload_bytes);
         let sig = keypair.sign(&signing_input);
         Ok(Self {
             version: 1,
-            payload_b64: URL_SAFE_NO_PAD.encode(&payload_bytes),
+            payload_b64,
             signature_b64: URL_SAFE_NO_PAD.encode(sig.as_ref()),
         })
     }
@@ -870,6 +903,12 @@ impl SignedPalGrant {
     ) -> Result<ProactiveGrant, CrError> {
         if self.version != 1 {
             return Err(CrError::Malformed("unsupported .palgrant version"));
+        }
+        if self.payload_b64.len() > MAX_PALGRANT_PAYLOAD_B64_LEN {
+            return Err(CrError::Malformed("payload exceeds size limit"));
+        }
+        if self.signature_b64.len() > MAX_PALGRANT_SIGNATURE_B64_LEN {
+            return Err(CrError::Malformed("signature exceeds size limit"));
         }
         let payload_bytes = URL_SAFE_NO_PAD
             .decode(&self.payload_b64)
@@ -891,6 +930,9 @@ impl SignedPalGrant {
         grant.validate()?;
         if grant.endpoint_id != expected_endpoint_id {
             return Err(CrError::GrantNotApplicable("endpoint_id mismatch"));
+        }
+        if now_unix_secs < grant.issued_at_unix_secs {
+            return Err(CrError::GrantNotApplicable("grant not yet valid"));
         }
         if now_unix_secs >= grant.expires_at_unix_secs {
             return Err(CrError::GrantNotApplicable("grant expired"));
@@ -938,6 +980,7 @@ impl Default for LockoutPolicy {
 struct AttemptEntry {
     failed_attempts: u8,
     locked_until_unix_secs: Option<i64>,
+    last_attempt_unix_secs: i64,
 }
 
 /// Outcome of recording a failed C/R attempt (#121).
@@ -975,18 +1018,31 @@ impl ChallengeAttemptTracker {
     }
 
     /// Checks whether `request_id` is currently locked out at `now_unix_secs`.
+    ///
+    /// When every tracked slot holds an active lockout, untracked request IDs
+    /// fail closed with [`CrError::LockedOut`] until the earliest active
+    /// lockout expires.
     pub fn check_not_locked(&mut self, request_id: u64, now_unix_secs: i64) -> Result<(), CrError> {
-        if let Some(entry) = self.entries.get_mut(&request_id)
-            && let Some(until) = entry.locked_until_unix_secs
-        {
-            if now_unix_secs < until {
-                return Err(CrError::LockedOut {
-                    unlock_at_unix_secs: until,
-                });
+        if let Some(entry) = self.entries.get_mut(&request_id) {
+            if let Some(until) = entry.locked_until_unix_secs {
+                if now_unix_secs < until {
+                    return Err(CrError::LockedOut {
+                        unlock_at_unix_secs: until,
+                    });
+                }
+                // Lockout window elapsed; reset counter.
+                entry.failed_attempts = 0;
+                entry.locked_until_unix_secs = None;
             }
-            // Lockout window elapsed; reset counter.
-            entry.failed_attempts = 0;
-            entry.locked_until_unix_secs = None;
+            return Ok(());
+        }
+        if self.policy.max_attempts.is_some_and(|m| m > 0)
+            && let Some(unlock_at_unix_secs) =
+                self.earliest_active_lockout_if_saturated(now_unix_secs)
+        {
+            return Err(CrError::LockedOut {
+                unlock_at_unix_secs,
+            });
         }
         Ok(())
     }
@@ -996,7 +1052,17 @@ impl ChallengeAttemptTracker {
         let Some(limit) = self.policy.max_attempts.filter(|&m| m > 0) else {
             return LockoutDecision::AllowedRetry { remaining: u8::MAX };
         };
+        if !self.entries.contains_key(&request_id)
+            && self.entries.len() >= MAX_TRACKED_REQUESTS
+            && let Err(unlock_at_unix_secs) = self.evict_for_capacity(now_unix_secs)
+        {
+            return LockoutDecision::LockedOut {
+                unlock_at_unix_secs,
+                emit_attempts_exceeded_event: false,
+            };
+        }
         let entry = self.entries.entry(request_id).or_default();
+        entry.last_attempt_unix_secs = now_unix_secs;
         if let Some(until) = entry.locked_until_unix_secs {
             if now_unix_secs < until {
                 return LockoutDecision::LockedOut {
@@ -1020,6 +1086,59 @@ impl ChallengeAttemptTracker {
                 remaining: limit - entry.failed_attempts,
             }
         }
+    }
+
+    fn earliest_active_lockout_if_saturated(&self, now_unix_secs: i64) -> Option<i64> {
+        if self.entries.len() < MAX_TRACKED_REQUESTS {
+            return None;
+        }
+        let mut earliest: Option<i64> = None;
+        for entry in self.entries.values() {
+            match entry.locked_until_unix_secs {
+                Some(until) if now_unix_secs < until => {
+                    earliest = Some(earliest.map_or(until, |cur| cur.min(until)));
+                }
+                _ => return None,
+            }
+        }
+        earliest
+    }
+
+    fn evict_for_capacity(&mut self, now_unix_secs: i64) -> Result<(), i64> {
+        self.entries.retain(|_, entry| {
+            !entry
+                .locked_until_unix_secs
+                .is_some_and(|until| now_unix_secs >= until)
+        });
+        if self.entries.len() < MAX_TRACKED_REQUESTS {
+            return Ok(());
+        }
+        // Only evict the stalest unlocked entry. Never evict an active lockout
+        // (`now < locked_until`); when all slots hold active lockouts, fail
+        // closed with the earliest active unlock timestamp.
+        let victim = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                !e.locked_until_unix_secs
+                    .is_some_and(|until| now_unix_secs < until)
+            })
+            .min_by_key(|(id, e)| (e.last_attempt_unix_secs, **id))
+            .map(|(id, _)| *id);
+        if let Some(id) = victim {
+            self.entries.remove(&id);
+            return Ok(());
+        }
+        let earliest_unlock = self
+            .entries
+            .values()
+            .filter_map(|e| {
+                e.locked_until_unix_secs
+                    .filter(|&until| now_unix_secs < until)
+            })
+            .min()
+            .unwrap_or_else(|| now_unix_secs.saturating_add(self.policy.lockout_duration_secs));
+        Err(earliest_unlock)
     }
 
     /// Clears failure state after a successful response verification.
@@ -1197,5 +1316,213 @@ mod tests {
         );
         // After 1 hour lockout lifts.
         assert!(tracker.check_not_locked(7, t0 + 2 + 3_600).is_ok());
+    }
+
+    #[test]
+    fn grant_bounds_not_before_wire_limits_and_tracker_capacity() {
+        // Extreme i64::MAX expiry must not overflow during lifetime day computation.
+        let extreme = ProactiveGrant {
+            grant_id: "pg-extreme".to_owned(),
+            endpoint_id: "ep-1".to_owned(),
+            user_sid: None,
+            file_sha256_hex: None,
+            action: ChallengeAction::Run,
+            children: ChildrenPolicy::None,
+            issued_at_unix_secs: -10,
+            expires_at_unix_secs: i64::MAX,
+            issued_by: "admin@example.com".to_owned(),
+            reason: "overflow probe".to_owned(),
+        };
+        assert_eq!(
+            extreme.validate(),
+            Err(CrError::GrantExceedsMaxDays {
+                requested_days: u16::MAX,
+                max_days: HARD_MAX_GRANT_DAYS,
+            })
+        );
+
+        // Oversized PLR1. and .palgrant wire payloads are rejected before base64 decoding.
+        let huge_plr = format!(
+            "{LONG_REQUEST_PREFIX}{}",
+            "A".repeat(MAX_LONG_REQUEST_WIRE_BYTES + 1)
+        );
+        assert!(matches!(
+            SealedLongRequest::from_wire_string(&huge_plr),
+            Err(CrError::Malformed(_))
+        ));
+
+        let pkcs8 = crypto::test_pkcs8(SignatureAlgorithm::Ed25519);
+        let pubkey = SignedPalGrant::ed25519_public_key_from_pkcs8(&pkcs8).unwrap();
+        let huge_grant = SignedPalGrant {
+            version: 1,
+            payload_b64: "A".repeat(MAX_PALGRANT_PAYLOAD_B64_LEN + 1),
+            signature_b64: "A".repeat(86),
+        };
+        assert!(matches!(
+            huge_grant.verify_and_decode(&pubkey, "ep-1", 1_700_000_000),
+            Err(CrError::Malformed(_))
+        ));
+
+        // Future-dated grant is rejected before issued_at_unix_secs.
+        let future = ProactiveGrant {
+            grant_id: "pg-future".to_owned(),
+            endpoint_id: "ep-1".to_owned(),
+            user_sid: None,
+            file_sha256_hex: Some("cc".repeat(32)),
+            action: ChallengeAction::Run,
+            children: ChildrenPolicy::None,
+            issued_at_unix_secs: 1_700_010_000,
+            expires_at_unix_secs: 1_700_010_000 + 3_600,
+            issued_by: "admin@example.com".to_owned(),
+            reason: "scheduled".to_owned(),
+        };
+        let signed_future = SignedPalGrant::sign_ed25519(&future, &pkcs8).unwrap();
+        assert_eq!(
+            signed_future.verify_and_decode(&pubkey, "ep-1", 1_700_009_999),
+            Err(CrError::GrantNotApplicable("grant not yet valid"))
+        );
+
+        // Tracker stays bounded at MAX_TRACKED_REQUESTS and keeps active lockouts under flood.
+        let mut tracker = ChallengeAttemptTracker::new(LockoutPolicy::default());
+        let t0 = 1_700_000_000;
+        for _ in 0..3 {
+            tracker.record_failure(42, t0);
+        }
+        assert!(matches!(
+            tracker.check_not_locked(42, t0 + 10),
+            Err(CrError::LockedOut { .. })
+        ));
+        for req_id in 100..u64::try_from(MAX_TRACKED_REQUESTS + 500).unwrap() {
+            tracker.record_failure(req_id, t0 + 10);
+        }
+        assert!(tracker.entries.len() <= MAX_TRACKED_REQUESTS);
+        assert!(matches!(
+            tracker.check_not_locked(42, t0 + 10),
+            Err(CrError::LockedOut { .. })
+        ));
+    }
+
+    #[test]
+    fn sealing_accepts_exactly_what_the_wire_decoder_does() {
+        let helpdesk = HelpdeskKeyPair::from_secret_bytes([0x7au8; 32]);
+        let mut payload = LongRequestPayload {
+            endpoint_id: "ep-1".to_owned(),
+            request_id: 999,
+            file_sha256_hex: "aa".repeat(32),
+            path: String::new(),
+            signer: None,
+            version: None,
+            user: "S-1-5-21-1-1001".to_owned(),
+            action: ChallengeAction::Run,
+        };
+        // The most JSON that fits: the decoded limit less key, nonce and tag.
+        let room = MAX_LONG_REQUEST_WIRE_BYTES / 4 * 3 - (32 + 12 + 16);
+        payload.path = "a".repeat(room - serde_json::to_vec(&payload).unwrap().len());
+
+        let wire = SealedLongRequest::seal(&payload, helpdesk.public_key())
+            .unwrap()
+            .to_wire_string();
+        assert_eq!(
+            wire.len(),
+            LONG_REQUEST_PREFIX.len() + MAX_LONG_REQUEST_WIRE_BYTES
+        );
+        let parsed = SealedLongRequest::from_wire_string(&wire).unwrap();
+        assert_eq!(helpdesk.open_long_request(&parsed).unwrap(), payload);
+
+        payload.path.push('a');
+        assert_eq!(
+            SealedLongRequest::seal(&payload, helpdesk.public_key()),
+            Err(CrError::Malformed("long request exceeds size limit"))
+        );
+    }
+
+    #[test]
+    fn signing_accepts_exactly_what_grant_verification_does() {
+        let pkcs8 = crypto::test_pkcs8(SignatureAlgorithm::Ed25519);
+        let pubkey = SignedPalGrant::ed25519_public_key_from_pkcs8(&pkcs8).unwrap();
+        let mut grant = ProactiveGrant {
+            grant_id: "pg-long".to_owned(),
+            endpoint_id: "ep-1".to_owned(),
+            user_sid: None,
+            file_sha256_hex: Some("dd".repeat(32)),
+            action: ChallengeAction::Run,
+            children: ChildrenPolicy::None,
+            issued_at_unix_secs: 1_700_000_000,
+            expires_at_unix_secs: 1_700_000_000 + 3_600,
+            issued_by: "admin@example.com".to_owned(),
+            reason: String::new(),
+        };
+        let room = MAX_PALGRANT_PAYLOAD_B64_LEN / 4 * 3;
+        grant.reason = "a".repeat(room - serde_json::to_vec(&grant).unwrap().len());
+
+        let signed = SignedPalGrant::sign_ed25519(&grant, &pkcs8).unwrap();
+        assert_eq!(signed.payload_b64.len(), MAX_PALGRANT_PAYLOAD_B64_LEN);
+        assert_eq!(
+            signed
+                .verify_and_decode(&pubkey, "ep-1", 1_700_000_100)
+                .unwrap(),
+            grant
+        );
+
+        grant.reason.push('a');
+        assert_eq!(
+            SignedPalGrant::sign_ed25519(&grant, &pkcs8),
+            Err(CrError::Malformed("payload exceeds size limit"))
+        );
+    }
+
+    #[test]
+    fn all_locked_capacity_saturation_fails_closed_without_evicting_active_lockouts() {
+        let mut tracker = ChallengeAttemptTracker::new(LockoutPolicy::default());
+        let t0 = 1_700_000_000;
+        let target_unlock = t0 + DEFAULT_LOCKOUT_SECS;
+
+        // Lock target request_id = 1 at t0 (earliest expiry).
+        for _ in 0..DEFAULT_MAX_ATTEMPTS {
+            tracker.record_failure(1, t0);
+        }
+
+        // Fill all remaining MAX_TRACKED_REQUESTS - 1 slots with active lockouts at t0 + 10.
+        for req_id in 2..=u64::try_from(MAX_TRACKED_REQUESTS).unwrap() {
+            for _ in 0..DEFAULT_MAX_ATTEMPTS {
+                tracker.record_failure(req_id, t0 + 10);
+            }
+        }
+        assert_eq!(tracker.entries.len(), MAX_TRACKED_REQUESTS);
+
+        // Untracked request_id fails closed on both check_not_locked and record_failure
+        // with the earliest active unlock timestamp, without evicting request_id = 1.
+        let untracked = 999_999;
+        assert_eq!(
+            tracker.check_not_locked(untracked, t0 + 20),
+            Err(CrError::LockedOut {
+                unlock_at_unix_secs: target_unlock,
+            })
+        );
+        assert_eq!(
+            tracker.record_failure(untracked, t0 + 20),
+            LockoutDecision::LockedOut {
+                unlock_at_unix_secs: target_unlock,
+                emit_attempts_exceeded_event: false,
+            }
+        );
+        assert_eq!(tracker.entries.len(), MAX_TRACKED_REQUESTS);
+        assert!(!tracker.entries.contains_key(&untracked));
+        assert_eq!(
+            tracker.check_not_locked(1, t0 + 20),
+            Err(CrError::LockedOut {
+                unlock_at_unix_secs: target_unlock,
+            })
+        );
+
+        // Once the earliest lockout expires, expired entries are reclaimed and new IDs are accepted.
+        assert!(tracker.check_not_locked(untracked, target_unlock).is_ok());
+        assert_eq!(
+            tracker.record_failure(untracked, target_unlock),
+            LockoutDecision::AllowedRetry {
+                remaining: DEFAULT_MAX_ATTEMPTS - 1,
+            }
+        );
+        assert!(tracker.entries.len() <= MAX_TRACKED_REQUESTS);
     }
 }

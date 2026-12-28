@@ -254,6 +254,10 @@ pub struct DevicePattern {
     /// A serial number or `*`/`?` wildcard pattern (case-insensitive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
+    /// When `true`, `serial` is matched literally (trimmed, case-insensitive)
+    /// rather than as a `*`/`?` wildcard pattern.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exact_serial: bool,
     /// An instance ID wildcard pattern.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id_pattern: Option<String>,
@@ -285,9 +289,20 @@ impl DevicePattern {
             None => true,
             Some(p) => got.as_deref().is_some_and(|g| wildcard_match_ci(p, g)),
         };
+        let serial_ok = match &self.serial {
+            None => true,
+            Some(p) if self.exact_serial => device
+                .serial
+                .as_deref()
+                .is_some_and(|g| !g.trim().is_empty() && g.trim().eq_ignore_ascii_case(p.trim())),
+            Some(p) => device
+                .serial
+                .as_deref()
+                .is_some_and(|g| wildcard_match_ci(p, g)),
+        };
         id_ok(self.vendor_id, device.vendor_id)
             && id_ok(self.product_id, device.product_id)
-            && text_ok(&self.serial, &device.serial)
+            && serial_ok
             && text_ok(&self.instance_id_pattern, &device.instance_id)
             && text_ok(&self.friendly_name_pattern, &device.friendly_name)
     }
@@ -509,6 +524,11 @@ pub struct StoragePolicy {
 
 const fn yes() -> bool {
     true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// How matching policies combine (#178).

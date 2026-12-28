@@ -1058,6 +1058,18 @@ impl NormalizedPath {
                     }
                 })
     }
+
+    /// Returns whether `self` is `dir` itself (without an alternate data stream) or a descendant
+    /// inside `dir`.
+    ///
+    /// Unlike [`Self::starts_with`], an alternate data stream attached directly to `dir`
+    /// (`<dir>:stream`) returns `false` because its parent directory is `dir`'s parent rather
+    /// than `dir`.
+    #[must_use]
+    pub fn is_within_dir(&self, dir: &Self) -> bool {
+        self.starts_with(dir)
+            && (self.components.len() > dir.components.len() || self.stream.is_none())
+    }
 }
 
 fn root_key(root: &Root) -> String {
@@ -1570,10 +1582,18 @@ mod tests {
         let pf = n(r"c:\program files");
         assert!(
             p.starts_with(&pf)
+                && p.is_within_dir(&pf)
                 && !pf.starts_with(&p)
                 && !n(r"C:\Program FilesX\a").starts_with(&pf)
                 && !n(r"D:\Program Files\a").starts_with(&pf)
         );
+        // Directory-attached ADS is not contained within the directory itself,
+        // while still contained within the directory's parent and usable with rebase.
+        let dir_ads = n(r"C:\Program Files:payload.exe");
+        assert!(dir_ads.starts_with(&pf));
+        assert!(!dir_ads.is_within_dir(&pf));
+        assert!(dir_ads.is_within_dir(&n(r"C:\")));
+        assert!(pf.is_within_dir(&pf));
 
         let mut cs = n(r"C:\Src\Tool\run.exe");
         assert!(!cs.case_sensitivity_checked() && cs.case_sensitive_components().is_empty());

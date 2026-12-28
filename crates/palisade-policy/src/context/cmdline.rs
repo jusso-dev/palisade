@@ -153,22 +153,44 @@ pub enum PowerShellEdition {
 }
 
 impl PowerShellEdition {
-    /// Detects the PowerShell edition from an image path or `argv[0]`, if it is a PowerShell host.
+    /// Detects the PowerShell edition from an image path, `OriginalFileName`,
+    /// 8.3 short name (`POWERS~1.EXE`, `PWSH~1.EXE`), or `argv[0]`, if it is a
+    /// PowerShell host.
     #[must_use]
     pub fn from_image(image: &str) -> Option<Self> {
         let base = image
             .rsplit(['\\', '/'])
             .next()
             .unwrap_or(image)
+            .trim()
             .trim_matches('"')
+            .trim_end_matches(['.', ' '])
             .to_ascii_lowercase();
-        let stem = base.strip_suffix(".exe").unwrap_or(&base);
+        let stem = base
+            .strip_suffix(".exe")
+            .or_else(|| base.strip_suffix(".dll"))
+            .unwrap_or(&base);
         match stem {
             "powershell" | "powershell_ise" => Some(Self::WindowsPowerShell51),
             "pwsh" => Some(Self::PowerShell7),
+            s if is_83_short_name(s, "powershell", 4) => Some(Self::WindowsPowerShell51),
+            s if is_83_short_name(s, "pwsh", 4) => Some(Self::PowerShell7),
             _ => None,
         }
     }
+}
+
+/// Whether `stem` (lowercase, without extension) is a Windows 8.3 short-name
+/// form of `target` (e.g. `powers~1`, `power~12`, `pwsh~1`).
+fn is_83_short_name(stem: &str, target: &str, min_prefix_len: usize) -> bool {
+    let Some((prefix, digits)) = stem.split_once('~') else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && prefix.len() >= min_prefix_len
+        && prefix.len() <= 6
+        && target.starts_with(prefix)
 }
 
 /// Whether `image` refers to `cmd.exe` (or bare `cmd`).
@@ -178,7 +200,9 @@ pub fn is_cmd_image(image: &str) -> bool {
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(image)
+        .trim()
         .trim_matches('"')
+        .trim_end_matches(['.', ' '])
         .to_ascii_lowercase();
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
     stem == "cmd"
@@ -520,14 +544,32 @@ pub struct NormalizedCommandLine {
 /// canonicalisation (#99).
 #[must_use]
 pub fn normalize_cmdline(command_line: &str, image_hint: Option<&str>) -> NormalizedCommandLine {
-    let initial_args = split_args(command_line);
-    let effective_image = image_hint
-        .filter(|s| !s.is_empty())
-        .or_else(|| initial_args.first().map(String::as_str))
-        .unwrap_or("");
+    normalize_cmdline_with_original_filename(command_line, image_hint, None)
+}
 
-    let is_cmd = is_cmd_image(effective_image);
-    let ps_edition = PowerShellEdition::from_image(effective_image);
+/// Like [`normalize_cmdline`], also checking PE `OriginalFileName` metadata
+/// (`original_filename`) before `image_hint` and `argv[0]` so renamed
+/// PowerShell/cmd binaries still trigger edition-aware canonicalisation and
+/// `-EncodedCommand` Base64 decoding.
+#[must_use]
+pub fn normalize_cmdline_with_original_filename(
+    command_line: &str,
+    image_hint: Option<&str>,
+    original_filename: Option<&str>,
+) -> NormalizedCommandLine {
+    let initial_args = split_args(command_line);
+    let argv0 = initial_args.first().map(String::as_str);
+    let candidates = [
+        original_filename.filter(|s| !s.is_empty()),
+        image_hint.filter(|s| !s.is_empty()),
+        argv0.filter(|s| !s.is_empty()),
+    ];
+
+    let is_cmd = candidates.into_iter().flatten().any(is_cmd_image);
+    let ps_edition = candidates
+        .into_iter()
+        .flatten()
+        .find_map(PowerShellEdition::from_image);
 
     let args = if is_cmd {
         split_cmd_args(command_line)
@@ -535,13 +577,19 @@ pub fn normalize_cmdline(command_line: &str, image_hint: Option<&str>) -> Normal
         initial_args
     };
 
-    let base_text = if is_cmd {
-        strip_cmd_obfuscation(command_line)
-    } else {
-        command_line.to_owned()
-    };
-    let dashed = normalize_dashes(&base_text);
-    let normalized = dashed.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Build a quote-stripped, dash-normalised, whitespace-collapsed command
+    // line from the tokenised arguments so downstream substring/LOLBin rules
+    // cannot be evaded by extra whitespace, tabs, or inline quoting.
+    let mut normalized = String::with_capacity(command_line.len());
+    for arg in &args {
+        let dashed = normalize_dashes(arg);
+        for piece in dashed.split_whitespace() {
+            if !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            normalized.push_str(piece);
+        }
+    }
 
     let mut params = Vec::new();
     let mut param_keys = Vec::new();
@@ -617,29 +665,30 @@ pub fn normalize_cmdline(command_line: &str, image_hint: Option<&str>) -> Normal
                 .or_else(|| norm_tok.strip_prefix('/'));
             if let Some(rest) = stripped
                 && !rest.is_empty()
-                && !rest.contains('\\')
             {
                 let (name, inline_val) = match rest.split_once([':', '=']) {
                     Some((k, v)) if !k.is_empty() => (k.to_owned(), Some(v.to_owned())),
                     _ => (rest.to_owned(), None),
                 };
-                let val = inline_val.or_else(|| {
-                    args.get(i + 1)
-                        .filter(|next| {
-                            let n = normalize_dashes(next);
-                            !n.starts_with('-') && !n.starts_with('/')
-                        })
-                        .cloned()
-                });
-                param_keys.push(name.clone());
-                if let Some(ref v) = val {
-                    param_keys.push(format!("{name}={v}"));
+                if !name.contains(['\\', '/']) {
+                    let val = inline_val.or_else(|| {
+                        args.get(i + 1)
+                            .filter(|next| {
+                                let n = normalize_dashes(next);
+                                !n.starts_with('-') && !n.starts_with('/')
+                            })
+                            .cloned()
+                    });
+                    param_keys.push(name.clone());
+                    if let Some(ref v) = val {
+                        param_keys.push(format!("{name}={v}"));
+                    }
+                    params.push(CanonicalParam {
+                        name,
+                        value: val,
+                        raw_flag: token.clone(),
+                    });
                 }
-                params.push(CanonicalParam {
-                    name,
-                    value: val,
-                    raw_flag: token.clone(),
-                });
             }
             i += 1;
         }

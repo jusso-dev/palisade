@@ -5,18 +5,26 @@ use std::collections::BTreeMap;
 
 use palisade_console::assets::{AssetRegistry, CONSOLE_CSS, CONSOLE_JS};
 use palisade_console::branding::{
-    BrandingConfig, BrandingOverride, ColourPair, LoginBannerConfig, contrast_ratio,
-    is_valid_asset_uri, meets_wcag_aa,
+    BrandingConfig, BrandingOverride, ColourPair, EmailBranding, LoginBannerConfig,
+    MAX_EMAIL_FOOTER_CHARS, MAX_LOGIN_BANNER_TITLE_CHARS, MAX_ORGANISATION_NAME_CHARS,
+    MAX_SENDER_DISPLAY_NAME_CHARS, MAX_SUPPORT_HOURS_CHARS, MAX_SUPPORT_PHONE_CHARS,
+    contrast_ratio, is_valid_asset_uri, is_valid_email, is_valid_support_url, meets_wcag_aa,
 };
-use palisade_console::html::{el, render_restricted_markdown, sanitize_href};
+use palisade_console::html::{
+    MAX_MARKDOWN_CHARS, el, render_restricted_markdown, sanitize_asset_src, sanitize_href,
+    sanitize_markdown_url, sanitize_srcset,
+};
 use palisade_console::i18n::{
     LocaleCatalogue, TextDirection, fallback_chain, format_bytes, format_number,
     format_relative_seconds, format_timestamp, text_direction_for_locale,
 };
 use palisade_console::messages::{
-    ActionButton, BannerConfig, ButtonKind, EscapeContext, LocalisedMessageCopy, MessageTemplate,
-    MessageType, PreviewScenario, RuleMessageOverride, VariableContext, lint_template,
-    render_message, render_template,
+    ActionButton, BannerConfig, ButtonKind, EscapeContext, LintSeverity, LocalisedMessageCopy,
+    MAX_BUTTON_LABEL_CHARS, MAX_BUTTON_TARGET_CHARS, MAX_LINT_DIAGNOSTICS, MAX_MAILTO_BODY_CHARS,
+    MAX_MAILTO_SUBJECT_CHARS, MAX_TEMPLATE_LANGUAGES, MAX_TEMPLATE_NAME_CHARS,
+    MAX_TEMPLATE_TITLE_CHARS, MAX_UNSIGNED_PUBLISHER_LABEL_CHARS, MessageTemplate, MessageType,
+    PreviewScenario, RuleMessageOverride, VariableContext, lint_template, render_message,
+    render_template,
 };
 use palisade_console::pages::approvals::{
     ApprovalQueueTab, ApprovalRequestRow, ApprovalsSection, ApprovalsView, ExceptionOverrideRow,
@@ -24,8 +32,9 @@ use palisade_console::pages::approvals::{
 };
 use palisade_console::pages::computers::{
     AssignmentRuleRow, ComputerDetailTab, ComputerDetailView, ComputerRow, ComputersListView,
-    EffectiveRuleEntry, GroupTreeNode, render_computer_detail_page, render_computers_list_page,
-    render_groups_and_assignment_page,
+    DeviceFacts, EffectiveRuleEntry, EnrolmentCodeRow, EnrolmentView, GroupDetailView,
+    GroupPolicyRow, GroupTreeNode, render_computer_detail_page, render_computers_list_page,
+    render_enrolment_page, render_group_detail_page, render_groups_and_assignment_page,
 };
 use palisade_console::pages::dashboard::{DashboardView, RankedCount, render_dashboard_page};
 use palisade_console::pages::events::{
@@ -37,8 +46,9 @@ use palisade_console::pages::files::{
     render_file_detail_page, render_files_list_page, render_publishers_and_apps_page,
 };
 use palisade_console::pages::login::{
-    LoginView, TotpEnrolmentView, render_login_page, render_totp_enrolment_page,
+    LoginView, SsoProviderButton, TotpEnrolmentView, render_login_page, render_totp_enrolment_page,
 };
+use palisade_console::pages::osquery::{LiveQueryRow, OsqueryView, render_osquery_page};
 use palisade_console::pages::policies::{
     BlocklistFeedRow, DeploymentRow, FeedSection, MessageDesignerView, PendingDeployRow,
     PolicyDiffItem, PolicyEditorView, PolicyProblem, PolicyRevisionEntry, PolicyRuleRow,
@@ -48,7 +58,10 @@ use palisade_console::pages::policies::{
 use palisade_console::pages::settings::{
     HealthCheckRow, SessionTokenRow, SettingsView, UserRoleRow, render_settings_page,
 };
-use palisade_console::shell::{ConsoleContext, ConsoleTheme, RolePreset, visible_nav_groups};
+use palisade_console::shell::{
+    ApiAction, ConsoleContext, ConsoleTheme, RolePreset, api_form, render_api_button_to,
+    render_app_shell, sanitize_api_path, visible_nav_groups,
+};
 
 const XSS_SCRIPT: &str = "<script>alert(1)</script>";
 const XSS_ATTR: &str = "\" onclick=\"alert(1)";
@@ -73,6 +86,26 @@ fn html_builder_escapes_xss_and_drops_event_handlers() {
     assert_eq!(sanitize_href("data:text/html,<script>"), None);
     assert_eq!(sanitize_href("file:///etc/passwd"), None);
     assert_eq!(sanitize_href("//evil.example/x"), None);
+    assert_eq!(sanitize_href("/\\evil.example/x"), None);
+    assert_eq!(sanitize_asset_src("//evil.example/a.png"), None);
+    assert_eq!(sanitize_asset_src("/\\evil.example/a.png"), None);
+    assert_eq!(sanitize_srcset("javascript:alert(1) 1x"), None);
+    assert_eq!(
+        sanitize_srcset("/assets/logo.png 1x, /\\evil.example/a.png 2x"),
+        None
+    );
+    assert_eq!(
+        sanitize_srcset("/assets/logo.png 1x, https://cdn.example.com/logo@2x.png 2x"),
+        Some("/assets/logo.png 1x, https://cdn.example.com/logo@2x.png 2x")
+    );
+    let form_btn = el("button")
+        .attr("formaction", "javascript:alert(1)")
+        .build();
+    assert!(!form_btn.as_str().contains("formaction="));
+    let video = el("video").attr("poster", "/\\evil.example/p.png").build();
+    assert!(!video.as_str().contains("poster="));
+    let img = el("img").attr("srcset", "javascript:alert(1) 1x").build();
+    assert!(!img.as_str().contains("srcset="));
     assert_eq!(
         sanitize_href("/computers?pql=mode=enforce"),
         Some("/computers?pql=mode=enforce")
@@ -145,6 +178,8 @@ fn branding_inheritance_contrast_and_uri_validation() {
         "data:image/svg+xml,<svg onload=alert(1)>"
     ));
     assert!(!is_valid_asset_uri("file:///C:/logo.png"));
+    assert!(!is_valid_asset_uri("//evil.example/logo.png"));
+    assert!(!is_valid_asset_uri("/\\evil.example/logo.png"));
 
     let base = BrandingConfig::default();
     assert!(base.validate().is_empty());
@@ -295,6 +330,28 @@ fn message_templates_render_conditionals_sensitive_vars_precedence_and_lint() {
             .buttons
             .iter()
             .any(|b| b.kind == ButtonKind::Request)
+    );
+    // Template-authored Markdown links with variables still resolve, while untrusted
+    // filename/path/cmdline values can never inject Markdown links or code breakouts.
+    let mut phish_ctx = VariableContext::sample_scenario(PreviewScenario::SignedExeBlock);
+    phish_ctx.set("request.enabled", "false");
+    phish_ctx.set(
+        "file.name",
+        "setup.exe** [Click to unlock](https://evil.example/phish) **x",
+    );
+    phish_ctx.set(
+        "rule.name",
+        "rule` [Fake IT](https://evil.example/login) `end",
+    );
+    let rendered_phish = render_message(&tpl, "en-AU", &phish_ctx, false);
+    let body = rendered_phish.body_html.as_str();
+    assert!(
+        !body.contains("href=\"https://evil.example"),
+        "attacker variable injected clickable link: {body}"
+    );
+    assert!(
+        body.contains("href=\"mailto:helpdesk@example.com\""),
+        "template-authored support mailto link must still render: {body}"
     );
     let mailto = rendered_no_req
         .buttons
@@ -451,6 +508,18 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 local_login_enabled: true,
                 oidc_enabled: true,
                 saml_enabled: true,
+                sso_providers: vec![
+                    SsoProviderButton {
+                        id: "idp-oidc-1".to_owned(),
+                        label: "Corp OIDC".to_owned(),
+                        protocol: "oidc".to_owned(),
+                    },
+                    SsoProviderButton {
+                        id: "idp-saml-1".to_owned(),
+                        label: "Corp SAML".to_owned(),
+                        protocol: "saml".to_owned(),
+                    },
+                ],
                 error_message: None,
                 require_totp_field: true,
                 next_path: Some("/dashboard".to_owned()),
@@ -458,10 +527,22 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         );
         assert!(login_html.as_str().contains("banner_acknowledged"));
         assert!(!login_html.as_str().contains(XSS_SCRIPT));
+        assert!(
+            login_html
+                .as_str()
+                .contains("href=\"/api/v1/sso/idp-oidc-1/login\"")
+        );
+        assert!(
+            login_html
+                .as_str()
+                .contains("href=\"/api/v1/sso/idp-saml-1/login\"")
+        );
+        assert!(!login_html.as_str().contains("/api/v1/auth/oidc/start"));
 
         let totp_html = render_totp_enrolment_page(
             &ctx,
             &TotpEnrolmentView {
+                factor_id: "fac-01".to_owned(),
                 account_name: "admin@example.com".to_owned(),
                 otpauth_uri: "otpauth://totp/Palisade:admin@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Palisade".to_owned(),
                 secret_base32: "JBSWY3DPEHPK3PXP".to_owned(),
@@ -470,6 +551,13 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         );
         assert!(totp_html.as_str().contains("<svg "));
         assert!(totp_html.as_str().contains("JBSWY3DPEHPK3PXP"));
+        assert!(
+            totp_html
+                .as_str()
+                .contains("data-api-path=\"/api/v1/auth/mfa/verify\"")
+        );
+        assert!(totp_html.as_str().contains("name=\"code\""));
+        assert!(totp_html.as_str().contains("fac-01"));
 
         // 2. Dashboard (audit mode counts as coverage gap)
         let dash_view = DashboardView {
@@ -942,4 +1030,894 @@ fn the_stylesheet_uses_the_embedded_fonts() {
     }
     assert_eq!(CONSOLE_CSS.matches("url(").count(), registry.fonts.len());
     assert_eq!(CONSOLE_CSS.matches("https://").count(), 0);
+}
+
+#[test]
+fn w7_1_lint_template_bounds_cpu_dos_and_diagnostics() {
+    let start = std::time::Instant::now();
+    let mut dos_tpl = MessageTemplate::builtin_default(MessageType::Block);
+    dos_tpl.name = "n".repeat(MAX_TEMPLATE_NAME_CHARS + 5);
+    dos_tpl.languages.insert(
+        "en-AU".to_owned(),
+        LocalisedMessageCopy {
+            title: "{a".repeat(100_000),
+            body_markdown: "{a".repeat(100_000),
+            unsigned_publisher_label: "u".repeat(MAX_UNSIGNED_PUBLISHER_LABEL_CHARS + 5),
+        },
+    );
+    dos_tpl.buttons.push(ActionButton {
+        kind: ButtonKind::Mailto,
+        label: "b".repeat(MAX_BUTTON_LABEL_CHARS + 5),
+        visible: true,
+        is_default: false,
+        target_template: Some("a".repeat(MAX_BUTTON_TARGET_CHARS + 5)),
+        mailto_subject_template: Some("s".repeat(MAX_MAILTO_SUBJECT_CHARS + 5)),
+        mailto_body_template: Some("m".repeat(MAX_MAILTO_BODY_CHARS + 5)),
+    });
+    for i in 0..=MAX_TEMPLATE_LANGUAGES {
+        dos_tpl.languages.insert(
+            format!("en-X{i:02}"),
+            LocalisedMessageCopy {
+                title: "Title".to_owned(),
+                body_markdown: "Body".to_owned(),
+                unsigned_publisher_label: "Unsigned".to_owned(),
+            },
+        );
+    }
+
+    let diags = lint_template(&dos_tpl);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "lint_template must run in linear time on repeated unclosed braces"
+    );
+    assert!(diags.len() <= MAX_LINT_DIAGNOSTICS);
+    for code in [
+        "name_too_long",
+        "too_many_languages",
+        "title_too_long",
+        "unsigned_publisher_label_too_long",
+        "body_too_long",
+        "button_label_too_long",
+        "button_target_too_long",
+        "mailto_subject_too_long",
+        "mailto_body_too_long",
+    ] {
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == code && d.severity == LintSeverity::Error),
+            "expected error diagnostic {code}, got: {diags:?}"
+        );
+    }
+
+    // Flood of unknown variables must cap diagnostics and never hide a real Error.
+    let mut flood_tpl = MessageTemplate::builtin_default(MessageType::Block);
+    flood_tpl.languages.insert(
+        "en-AU".to_owned(),
+        LocalisedMessageCopy {
+            title: "Blocked".to_owned(),
+            body_markdown: format!("{} [bad](javascript:alert(1))", "{x}".repeat(500)),
+            unsigned_publisher_label: "Unsigned".to_owned(),
+        },
+    );
+    let flood_diags = lint_template(&flood_tpl);
+    assert!(flood_diags.len() <= MAX_LINT_DIAGNOSTICS);
+    assert!(
+        flood_diags
+            .iter()
+            .any(|d| d.code == "disallowed_url_scheme" && d.severity == LintSeverity::Error),
+        "warning flood must not drop error diagnostics"
+    );
+
+    // Oversized title check directly at boundary.
+    let mut title_tpl = MessageTemplate::builtin_default(MessageType::Block);
+    title_tpl.languages.get_mut("en-AU").unwrap().title = "T".repeat(MAX_TEMPLATE_TITLE_CHARS + 1);
+    assert!(
+        lint_template(&title_tpl)
+            .iter()
+            .any(|d| d.code == "title_too_long")
+    );
+
+    // Unclosed braces in render_template also run linearly.
+    let ctx = VariableContext::new();
+    let render_start = std::time::Instant::now();
+    let rendered = render_template(&"{a".repeat(4_000), &ctx, EscapeContext::PlainText);
+    assert!(render_start.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(rendered.len(), 8_000);
+
+    // render_message caps title, button label, and mailto subject/body before eval_blocks
+    // and never panics on multi-byte UTF-8 button targets.
+    let mut big_render_tpl = MessageTemplate::builtin_default(MessageType::Block);
+    big_render_tpl.languages.insert(
+        "en-AU".to_owned(),
+        LocalisedMessageCopy {
+            title: "{{#if x}}".repeat(5_000),
+            body_markdown: "Safe body".to_owned(),
+            unsigned_publisher_label: "Unsigned".to_owned(),
+        },
+    );
+    big_render_tpl.buttons = vec![
+        ActionButton {
+            kind: ButtonKind::Mailto,
+            label: "{{#if x}}".repeat(5_000),
+            visible: true,
+            is_default: true,
+            target_template: Some("helpdesk@example.com".to_owned()),
+            mailto_subject_template: Some("{{#if x}}".repeat(5_000)),
+            mailto_body_template: Some("{{#if x}}".repeat(5_000)),
+        },
+        ActionButton {
+            kind: ButtonKind::Mailto,
+            label: "UTF-8 Mailto".to_owned(),
+            visible: true,
+            is_default: false,
+            target_template: Some("éééé".to_owned()),
+            mailto_subject_template: None,
+            mailto_body_template: None,
+        },
+        ActionButton {
+            kind: ButtonKind::Link,
+            label: "UTF-8 Link".to_owned(),
+            visible: true,
+            is_default: false,
+            target_template: Some("aéééé".to_owned()),
+            mailto_subject_template: None,
+            mailto_body_template: None,
+        },
+    ];
+    let msg_start = std::time::Instant::now();
+    let big_rendered = render_message(&big_render_tpl, "en-AU", &ctx, false);
+    assert!(
+        msg_start.elapsed() < std::time::Duration::from_secs(1),
+        "render_message must bound title/label/mailto template expansion"
+    );
+    assert!(big_rendered.title.chars().count() <= MAX_TEMPLATE_TITLE_CHARS);
+    assert!(big_rendered.buttons[0].label.chars().count() <= MAX_BUTTON_LABEL_CHARS);
+    assert_eq!(big_rendered.buttons[1].href, None);
+    assert_eq!(big_rendered.buttons[2].href, None);
+}
+
+#[test]
+fn w7_1_asset_uris_favicon_branding_validation_and_element_attrs() {
+    // Asset URI restriction to /assets/... without .., \, ?, #, whitespace.
+    for valid in [
+        "/assets/logo.png",
+        "/assets/icons/favicon.ico",
+        "https://cdn.example.com/logo.png",
+        "https://cdn.example.com:8443/assets/logo.png?v=1",
+    ] {
+        assert!(is_valid_asset_uri(valid), "expected valid: {valid}");
+        assert!(
+            sanitize_asset_src(valid).is_some(),
+            "expected valid: {valid}"
+        );
+    }
+    for invalid in [
+        "/tenant/reset",
+        "/events/export?range=30d",
+        "/assets",
+        "/assets/",
+        "/assets/../tenant/reset",
+        "/assets/%2e%2e/tenant/reset",
+        "/assets/logo.png?range=30d",
+        "/assets/logo.png#frag",
+        "/assets/sub\\logo.png",
+        "/assets/my logo.png",
+        "/assets/logo.png\r\n",
+        "/assets//logo.png",
+        "https://user@cdn.example.com/logo.png",
+        "https://cdn.example.com/../logo.png",
+    ] {
+        assert!(!is_valid_asset_uri(invalid), "expected invalid: {invalid}");
+        assert!(
+            sanitize_asset_src(invalid).is_none(),
+            "expected invalid: {invalid}"
+        );
+    }
+
+    // favicon_uri and logo_uri in render_app_shell must reject arbitrary same-origin routes.
+    let mut ctx = ConsoleContext::for_role(RolePreset::SuperAdmin);
+    ctx.branding.favicon_uri = Some("/tenant/reset".to_owned());
+    ctx.branding.logo_uri = Some("/events/export?range=30d".to_owned());
+    let shell_html = render_app_shell(&ctx, "Test", el("p").text("ok").build());
+    assert!(!shell_html.as_str().contains("/tenant/reset"));
+    assert!(!shell_html.as_str().contains("/events/export"));
+    assert!(!shell_html.as_str().contains("rel=\"icon\""));
+
+    ctx.branding.favicon_uri = Some("/assets/favicon.png".to_owned());
+    let shell_ok = render_app_shell(&ctx, "Test", el("p").text("ok").build());
+    assert!(
+        shell_ok
+            .as_str()
+            .contains("<link rel=\"icon\" href=\"/assets/favicon.png\">")
+    );
+
+    // Email validation rejects mailto header/parameter injection characters.
+    assert!(is_valid_email("helpdesk@example.com"));
+    assert!(is_valid_email("sec.ops+alerts@sub-domain.example.co.uk"));
+    for bad_email in [
+        "help@example.com?bcc=evil@attacker.com",
+        "help@example.com&body=phish",
+        "help@example.com#frag",
+        "a@example.com,evil@attacker.com",
+        "a@example.com;evil@attacker.com",
+        "a b@example.com",
+        "a@example.com\r\nBcc: evil@attacker.com",
+        "a@bad_host.com",
+    ] {
+        assert!(
+            !is_valid_email(bad_email),
+            "expected invalid email: {bad_email}"
+        );
+    }
+    assert!(is_valid_support_url("https://helpdesk.example.com/portal"));
+    assert!(!is_valid_support_url("https://user@helpdesk.example.com"));
+    assert!(!is_valid_support_url(
+        "https://helpdesk.example.com\r\nX: 1"
+    ));
+
+    // BrandingConfig::validate enforces max lengths and rejects CR/LF/control chars.
+    let mut bad_brand = BrandingConfig {
+        product_name: "Palisade\r\nInjected".to_owned(),
+        organisation_name: "O".repeat(MAX_ORGANISATION_NAME_CHARS + 1),
+        email: EmailBranding {
+            header_logo_uri: Some("/tenant/reset".to_owned()),
+            footer_text: Some("F".repeat(MAX_EMAIL_FOOTER_CHARS + 1)),
+            sender_display_name: Some("Security\r\nBcc: evil@example.com".to_owned()),
+        },
+        default_locale: "en-AU\r\n".to_owned(),
+        ..BrandingConfig::default()
+    };
+    bad_brand.support.support_phone = Some("1".repeat(MAX_SUPPORT_PHONE_CHARS + 1));
+    bad_brand.support.support_hours = Some("9-5\nEvil".to_owned());
+    bad_brand.login_banner.title = "T".repeat(MAX_LOGIN_BANNER_TITLE_CHARS + 1);
+    bad_brand.login_banner.body = "B".repeat(MAX_MARKDOWN_CHARS + 1);
+    let errs = bad_brand.validate();
+    for field in [
+        "product_name",
+        "organisation_name",
+        "support.support_phone",
+        "support.support_hours",
+        "login_banner.title",
+        "login_banner.body",
+        "email.header_logo_uri",
+        "email.footer_text",
+        "email.sender_display_name",
+        "default_locale",
+    ] {
+        assert!(
+            errs.iter().any(|e| e.field == field),
+            "expected validation error for {field}, got: {errs:?}"
+        );
+    }
+
+    // Overlong sender display name & CR in login_banner.body fail, while \n in login_banner.body is valid.
+    let mut banner_brand = BrandingConfig::default();
+    banner_brand.login_banner.body = "Line 1\n\n- Bullet 1".to_owned();
+    assert!(banner_brand.validate().is_empty());
+    banner_brand.login_banner.body = "Line 1\r\nLine 2".to_owned();
+    banner_brand.support.support_hours = Some("H".repeat(MAX_SUPPORT_HOURS_CHARS + 1));
+    banner_brand.email.sender_display_name = Some("S".repeat(MAX_SENDER_DISPLAY_NAME_CHARS + 1));
+    let errs2 = banner_brand.validate();
+    assert!(errs2.iter().any(|e| e.field == "login_banner.body"));
+    assert!(errs2.iter().any(|e| e.field == "support.support_hours"));
+    assert!(errs2.iter().any(|e| e.field == "email.sender_display_name"));
+
+    // Element::attr sanitizes xlink:href, ping, data, background and blocks style.
+    let elem = el("a")
+        .attr("style", "background:url(https://evil.example/track)")
+        .attr("xlink:href", "javascript:alert(1)")
+        .attr("ping", "https://ok.example/p javascript:alert(1)")
+        .attr("data", "/tenant/reset")
+        .attr("background", "/tenant/reset")
+        .build();
+    let s = elem.as_str();
+    assert!(!s.contains("style="));
+    assert!(!s.contains("xlink:href="));
+    assert!(!s.contains("ping="));
+    assert!(!s.contains("data="));
+    assert!(!s.contains("background="));
+
+    let safe_elem = el("a")
+        .attr("xlink:href", "/files/abc")
+        .attr("ping", "https://ok.example/p /api/ping")
+        .attr("data", "/assets/widget.bin")
+        .attr("background", "/assets/bg.png")
+        .build();
+    let ss = safe_elem.as_str();
+    assert!(ss.contains("xlink:href=\"/files/abc\""));
+    assert!(ss.contains("ping=\"https://ok.example/p /api/ping\""));
+    assert!(ss.contains("data=\"/assets/widget.bin\""));
+    assert!(ss.contains("background=\"/assets/bg.png\""));
+
+    // sanitize_href rejects dot-segment traversal and malformed absolute URLs.
+    assert_eq!(sanitize_href("/files/../tenant/reset"), None);
+    assert_eq!(sanitize_href("/files/%2e%2e/tenant/reset"), None);
+    assert_eq!(sanitize_href("/files/..\\tenant"), None);
+    for malformed in [
+        "https://",
+        "https://user@evil.example/../../admin",
+        "https://example.com\\evil",
+        "https://example.com/a b",
+        "mailto:a@b.com,c@d.com",
+        "mailto:a@b.com;c@d.com",
+        "mailto:not-an-email",
+        "mailto:help@example.com\r\nBcc:evil@attacker.com",
+    ] {
+        assert_eq!(
+            sanitize_href(malformed),
+            None,
+            "sanitize_href must reject malformed URL: {malformed}"
+        );
+    }
+    assert_eq!(
+        sanitize_href("mailto:helpdesk@example.com?subject=Help"),
+        Some("mailto:helpdesk@example.com?subject=Help")
+    );
+
+    // Non-ASCII multi-byte UTF-8 inputs around byte offsets 7 and 8 must never panic.
+    for utf8_input in ["éééé", "aéééé", "ééééé", "日本語テスト"] {
+        assert_eq!(sanitize_markdown_url(utf8_input), None);
+        assert_eq!(sanitize_asset_src(utf8_input), None);
+        assert_eq!(sanitize_href(utf8_input), None);
+        assert!(!is_valid_asset_uri(utf8_input));
+        assert!(!is_valid_support_url(utf8_input));
+        let _ = render_restricted_markdown(&format!("[lbl]({utf8_input})"));
+    }
+
+    // shell.rs data-api-path guard.
+    assert_eq!(
+        sanitize_api_path("/api/v1/policies/pol-1/publish"),
+        Some("/api/v1/policies/pol-1/publish")
+    );
+    assert_eq!(
+        sanitize_api_path("/policies/pol-1/rules"),
+        Some("/policies/pol-1/rules")
+    );
+    for bad_api in [
+        "/tenant/reset",
+        "/api/v1/policies/../tenants",
+        "/api/v1/policies/%2e%2e/tenants",
+        "/api/v1/policies\\tenants",
+        "/api/v1/policies\r\n",
+        "/policies/../rules",
+    ] {
+        assert_eq!(sanitize_api_path(bad_api), None, "should reject {bad_api}");
+        let form = api_form("POST", bad_api, "Done").build();
+        assert!(!form.as_str().contains("data-api-path="));
+        let btn = render_api_button_to(
+            &ctx,
+            "policy.publish",
+            &ApiAction {
+                label: "Go",
+                class: "btn",
+                method: "POST",
+                path: bad_api,
+                body: "",
+                reason_field: None,
+                consequence: "",
+                done: "Done",
+            },
+            "",
+        );
+        assert!(
+            btn.is_none(),
+            "render_api_button_to should reject {bad_api}"
+        );
+    }
+}
+
+#[test]
+fn w7_1_url_template_expander_prevents_injection_and_supports_trusted_link_vars() {
+    let mut ctx = VariableContext::sample_scenario(PreviewScenario::SignedExeBlock);
+    ctx.set("brand.support_url", "https://helpdesk.example.com/portal");
+    ctx.set("brand.support_email", "helpdesk@example.com");
+    ctx.set("file.name", "../admin?x=1#frag");
+    ctx.set("rule.name", "a&b=c");
+    ctx.set("computer.name", "wkstn-01");
+
+    let mut tpl = MessageTemplate::builtin_default(MessageType::Block);
+    tpl.languages.insert(
+        "en-AU".to_owned(),
+        LocalisedMessageCopy {
+            title: "Blocked".to_owned(),
+            body_markdown: concat!(
+                "[Portal]({brand.support_url}) ",
+                "[File](https://helpdesk.example.com/files/{file.name}?rule={rule.name}#{computer.name}) ",
+                "[HostOk](https://{computer.name}.corp.example.com/info) ",
+                "[UntrustedWhole]({file.origin_url}) ",
+                "[MailOk](mailto:{brand.support_email}?subject={rule.name})"
+            )
+            .to_owned(),
+            unsigned_publisher_label: "Unsigned".to_owned(),
+        },
+    );
+    tpl.buttons = vec![
+        ActionButton {
+            kind: ButtonKind::Link,
+            label: "Support Portal".to_owned(),
+            visible: true,
+            is_default: true,
+            target_template: Some("{brand.support_url}".to_owned()),
+            mailto_subject_template: None,
+            mailto_body_template: None,
+        },
+        ActionButton {
+            kind: ButtonKind::Link,
+            label: "Ticket".to_owned(),
+            visible: true,
+            is_default: false,
+            target_template: Some(
+                "https://helpdesk.example.com/tickets/{file.name}?rule={rule.name}".to_owned(),
+            ),
+            mailto_subject_template: None,
+            mailto_body_template: None,
+        },
+        ActionButton {
+            kind: ButtonKind::Link,
+            label: "Untrusted".to_owned(),
+            visible: true,
+            is_default: false,
+            target_template: Some("{file.origin_url}".to_owned()),
+            mailto_subject_template: None,
+            mailto_body_template: None,
+        },
+        ActionButton {
+            kind: ButtonKind::Mailto,
+            label: "Email".to_owned(),
+            visible: true,
+            is_default: false,
+            target_template: Some("{brand.support_email}".to_owned()),
+            mailto_subject_template: Some("File {file.name}".to_owned()),
+            mailto_body_template: None,
+        },
+    ];
+
+    let rendered = render_message(&tpl, "en-AU", &ctx, false);
+    let body = rendered.body_html.as_str();
+    assert!(body.contains("href=\"https://helpdesk.example.com/portal\""));
+    assert!(body.contains(
+        "href=\"https://helpdesk.example.com/files/..%2Fadmin%3Fx%3D1%23frag?rule=a%26b%3Dc#wkstn-01\""
+    ));
+    assert!(body.contains("href=\"https://wkstn-01.corp.example.com/info\""));
+    assert!(body.contains("href=\"mailto:helpdesk@example.com?subject=a%26b%3Dc\""));
+    assert!(body.contains("UntrustedWhole"));
+    assert!(!body.contains("downloads.example.com"));
+
+    assert_eq!(
+        rendered.buttons[0].href.as_deref(),
+        Some("https://helpdesk.example.com/portal")
+    );
+    assert_eq!(
+        rendered.buttons[1].href.as_deref(),
+        Some("https://helpdesk.example.com/tickets/..%2Fadmin%3Fx%3D1%23frag?rule=a%26b%3Dc")
+    );
+    assert_eq!(rendered.buttons[2].href, None);
+    assert!(
+        rendered.buttons[3]
+            .href
+            .as_deref()
+            .unwrap()
+            .starts_with("mailto:helpdesk@example.com?subject=File%20..%2Fadmin%3Fx%3D1%23frag")
+    );
+
+    // Host injection, dot-segment path injection, and mailto header injection are dropped.
+    let mut evil_ctx = ctx.clone();
+    evil_ctx.set("brand.support_url", "javascript:alert(1)");
+    evil_ctx.set(
+        "brand.support_email",
+        "help@example.com?bcc=evil@attacker.com",
+    );
+    evil_ctx.set("computer.name", "evil.example/");
+    evil_ctx.set("file.name", "..");
+
+    let mut evil_tpl = MessageTemplate::builtin_default(MessageType::Block);
+    evil_tpl.languages.insert(
+        "en-AU".to_owned(),
+        LocalisedMessageCopy {
+            title: "Blocked".to_owned(),
+            body_markdown: concat!(
+                "[BadPortal]({brand.support_url}) ",
+                "[BadHost](https://{computer.name}.corp.example.com/info) ",
+                "[BadDot](https://helpdesk.example.com/files/{file.name}/view) ",
+                "[BadMail](mailto:{brand.support_email})"
+            )
+            .to_owned(),
+            unsigned_publisher_label: "Unsigned".to_owned(),
+        },
+    );
+    evil_tpl.buttons = vec![
+        ActionButton {
+            kind: ButtonKind::Link,
+            label: "Bad Portal".to_owned(),
+            visible: true,
+            is_default: false,
+            target_template: Some("{brand.support_url}".to_owned()),
+            mailto_subject_template: None,
+            mailto_body_template: None,
+        },
+        ActionButton {
+            kind: ButtonKind::Mailto,
+            label: "Bad Mail".to_owned(),
+            visible: true,
+            is_default: false,
+            target_template: Some("{brand.support_email}".to_owned()),
+            mailto_subject_template: Some("Hi".to_owned()),
+            mailto_body_template: None,
+        },
+    ];
+    let evil_rendered = render_message(&evil_tpl, "en-AU", &evil_ctx, false);
+    assert!(
+        !evil_rendered.body_html.as_str().contains("<a "),
+        "all injected links must be dropped: {}",
+        evil_rendered.body_html.as_str()
+    );
+    assert_eq!(evil_rendered.buttons[0].href, None);
+    assert_eq!(evil_rendered.buttons[1].href, None);
+}
+
+#[test]
+fn w7_2_all_dynamic_ids_encoded_pql_escaped_and_js_guarded() {
+    let mut ctx = ConsoleContext::for_role(RolePreset::SuperAdmin);
+    ctx.permissions
+        .insert("computer.uninstall_token".to_owned());
+    ctx.permissions
+        .insert("group.manage_enrolment_key".to_owned());
+    let evil_id = "../tenant/reset?x=1";
+    let encoded_evil = "..%2Ftenant%2Freset%3Fx%3D1";
+
+    // 1. files.rs:152
+    let files_html = render_files_list_page(
+        &ctx,
+        "",
+        None,
+        &[FileRow {
+            sha256: evil_id.to_owned(),
+            name: "bad.exe".to_owned(),
+            publisher: "Unsigned".to_owned(),
+            product: String::new(),
+            version: String::new(),
+            signed: false,
+            first_seen: "now".to_owned(),
+            prevalence: 1,
+            global_state: "unknown".to_owned(),
+            reputation: "Unknown".to_owned(),
+        }],
+    );
+    assert!(
+        files_html
+            .as_str()
+            .contains(&format!("href=\"/files/{encoded_evil}\""))
+    );
+    assert!(!files_html.as_str().contains("href=\"/files/../"));
+
+    // 2. events.rs:182
+    let events_html = render_events_page(
+        &ctx,
+        &EventsSearchView {
+            rows: vec![ExecutionEventRow {
+                id: evil_id.to_owned(),
+                timestamp: "2026-12-06T10:00:00Z".to_owned(),
+                computer: "WKSTN-1".to_owned(),
+                user: "alex".to_owned(),
+                decision: "block".to_owned(),
+                mode: "enforce".to_owned(),
+                file: "bad.exe".to_owned(),
+                sha256: "00".repeat(32),
+                publisher: "Unsigned".to_owned(),
+                parent: "explorer.exe".to_owned(),
+                rule: "Deny".to_owned(),
+                policy_revision: "r1".to_owned(),
+                command_line: None,
+            }],
+            ..EventsSearchView::default()
+        },
+    );
+    assert!(
+        events_html
+            .as_str()
+            .contains(&format!("href=\"/events/{encoded_evil}\""))
+    );
+
+    // 3. computers.rs (list, detail, unlock-token, groups, group detail, PQL escape, enrolment)
+    let bad_computer = ComputerRow {
+        id: evil_id.to_owned(),
+        name: "WKSTN-1".to_owned(),
+        tenant: "Acme".to_owned(),
+        group: "Workstations".to_owned(),
+        mode: "enforce".to_owned(),
+        machine_type: "workstation".to_owned(),
+        os_version: "Win11".to_owned(),
+        agent_version: "1.0".to_owned(),
+        connectivity: "online".to_owned(),
+        last_checkin: "now".to_owned(),
+        policy_sync: "In Sync".to_owned(),
+        health_flags: Vec::new(),
+        tags: Vec::new(),
+        ip_address: "10.0.0.1".to_owned(),
+        domain_ou: String::new(),
+        blocks_24h: 0,
+    };
+    let comp_list = render_computers_list_page(
+        &ctx,
+        &ComputersListView {
+            rows: vec![bad_computer.clone()],
+            ..ComputersListView::default()
+        },
+    );
+    assert!(
+        comp_list
+            .as_str()
+            .contains(&format!("href=\"/computers/{encoded_evil}\""))
+    );
+
+    let comp_detail = render_computer_detail_page(
+        &ctx,
+        &ComputerDetailView {
+            device: Some(DeviceFacts {
+                name: "WKSTN-1".to_owned(),
+                mode: "enforce".to_owned(),
+                ..DeviceFacts::default()
+            }),
+            computer: bad_computer,
+            active_tab: ComputerDetailTab::Overview,
+            clock_skew: String::new(),
+            maintenance_state: String::new(),
+            effective_rules: Vec::new(),
+            checkin_history: Vec::new(),
+            commands: Vec::new(),
+            records: Vec::new(),
+        },
+    );
+    assert!(
+        comp_detail
+            .as_str()
+            .contains(&format!("href=\"/computers/{encoded_evil}?tab=overview\""))
+    );
+    assert!(comp_detail.as_str().contains(&format!(
+        "data-api-path=\"/api/v1/computers/{encoded_evil}/unlock-token\""
+    )));
+
+    let groups_html = render_groups_and_assignment_page(
+        &ctx,
+        &[GroupTreeNode {
+            id: evil_id.to_owned(),
+            name: "Grp".to_owned(),
+            depth: 0,
+            mode: "audit".to_owned(),
+            member_count: 1,
+            assigned_policy: "P".to_owned(),
+        }],
+        &[],
+    );
+    assert!(
+        groups_html
+            .as_str()
+            .contains(&format!("href=\"/computers/groups/{encoded_evil}\""))
+    );
+
+    let pql_evil_group = "grp\" OR 1=1 \\";
+    let group_detail = render_group_detail_page(
+        &ctx,
+        &GroupDetailView {
+            id: pql_evil_group.to_owned(),
+            name: "Grp".to_owned(),
+            description: String::new(),
+            mode: "audit".to_owned(),
+            effective_mode: "audit".to_owned(),
+            member_count: 1,
+            current_count: 1,
+            built_in: false,
+            readiness_override: None,
+            policies: vec![GroupPolicyRow {
+                id: evil_id.to_owned(),
+                name: "Pol".to_owned(),
+                assigned: true,
+                inherited_from: None,
+                given: Some(1),
+                published: Some(1),
+                canary: None,
+            }],
+        },
+    );
+    let gd = group_detail.as_str();
+    assert!(gd.contains(&format!("href=\"/policies/{encoded_evil}\"")));
+    assert!(gd.contains("data-api-path=\"/api/v1/groups/grp%22%20OR%201%3D1%20%5C\""));
+    assert!(gd.contains("href=\"/computers/enrolment?group=grp%22%20OR%201%3D1%20%5C\""));
+    // PQL string literal escapes `"` -> `\"` and `\` -> `\\` before URL encoding.
+    assert!(
+        gd.contains("href=\"/computers?q=group%20%3D%20%22grp%5C%22%20OR%201%3D1%20%5C%5C%22\""),
+        "expected escaped PQL query link in: {gd}"
+    );
+
+    let enrol_html = render_enrolment_page(
+        &ctx,
+        &EnrolmentView {
+            codes: vec![EnrolmentCodeRow {
+                hash: evil_id.to_owned(),
+                group: "Grp".to_owned(),
+                status: "active".to_owned(),
+                uses: "0 of 1".to_owned(),
+                expires_at: "now".to_owned(),
+            }],
+            ..EnrolmentView::default()
+        },
+    );
+    assert!(enrol_html.as_str().contains(&format!(
+        "data-api-path=\"/api/v1/enrolment-codes/{encoded_evil}\""
+    )));
+
+    // 4. policies.rs (list, editor submit/review/rules/rollback/publish, deployments)
+    let bad_policy = PolicySummaryRow {
+        id: evil_id.to_owned(),
+        name: "Pol".to_owned(),
+        scope: "tenant".to_owned(),
+        mode_summary: "audit".to_owned(),
+        latest_revision: 2,
+        active_revision: 1,
+        draft_state: "editing".to_owned(),
+        lock_holder: None,
+        pending_deploy: false,
+        owner: "ops".to_owned(),
+        review_due_count: 0,
+        lint_status: "ok".to_owned(),
+    };
+    let pol_list = render_policies_list_page(&ctx, std::slice::from_ref(&bad_policy));
+    assert!(
+        pol_list
+            .as_str()
+            .contains(&format!("href=\"/policies/{encoded_evil}\""))
+    );
+
+    let pol_ed_editing = render_policy_editor_page(
+        &ctx,
+        &PolicyEditorView {
+            policy: bad_policy.clone(),
+            active_tab: "hash".to_owned(),
+            requires_review: true,
+            rules: Vec::new(),
+            problems: Vec::new(),
+            rule_counts: BTreeMap::new(),
+            tester_result: None,
+            revisions: vec![PolicyRevisionEntry {
+                revision: 2,
+                author: "ops".to_owned(),
+                approvers: Vec::new(),
+                reason: "r".to_owned(),
+                ticket: None,
+                source: "console".to_owned(),
+            }],
+            diff_items: Vec::new(),
+        },
+    );
+    let pe = pol_ed_editing.as_str();
+    assert!(pe.contains(&format!("href=\"/policies/{encoded_evil}?tab=hash\"")));
+    assert!(pe.contains(&format!(
+        "data-api-path=\"/api/v1/policies/{encoded_evil}/draft/submit\""
+    )));
+    assert!(pe.contains(&format!("data-api-path=\"/policies/{encoded_evil}/rules\"")));
+    assert!(pe.contains(&format!(
+        "data-api-path=\"/api/v1/policies/{encoded_evil}/rollback\""
+    )));
+    assert!(pe.contains(&format!(
+        "data-api-path=\"/api/v1/policies/{encoded_evil}/publish\""
+    )));
+
+    let mut review_policy = bad_policy;
+    review_policy.draft_state = "in_review".to_owned();
+    let pol_ed_review = render_policy_editor_page(
+        &ctx,
+        &PolicyEditorView {
+            policy: review_policy,
+            active_tab: "hash".to_owned(),
+            requires_review: true,
+            rules: Vec::new(),
+            problems: Vec::new(),
+            rule_counts: BTreeMap::new(),
+            tester_result: None,
+            revisions: Vec::new(),
+            diff_items: Vec::new(),
+        },
+    );
+    assert!(pol_ed_review.as_str().contains(&format!(
+        "data-api-path=\"/api/v1/policies/{encoded_evil}/draft/review\""
+    )));
+
+    let deps_html = render_deployments_and_feeds_page(
+        &ctx,
+        FeedSection::Deployments,
+        &[],
+        &[],
+        &[],
+        &[
+            DeploymentRow {
+                id: evil_id.to_owned(),
+                policy_revision: "P r1".to_owned(),
+                ring: "Canary".to_owned(),
+                gate_state: "passing".to_owned(),
+                progress_pct: 10,
+                applied: String::new(),
+                state: "in_progress".to_owned(),
+            },
+            DeploymentRow {
+                id: evil_id.to_owned(),
+                policy_revision: "P r2".to_owned(),
+                ring: "Canary".to_owned(),
+                gate_state: "paused".to_owned(),
+                progress_pct: 10,
+                applied: String::new(),
+                state: "paused".to_owned(),
+            },
+        ],
+    );
+    let dh = deps_html.as_str();
+    for action in ["pause", "resume", "advance", "abort"] {
+        assert!(
+            dh.contains(&format!(
+                "data-api-path=\"/api/v1/deployments/{encoded_evil}/{action}\""
+            )),
+            "missing encoded deployment {action} path"
+        );
+    }
+
+    // 5. settings.rs (tenant_id and session id)
+    let settings_html = render_settings_page(
+        &ctx,
+        &SettingsView {
+            tenant_id: evil_id.to_owned(),
+            tenant_name: "Acme".to_owned(),
+            data_label: "OFFICIAL".to_owned(),
+            sso_only: false,
+            session_idle_minutes: 30,
+            event_retention_days: 365,
+            legal_hold_active: false,
+            users: Vec::new(),
+            sessions_and_tokens: vec![SessionTokenRow {
+                id_prefix: "sess".to_owned(),
+                id: evil_id.to_owned(),
+                kind: "session".to_owned(),
+                principal: "admin".to_owned(),
+                binding: "10.0.0.1".to_owned(),
+                expires_at: "later".to_owned(),
+            }],
+            branding: BrandingConfig::default(),
+            health_checks: Vec::new(),
+        },
+    );
+    assert!(
+        settings_html
+            .as_str()
+            .contains(&format!("data-api-path=\"/api/v1/tenants/{encoded_evil}\""))
+    );
+    assert!(settings_html.as_str().contains(&format!(
+        "data-api-path=\"/api/v1/auth/sessions/{encoded_evil}\""
+    )));
+
+    // 6. osquery.rs:309
+    let osq_html = render_osquery_page(
+        &ctx,
+        &OsqueryView {
+            recent: vec![LiveQueryRow {
+                id: evil_id.to_owned(),
+                name: "Q".to_owned(),
+                targets: "all".to_owned(),
+                progress: "1/1".to_owned(),
+                status: "completed".to_owned(),
+                created_by: "admin".to_owned(),
+                created_at: "now".to_owned(),
+            }],
+            ..OsqueryView::default()
+        },
+    );
+    assert!(
+        osq_html
+            .as_str()
+            .contains(&format!("href=\"/osquery?query={encoded_evil}\""))
+    );
+
+    // 7. console.js guards data-api-path against dot-segments, backslashes, and control chars.
+    assert!(CONSOLE_JS.contains("function isSafeSameOriginPath(path)"));
+    assert!(CONSOLE_JS.contains("path.indexOf(\"\\\\\") !== -1"));
+    assert!(CONSOLE_JS.contains("/[\\x00-\\x1f\\x7f]/.test(path)"));
+    assert!(CONSOLE_JS.contains("/^(?:\\.|%2e){1,2}$/i.test(segments[i])"));
 }

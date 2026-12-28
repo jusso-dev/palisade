@@ -507,8 +507,11 @@ fn import_rule(
     let mut notes = main.notes;
     let mut approximated = main.approximated;
     // An allow of any publisher with no product or file name lets every
-    // signed file run: kept, but disabled for review.
-    let mut widened = main.any_publisher && !is_deny && !names_product_or_file(&main.tree);
+    // signed file run; an approximated publisher allow drops DN attributes
+    // (such as O, L, S, C) or loosens an Appx package name to a prefix and
+    // therefore matches more than the source: import both disabled for review.
+    let mut widened = !is_deny
+        && ((main.any_publisher && !names_product_or_file(&main.tree)) || main.approximated);
     let mut parts = vec![main.tree];
     if let Some(p) = principal(&r.user_or_group_sid) {
         parts.push(p);

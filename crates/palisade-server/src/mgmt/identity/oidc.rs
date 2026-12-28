@@ -136,15 +136,97 @@ pub fn https_host(url: &str) -> Result<String, OidcError> {
     Ok(host.to_ascii_lowercase())
 }
 
-/// Whether `host` equals `issuer_host` or shares its registrable suffix
-/// (the issuer host minus its first label, when that leaves at least two
-/// labels). Some providers serve endpoints from a sibling subdomain.
+/// Returns `true` if `suffix` is a multi-label public suffix (such as
+/// `com.au`, `co.uk`, `org.uk`, or a state `.gov.au` zone) under which
+/// unrelated tenants register independent domains.
+fn is_multi_label_public_suffix(suffix: &str) -> bool {
+    const TWO_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+        "uk.com", "us.com", "eu.com", "de.com", "br.com", "cn.com", "jpn.com", "ru.com", "sa.com",
+        "za.com", "gb.com", "gb.net", "uk.net", "se.net", "hu.net", "in.net", "jp.net", "no.com",
+        "qc.com", "se.com", "uy.com", "ar.com", "gr.com", "hu.com", "kr.com", "mex.com", "ae.org",
+        "us.org", "eu.org",
+    ];
+    const CCTLD_SECOND_LEVEL_CATEGORIES: &[&str] = &[
+        "ac", "adm", "adv", "agr", "am", "app", "arq", "art", "asn", "ato", "bio", "biz", "blog",
+        "bmd", "cc", "cim", "cng", "cnt", "co", "com", "dev", "ecn", "ed", "edu", "eng", "es",
+        "esp", "etc", "eti", "far", "fed", "firm", "flog", "fm", "fnd", "fot", "fst", "g12", "gen",
+        "ggf", "go", "gob", "gov", "govt", "gr", "gub", "gv", "hs", "id", "imb", "ind", "inf",
+        "info", "int", "jor", "jus", "k12", "kg", "leg", "lel", "lg", "lib", "ltd", "mat", "me",
+        "med", "mi", "mil", "mod", "ms", "mus", "name", "ne", "net", "nhs", "nic", "nom", "not",
+        "nsn", "ntr", "odo", "or", "org", "pe", "plc", "police", "ppg", "priv", "pro", "psi",
+        "qsl", "re", "rec", "sc", "sch", "slg", "srv", "state", "store", "tmp", "trd", "tur",
+        "vet", "vlog", "web", "wiki", "zlg",
+    ];
+    const THREE_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+        "act.edu.au",
+        "act.gov.au",
+        "nsw.edu.au",
+        "nsw.gov.au",
+        "nt.edu.au",
+        "nt.gov.au",
+        "qld.edu.au",
+        "qld.gov.au",
+        "sa.edu.au",
+        "sa.gov.au",
+        "tas.edu.au",
+        "tas.gov.au",
+        "vic.edu.au",
+        "vic.gov.au",
+        "wa.edu.au",
+        "wa.gov.au",
+    ];
+
+    if TWO_LABEL_PUBLIC_SUFFIXES.contains(&suffix) || THREE_LABEL_PUBLIC_SUFFIXES.contains(&suffix)
+    {
+        return true;
+    }
+    let mut parts = suffix.split('.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(sld), Some(tld), None) => {
+            tld.len() == 2
+                && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                && CCTLD_SECOND_LEVEL_CATEGORIES.contains(&sld)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `host` equals `issuer_host`, is a direct subdomain of
+/// `issuer_host`, or shares its registrable parent domain (when that parent is
+/// not a public suffix). IP literals only match themselves.
 fn same_site(host: &str, issuer_host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let issuer_host = issuer_host.strip_suffix('.').unwrap_or(issuer_host);
+    if host.is_empty() || issuer_host.is_empty() {
+        return false;
+    }
     if host == issuer_host {
         return true;
     }
-    let parent = issuer_host.split_once('.').map(|(_, p)| p).unwrap_or("");
-    parent.contains('.') && (host == parent || host.ends_with(&format!(".{parent}")))
+    // Distinct IP literals are never treated as sibling subdomains.
+    if host.parse::<std::net::IpAddr>().is_ok() || issuer_host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    // Reject empty labels or non-canonical numeric final labels (e.g. `127.1`).
+    if host.split('.').any(str::is_empty)
+        || issuer_host.split('.').any(str::is_empty)
+        || issuer_host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    // Direct subdomain of the issuer host is always within the issuer's control.
+    if host.ends_with(&format!(".{issuer_host}")) {
+        return true;
+    }
+    let Some((_, parent)) = issuer_host.split_once('.') else {
+        return false;
+    };
+    parent.contains('.')
+        && !is_multi_label_public_suffix(parent)
+        && (host == parent || host.ends_with(&format!(".{parent}")))
 }
 
 /// A JSON Web Key (public parts only).
@@ -987,6 +1069,19 @@ mod tests {
         let mut bad = good;
         bad.code_challenge_methods_supported = vec!["plain".to_owned()];
         assert!(bad.validate(ISS).is_err());
+
+        // Multi-label public suffixes and IPv4 literals must not widen same_site.
+        assert!(!same_site("evil.com.au", "acme.com.au"));
+        assert!(!same_site("evil.co.uk", "acme.co.uk"));
+        assert!(!same_site("evil.org.uk", "acme.org.uk"));
+        assert!(!same_site("other.gov.au", "agency.gov.au"));
+        assert!(!same_site("other.nsw.gov.au", "agency.nsw.gov.au"));
+        assert!(!same_site("203.51.100.1", "198.51.100.1"));
+        assert!(!same_site("51.100.1", "198.51.100.1"));
+        assert!(same_site("198.51.100.1", "198.51.100.1"));
+        assert!(same_site("keys.acme.com.au", "acme.com.au"));
+        assert!(same_site("keys.acme.com.au", "idp.acme.com.au"));
+        assert!(same_site("keys.acme.co.uk", "idp.acme.co.uk"));
     }
 
     #[test]

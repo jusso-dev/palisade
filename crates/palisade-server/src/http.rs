@@ -24,7 +24,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
@@ -39,8 +39,12 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::Span;
 
-use crate::config::ListenerSettings;
+use crate::config::{ListenerKind, ListenerSettings};
 use crate::health::Health;
+use crate::metrics::{
+    MetricsRegistry, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, current_unix_secs,
+    wants_openmetrics_headers,
+};
 use crate::problem::Problem;
 
 /// The request ID header, accepted from clients and set on every response.
@@ -85,8 +89,7 @@ pub struct AppState {
 }
 
 /// The routes of a listener, without middleware. Every listener serves the
-/// probes. Agent, API and metrics routes arrive with #62, #185 and the
-/// metrics work in #126.
+/// probes.
 pub fn routes(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -94,8 +97,36 @@ pub fn routes(state: AppState) -> Router {
         .with_state(state)
 }
 
+#[derive(Clone)]
+struct MetricsState {
+    health: Arc<Health>,
+    metrics: Arc<MetricsRegistry>,
+}
+
+/// Metrics-listener-only observability routes (`/metrics` in Prometheus /
+/// OpenMetrics text format, and `/version` build metadata). Mounted solely on
+/// [`ListenerKind::Metrics`], which binds to loopback by default.
+pub fn metrics_routes(health: Arc<Health>, metrics: Arc<MetricsRegistry>) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics_handler))
+        .route("/version", get(version_handler))
+        .with_state(MetricsState { health, metrics })
+}
+
 /// Wraps `router` in the middleware stack, configured for `settings`.
 pub fn apply_stack(router: Router, settings: &ListenerSettings) -> Router {
+    apply_stack_with_metrics(router, settings, None)
+}
+
+/// Wraps `router` in the middleware stack, configured for `settings`, and
+/// optionally records per-route HTTP counters and latency histograms into
+/// `metrics`.
+pub fn apply_stack_with_metrics(
+    router: Router,
+    settings: &ListenerSettings,
+    metrics: Option<Arc<MetricsRegistry>>,
+) -> Router {
+    let listener_kind = settings.kind;
     let listener = settings.kind.name();
     let trace = TraceLayer::new_for_http()
         .make_span_with(move |req: &Request| {
@@ -140,7 +171,7 @@ pub fn apply_stack(router: Router, settings: &ListenerSettings) -> Router {
         .on_failure(());
     // `Router::layer` wraps every route and the fallback, innermost first,
     // and converts each layer's response back into an axum response.
-    router
+    let router = router
         .layer(DefaultBodyLimit::max(settings.body_limit))
         .layer(RequestBodyLimitLayer::new(settings.body_limit))
         .layer(TimeoutLayer::with_status_code(
@@ -149,9 +180,41 @@ pub fn apply_stack(router: Router, settings: &ListenerSettings) -> Router {
         ))
         .layer(CatchPanicLayer::custom(|_panic| {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }));
+    let router = if let Some(registry) = metrics {
+        router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let registry = Arc::clone(&registry);
+            record_metrics_middleware(listener_kind, registry, req, next)
         }))
+    } else {
+        router
+    };
+    router
         .layer(trace)
         .layer(middleware::from_fn(request_id_and_problems))
+}
+
+async fn record_metrics_middleware(
+    listener: ListenerKind,
+    registry: Arc<MetricsRegistry>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().as_str().to_owned();
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
+    let started = Instant::now();
+    let res = next.run(req).await;
+    registry.record_http_request(
+        listener,
+        &method,
+        &route,
+        res.status().as_u16(),
+        started.elapsed(),
+    );
+    res
 }
 
 /// The first layer: assigns the request ID and normalises errors.
@@ -268,6 +331,44 @@ async fn readyz(State(state): State<AppState>) -> Response {
         problem = problem.with_extension("indicators", indicators);
     }
     problem.into_response()
+}
+
+async fn metrics_handler(State(state): State<MetricsState>, headers: HeaderMap) -> Response {
+    let openmetrics = wants_openmetrics_headers(
+        headers
+            .get_all(header::ACCEPT)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
+    let content_type = if openmetrics {
+        OPENMETRICS_CONTENT_TYPE
+    } else {
+        PROMETHEUS_CONTENT_TYPE
+    };
+    let body = state
+        .metrics
+        .render(&state.health, current_unix_secs(), openmetrics);
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn version_handler() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({
+            "name": "palisade-server",
+            "version": env!("CARGO_PKG_VERSION"),
+            "schema_version": palisade_proto::events::CURRENT.to_string(),
+            "api_version": "v1",
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

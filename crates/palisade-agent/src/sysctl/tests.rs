@@ -313,6 +313,99 @@ fn parses_service_commands() {
     assert!(one("powershell Get-Service X").is_empty());
     assert!(one("").is_empty());
     assert!(one("notepad x").is_empty());
+
+    // Comma-separated positional services, switches before positional targets,
+    // colon-bound `-Name:`, quoted display names with spaces, and chained commands.
+    assert_eq!(
+        one("powershell Stop-Service a,PalisadeAgent"),
+        vec![
+            svc("a", ServiceOperation::Stop),
+            svc("PalisadeAgent", ServiceOperation::Stop),
+        ]
+    );
+    assert_eq!(
+        one("powershell Stop-Service a, PalisadeAgent"),
+        vec![
+            svc("a", ServiceOperation::Stop),
+            svc("PalisadeAgent", ServiceOperation::Stop),
+        ]
+    );
+    assert_eq!(
+        one("powershell Stop-Service -Force PalisadeAgent"),
+        vec![svc("PalisadeAgent", ServiceOperation::Stop)]
+    );
+    assert_eq!(
+        one("powershell Stop-Service -Force -NoWait a, PalisadeAgent"),
+        vec![
+            svc("a", ServiceOperation::Stop),
+            svc("PalisadeAgent", ServiceOperation::Stop),
+        ]
+    );
+    assert_eq!(
+        one("powershell Stop-Service -Name:PalisadeAgent"),
+        vec![svc("PalisadeAgent", ServiceOperation::Stop)]
+    );
+    assert_eq!(
+        one("powershell Stop-Service -Name:a,PalisadeAgent"),
+        vec![
+            svc("a", ServiceOperation::Stop),
+            svc("PalisadeAgent", ServiceOperation::Stop),
+        ]
+    );
+    assert_eq!(
+        one(r#"powershell Set-Service -DisplayName "Palisade Agent" -StartupType Disabled"#),
+        vec![svc("Palisade Agent", ServiceOperation::ChangeConfig)]
+    );
+    assert_eq!(
+        one("powershell Set-Service -DisplayName 'Palisade Agent' -StartupType Disabled"),
+        vec![svc("Palisade Agent", ServiceOperation::ChangeConfig)]
+    );
+    assert_eq!(
+        one(r#"powershell -c "Stop-Service 'Palisade Agent', 'Windows Event Log'""#),
+        vec![
+            svc("Palisade Agent", ServiceOperation::Stop),
+            svc("Windows Event Log", ServiceOperation::Stop),
+        ]
+    );
+    assert_eq!(
+        one(r#"powershell Set-Service -StartupType Disabled "Palisade Agent""#),
+        vec![svc("Palisade Agent", ServiceOperation::ChangeConfig)]
+    );
+    assert_eq!(
+        one(
+            r#"powershell -NoProfile -Command "Stop-Service -DisplayName:'Palisade Agent'; Stop-Service -Force:$true VSS""#
+        ),
+        vec![
+            svc("Palisade Agent", ServiceOperation::Stop),
+            svc("VSS", ServiceOperation::Stop),
+        ]
+    );
+    assert_eq!(
+        one(r#"pwsh -c "Stop-Service a && Stop-Service PalisadeAgent""#),
+        vec![
+            svc("a", ServiceOperation::Stop),
+            svc("PalisadeAgent", ServiceOperation::Stop),
+        ]
+    );
+    // Positional quoted scripts after startup switches, colon `-Command:`, and subexpressions.
+    for cmd in [
+        r#"powershell -NoProfile "Stop-Service PalisadeAgent""#,
+        r#"powershell -ExecutionPolicy Bypass "Stop-Service PalisadeAgent""#,
+        r#"powershell -Command:"Stop-Service PalisadeAgent""#,
+        r#"pwsh -c:"Stop-Service PalisadeAgent""#,
+        r#"powershell -c "(Stop-Service PalisadeAgent)""#,
+        r#"powershell -c "$(Stop-Service PalisadeAgent)""#,
+    ] {
+        assert_eq!(
+            one(cmd),
+            vec![svc("PalisadeAgent", ServiceOperation::Stop)],
+            "{cmd}"
+        );
+    }
+    assert_eq!(
+        one(r#"powershell -c "$(Stop-Service -Force 'Palisade Agent')""#),
+        vec![svc("Palisade Agent", ServiceOperation::Stop)]
+    );
 }
 
 struct Catalog;
@@ -601,6 +694,15 @@ fn process(pid: u32, path: &str, palisade: bool) -> ProcessInfo {
         path: path.into(),
         publisher: None,
         palisade_component: palisade,
+        os_signed: false,
+        kernel_protected: false,
+    }
+}
+
+fn os_process(pid: u32, path: &str) -> ProcessInfo {
+    ProcessInfo {
+        os_signed: true,
+        ..process(pid, path, false)
     }
 }
 
@@ -686,13 +788,24 @@ fn audit_mode_termination_is_reported_not_stripped() {
 fn protection_table_for_the_driver() {
     let control = self_protection().terminate;
     let procs = [
-        process(4, r"C:\Windows\System32\csrss.exe", false),
-        process(5, r"C:\Windows\System32\wininit.exe", false),
+        os_process(4, r"C:\Windows\System32\csrss.exe"),
+        ProcessInfo {
+            kernel_protected: true,
+            ..process(5, r"C:\Windows\System32\wininit.exe", false)
+        },
+        // Spoofed drive letter even with attestation MUST NOT enter exempt_callers.
+        ProcessInfo {
+            os_signed: true,
+            kernel_protected: true,
+            ..process(6, r"Z:\Windows\System32\csrss.exe", false)
+        },
+        // Unattested binary at the real path MUST NOT enter exempt_callers.
+        process(7, r"C:\Windows\System32\csrss.exe", false),
         process(10, r"C:\Program Files\Palisade\palisade-agent.exe", true),
         process(11, r"C:\Program Files\Palisade\palisade-updater.exe", false),
         process(12, r"C:\Apps\editor.exe", false),
     ];
-    let table = ProtectionTable::build(&control, &procs, &[], NOW);
+    let table = ProtectionTable::build_with_system_root(&control, &procs, &[], NOW, r"C:\Windows");
     assert_eq!(table.exempt_callers, vec![4, 5, 10]);
     assert_eq!(
         table.protected.keys().copied().collect::<Vec<_>>(),
@@ -704,9 +817,26 @@ fn protection_table_for_the_driver() {
 
     let all = 0x1f_ffff;
     assert_eq!(table.filter(12, 10, all), all & !access::STRIP_MASK);
+    assert_eq!(table.filter(6, 10, all), all & !access::STRIP_MASK);
+    assert_eq!(table.filter(7, 10, all), all & !access::STRIP_MASK);
     assert_eq!(table.filter(4, 10, all), all);
     assert_eq!(table.filter(11, 11, all), all);
     assert_eq!(table.filter(12, 99, all), all);
+
+    // Custom %SystemRoot% anchors exemption strictly to that volume.
+    let d_procs = [
+        os_process(20, r"D:\Windows\System32\csrss.exe"),
+        os_process(21, r"C:\Windows\System32\csrss.exe"),
+    ];
+    let d_table =
+        ProtectionTable::build_with_system_root(&control, &d_procs, &[], NOW, r"D:\Windows");
+    assert_eq!(d_table.exempt_callers, vec![20]);
+
+    // Default `ProtectionTable::build` also works.
+    let default_table = ProtectionTable::build(&control, &procs, &[], NOW);
+    assert!(!default_table.exempt_callers.contains(&6));
+    assert!(!default_table.exempt_callers.contains(&7));
+    assert!(default_table.exempt_callers.contains(&10));
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,16 +1166,64 @@ fn poll_detects_and_reverts_in_protect_from_everyone() {
     assert_eq!(members, want);
     assert!(guard.poll(&control, &accounts, &sink, &[], NOW).is_empty());
 
-    // A failed revert is reported and the change is kept in the baseline.
+    // A failed revert must NOT poison the baseline: future polls keep retrying
+    // until the unauthorized member is actually removed.
     accounts.add_member(ADMINS, "S-1-5-21-7").unwrap();
-    accounts.fail_remove("S-1-5-21-7");
+    accounts.crash_after(0);
     let results = guard.poll(&control, &accounts, &sink, &[], NOW);
     assert!(matches!(
         results[0].reverted,
-        Some(Err(AccountError::AccessDenied(_)))
+        Some(Err(AccountError::Os(_)))
     ));
     assert_eq!(sink.events().last().unwrap().outcome, Outcome::Failed);
+    assert!(
+        !guard.accepted(ADMINS).unwrap().contains("S-1-5-21-7"),
+        "failed revert must not admit unauthorized member into baseline"
+    );
+
+    // While the error persists, subsequent polls continue to retry.
+    let retry_fail = guard.poll(&control, &accounts, &sink, &[], NOW);
+    assert_eq!(retry_fail.len(), 1);
+    assert!(matches!(
+        retry_fail[0].reverted,
+        Some(Err(AccountError::Os(_)))
+    ));
+
+    // Once the transient error clears, the next poll reverts and removes it.
+    accounts.recover();
+    let retry_ok = guard.poll(&control, &accounts, &sink, &[], NOW);
+    assert_eq!(retry_ok.len(), 1);
+    assert_eq!(retry_ok[0].reverted, Some(Ok(())));
+    assert!(!accounts.group(ADMINS).contains(&"S-1-5-21-7".to_owned()));
     assert!(guard.poll(&control, &accounts, &sink, &[], NOW).is_empty());
+
+    // Same for a failed removal revert (AddMember): the legitimate member stays
+    // in the baseline and is re-added once the transient error clears.
+    accounts.remove_member(ADMINS, USER).unwrap();
+    accounts.crash_after(0);
+    let rem_fail = guard.poll(&control, &accounts, &sink, &[], NOW);
+    assert_eq!(rem_fail.len(), 1);
+    assert!(matches!(rem_fail[0].reverted, Some(Err(_))));
+    assert!(
+        guard.accepted(ADMINS).unwrap().contains(USER),
+        "failed re-add revert must not drop legitimate member from baseline"
+    );
+    accounts.recover();
+    let rem_ok = guard.poll(&control, &accounts, &sink, &[], NOW);
+    assert_eq!(rem_ok.len(), 1);
+    assert_eq!(rem_ok[0].reverted, Some(Ok(())));
+    assert!(accounts.group(ADMINS).contains(&USER.to_owned()));
+    assert!(guard.poll(&control, &accounts, &sink, &[], NOW).is_empty());
+
+    // Permanent failure (e.g. AccessDenied) also stays out of the baseline.
+    accounts.add_member(ADMINS, "S-1-5-21-8").unwrap();
+    accounts.fail_remove("S-1-5-21-8");
+    let denied = guard.poll(&control, &accounts, &sink, &[], NOW);
+    assert!(matches!(
+        denied[0].reverted,
+        Some(Err(AccountError::AccessDenied(_)))
+    ));
+    assert!(!guard.accepted(ADMINS).unwrap().contains("S-1-5-21-8"));
 }
 
 #[test]

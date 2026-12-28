@@ -595,13 +595,13 @@ async fn retention_put(
         Ok(r) => r,
         Err(r) => return *r,
     };
-    let before =
-        match super::set_retention_days(&state, &principal.acting_tenant, req.retention_days).await
-        {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => return invalid(e.to_string()),
-            Err(e) => return unavailable(&e),
-        };
+    if let Err(e) = super::store::check_retention(req.retention_days) {
+        return invalid(e.to_string());
+    }
+    let before = match super::retention(&state, &principal.acting_tenant).await {
+        Ok(r) => r.days,
+        Err(e) => return unavailable(&e),
+    };
     if let Err(r) = audit(
         &state,
         &principal,
@@ -615,6 +615,11 @@ async fn retention_put(
     .await
     {
         return *r;
+    }
+    match super::set_retention_days(&state, &principal.acting_tenant, req.retention_days).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return invalid(e.to_string()),
+        Err(e) => return unavailable(&e),
     }
     ok(json!({ "retention_days": req.retention_days }))
 }
@@ -633,11 +638,6 @@ async fn retention_run(State(state): State<MgmtState>, headers: HeaderMap) -> Re
         Err(r) => return *r,
     };
     let now = state.now_secs();
-    let tenants = std::slice::from_ref(&principal.acting_tenant);
-    let drops = match super::run_retention_job(&state, tenants, now).await {
-        Ok(d) => d,
-        Err(e) => return unavailable(&e),
-    };
     if let Err(r) = audit(
         &state,
         &principal,
@@ -646,12 +646,17 @@ async fn retention_run(State(state): State<MgmtState>, headers: HeaderMap) -> Re
         "elevation_retention",
         &principal.acting_tenant,
         None,
-        Some(json!({ "drops": drops.len() })),
+        Some(json!({ "requested_at": now })),
     )
     .await
     {
         return *r;
     }
+    let tenants = std::slice::from_ref(&principal.acting_tenant);
+    let drops = match super::run_retention_job(&state, tenants, now).await {
+        Ok(d) => d,
+        Err(e) => return unavailable(&e),
+    };
     let drops: Vec<Value> = drops.iter().map(|(_, d)| to_json(d)).collect();
     ok(json!({ "drops": drops }))
 }
@@ -689,7 +694,7 @@ async fn preserve_put(State(state): State<MgmtState>, headers: HeaderMap, body: 
     }
     let before = state
         .elevation_audit
-        .set_preserve_list(&principal.acting_tenant, req.sids.clone());
+        .preserve_list(&principal.acting_tenant);
     if let Err(r) = audit(
         &state,
         &principal,
@@ -704,5 +709,8 @@ async fn preserve_put(State(state): State<MgmtState>, headers: HeaderMap, body: 
     {
         return *r;
     }
+    state
+        .elevation_audit
+        .set_preserve_list(&principal.acting_tenant, req.sids.clone());
     ok(json!({ "sids": req.sids }))
 }

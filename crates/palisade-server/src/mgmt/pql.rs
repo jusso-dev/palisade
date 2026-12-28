@@ -22,14 +22,26 @@ use serde_json::{Map, Value};
 
 use super::rbac::PermSet;
 
+/// Maximum PQL query input length in bytes (16 KiB).
+pub const MAX_QUERY_BYTES: usize = 16 * 1024;
+/// Maximum number of lexer tokens allowed in one PQL query.
+pub const MAX_TOKENS: usize = 2048;
 /// Maximum number of atomic predicates allowed in one PQL query.
 pub const MAX_PREDICATES: usize = 50;
+/// Maximum number of values allowed in a single `IN [...]` list.
+pub const MAX_IN_VALUES: usize = 100;
+/// Maximum number of pipe stages allowed in one PQL query.
+pub const MAX_PIPE_STAGES: usize = 10;
+/// Maximum total SQL bind parameters emitted by [`compile_sql`].
+pub const MAX_SQL_PARAMS: usize = 500;
 /// Maximum expression nesting depth.
 pub const MAX_DEPTH: usize = 10;
 /// Maximum regex pattern length for `~` / `MATCHES`.
 pub const MAX_REGEX_LEN: usize = 256;
 /// Default mandatory lookback window for `event` queries (7 days).
 pub const DEFAULT_EVENT_LOOKBACK_SECS: i64 = 7 * 86_400;
+/// Maximum allowed lookback window for `event` queries (90 days).
+pub const MAX_EVENT_LOOKBACK_SECS: i64 = 90 * 86_400;
 
 /// Supported queryable PQL domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -837,6 +849,11 @@ struct Token {
 }
 
 fn tokenize(input: &str) -> Result<Vec<Token>, PqlError> {
+    if input.len() > MAX_QUERY_BYTES {
+        return Err(PqlError::ComplexityExceeded(format!(
+            "query length exceeds maximum of {MAX_QUERY_BYTES} bytes"
+        )));
+    }
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut tokens = Vec::new();
@@ -845,6 +862,11 @@ fn tokenize(input: &str) -> Result<Vec<Token>, PqlError> {
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
+        }
+        if tokens.len() >= MAX_TOKENS {
+            return Err(PqlError::ComplexityExceeded(format!(
+                "query exceeds maximum of {MAX_TOKENS} tokens"
+            )));
         }
         let start = i;
         match b {
@@ -1070,6 +1092,11 @@ impl Parser {
 
         let mut pipes = Vec::new();
         while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Pipe)) {
+            if pipes.len() >= MAX_PIPE_STAGES {
+                return Err(PqlError::ComplexityExceeded(format!(
+                    "query exceeds maximum of {MAX_PIPE_STAGES} pipe stages"
+                )));
+            }
             self.next();
             pipes.push(self.parse_pipe()?);
         }
@@ -1255,6 +1282,11 @@ impl Parser {
                 };
                 let mut values = Vec::new();
                 while self.peek().is_some_and(|t| t.kind != close_kind) {
+                    if values.len() >= MAX_IN_VALUES {
+                        return Err(PqlError::ComplexityExceeded(format!(
+                            "IN list exceeds maximum of {MAX_IN_VALUES} values"
+                        )));
+                    }
                     values.push(self.parse_literal()?);
                     if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
                         self.next();
@@ -1473,16 +1505,29 @@ pub fn parse_and_validate(
     caller_perms: &PermSet,
 ) -> Result<PqlQuery, PqlError> {
     let mut query = parse(input)?;
-    if let Some(expr) = &query.filter {
-        validate_expr(expr, domain, caller_perms)?;
+    if query.pipes.len() > MAX_PIPE_STAGES {
+        return Err(PqlError::ComplexityExceeded(format!(
+            "query exceeds maximum of {MAX_PIPE_STAGES} pipe stages"
+        )));
     }
+    let mut param_count = 0usize;
+    if let Some(expr) = &query.filter {
+        validate_expr(expr, domain, caller_perms, &mut param_count)?;
+    }
+    let mut grouped_by: Option<String> = None;
     for stage in &query.pipes {
         match stage {
-            PipeStage::StatsCountBy { field }
-            | PipeStage::Top { field, .. }
-            | PipeStage::Sort { field, .. } => {
+            PipeStage::StatsCountBy { field } | PipeStage::Top { field, .. } => {
                 let spec = resolve_field(field, domain, caller_perms)?;
-                let _ = spec;
+                grouped_by = Some(spec.name.to_owned());
+            }
+            PipeStage::Sort { field, .. } => {
+                let allowed_bucket_sort = grouped_by.as_deref().is_some_and(|group_field| {
+                    field.eq_ignore_ascii_case("count") || field.eq_ignore_ascii_case(group_field)
+                });
+                if !allowed_bucket_sort {
+                    let _ = resolve_field(field, domain, caller_perms)?;
+                }
             }
             PipeStage::Limit(_) => {}
         }
@@ -1527,13 +1572,28 @@ fn resolve_field(
     Ok(spec)
 }
 
-fn validate_expr(expr: &Expr, domain: PqlDomain, perms: &PermSet) -> Result<(), PqlError> {
+fn account_bind_params(param_count: &mut usize, add: usize) -> Result<(), PqlError> {
+    *param_count = param_count.saturating_add(add);
+    if *param_count > MAX_SQL_PARAMS {
+        return Err(PqlError::ComplexityExceeded(format!(
+            "query exceeds maximum of {MAX_SQL_PARAMS} bind parameters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_expr(
+    expr: &Expr,
+    domain: PqlDomain,
+    perms: &PermSet,
+    param_count: &mut usize,
+) -> Result<(), PqlError> {
     match expr {
         Expr::And(a, b) | Expr::Or(a, b) => {
-            validate_expr(a, domain, perms)?;
-            validate_expr(b, domain, perms)
+            validate_expr(a, domain, perms, param_count)?;
+            validate_expr(b, domain, perms, param_count)
         }
-        Expr::Not(inner) => validate_expr(inner, domain, perms),
+        Expr::Not(inner) => validate_expr(inner, domain, perms, param_count),
         Expr::Exists { field } => {
             let _ = resolve_field(field, domain, perms)?;
             Ok(())
@@ -1547,10 +1607,19 @@ fn validate_expr(expr: &Expr, domain: PqlDomain, perms: &PermSet) -> Result<(), 
                 })?;
                 compile_bounded_regex(&pattern)?;
             }
+            if *value != Literal::Null {
+                account_bind_params(param_count, 1)?;
+            }
             validate_literal_for_type(spec, value)
         }
         Expr::In { field, values } => {
+            if values.len() > MAX_IN_VALUES {
+                return Err(PqlError::ComplexityExceeded(format!(
+                    "IN list exceeds maximum of {MAX_IN_VALUES} values"
+                )));
+            }
             let spec = resolve_field(field, domain, perms)?;
+            account_bind_params(param_count, values.len())?;
             for v in values {
                 validate_literal_for_type(spec, v)?;
             }
@@ -1558,6 +1627,7 @@ fn validate_expr(expr: &Expr, domain: PqlDomain, perms: &PermSet) -> Result<(), 
         }
         Expr::Between { field, low, high } => {
             let spec = resolve_field(field, domain, perms)?;
+            account_bind_params(param_count, 2)?;
             validate_literal_for_type(spec, low)?;
             validate_literal_for_type(spec, high)
         }
@@ -1610,25 +1680,54 @@ fn validate_literal_for_type(spec: &FieldSpec, lit: &Literal) -> Result<(), PqlE
 }
 
 /// Returns `true` only when every match path in `expr` enforces a qualifying
-/// lower time bound (e.g. `time >= -24h`, `time > ...`, `time = ...`,
-/// `time BETWEEN ...`, or non-empty `time IN [...]`). Negated conditions and
-/// upper-only comparisons (`<`, `<=`, `!=`) do NOT establish a lower bound.
+/// lower time bound within [`MAX_EVENT_LOOKBACK_SECS`] (e.g. `time >= -24h`,
+/// `time > ...`, `time = ...`, `time BETWEEN ...`, or non-empty `time IN [...]`).
+/// Negated conditions, upper-only comparisons (`<`, `<=`, `!=`), and overly wide
+/// bounds such as `time >= 0` or `time >= -100y` do NOT qualify.
 fn has_time_predicate(expr: &Expr) -> bool {
+    let now_secs = jiff::Timestamp::now().as_second();
+    has_bounded_time_predicate(expr, now_secs)
+}
+
+fn is_bounded_time_lower_bound(lit: &Literal, now_secs: i64) -> bool {
+    match lit {
+        Literal::RelativeTimeSecs(offset) => *offset >= -MAX_EVENT_LOOKBACK_SECS,
+        Literal::Int(secs) => {
+            *secs > 0 && now_secs.saturating_sub(*secs) <= MAX_EVENT_LOOKBACK_SECS
+        }
+        Literal::String(s) => parse_timestamp_secs(s).is_some_and(|secs| {
+            secs > 0 && now_secs.saturating_sub(secs) <= MAX_EVENT_LOOKBACK_SECS
+        }),
+        Literal::Bool(_) | Literal::Null => false,
+    }
+}
+
+fn has_bounded_time_predicate(expr: &Expr, now_secs: i64) -> bool {
     fn is_time_field(field: &str) -> bool {
         field.eq_ignore_ascii_case("time") || field.eq_ignore_ascii_case("occurred_at")
     }
     match expr {
-        Expr::And(a, b) => has_time_predicate(a) || has_time_predicate(b),
-        Expr::Or(a, b) => has_time_predicate(a) && has_time_predicate(b),
+        Expr::And(a, b) => {
+            has_bounded_time_predicate(a, now_secs) || has_bounded_time_predicate(b, now_secs)
+        }
+        Expr::Or(a, b) => {
+            has_bounded_time_predicate(a, now_secs) && has_bounded_time_predicate(b, now_secs)
+        }
         Expr::Not(_) | Expr::Exists { .. } => false,
         Expr::Compare { field, op, value } => {
             is_time_field(field)
-                && *value != Literal::Null
                 && matches!(op, CompareOp::Eq | CompareOp::Gt | CompareOp::Ge)
+                && is_bounded_time_lower_bound(value, now_secs)
         }
-        Expr::Between { field, low, .. } => is_time_field(field) && *low != Literal::Null,
+        Expr::Between { field, low, .. } => {
+            is_time_field(field) && is_bounded_time_lower_bound(low, now_secs)
+        }
         Expr::In { field, values } => {
-            is_time_field(field) && !values.is_empty() && values.iter().all(|v| *v != Literal::Null)
+            is_time_field(field)
+                && !values.is_empty()
+                && values
+                    .iter()
+                    .all(|v| is_bounded_time_lower_bound(v, now_secs))
         }
     }
 }
@@ -1697,7 +1796,9 @@ pub fn compile_sql(
                 limit = Some(*n);
             }
             PipeStage::Sort { field, desc } => {
-                if let Some(spec) = domain.lookup_field(field) {
+                if group_by_column.is_some() && field.eq_ignore_ascii_case("count") {
+                    order_by = Some(("COUNT(*)", *desc));
+                } else if let Some(spec) = domain.lookup_field(field) {
                     order_by = Some((spec.sql_column, *desc));
                 }
             }
@@ -1717,9 +1818,18 @@ pub fn compile_sql(
     })
 }
 
-fn push_param(params: &mut Vec<SqlParam>, start_index: usize, p: SqlParam) -> String {
+fn push_param(
+    params: &mut Vec<SqlParam>,
+    start_index: usize,
+    p: SqlParam,
+) -> Result<String, PqlError> {
+    if params.len() >= MAX_SQL_PARAMS {
+        return Err(PqlError::ComplexityExceeded(format!(
+            "compiled query exceeds maximum of {MAX_SQL_PARAMS} SQL bind parameters"
+        )));
+    }
     params.push(p);
-    format!("${}", start_index + params.len() - 1)
+    Ok(format!("${}", start_index + params.len() - 1))
 }
 
 fn literal_to_sql_param(
@@ -1843,7 +1953,7 @@ fn compile_expr_sql(
                         params,
                         start_idx,
                         literal_to_sql_param(spec, value, now_secs)?,
-                    );
+                    )?;
                     Ok(format!(
                         "({} {sym} {})",
                         comparable(spec, col),
@@ -1852,32 +1962,37 @@ fn compile_expr_sql(
                 }
                 CompareOp::Matches => {
                     let pat = literal_as_str(value).unwrap_or_default();
-                    let ph = push_param(params, start_idx, SqlParam::Text(pat));
+                    let ph = push_param(params, start_idx, SqlParam::Text(pat))?;
                     Ok(format!("({} ~ {ph})", slashed(col)))
                 }
                 CompareOp::Contains => {
                     let s = escape_sql_like(&text());
-                    let ph = push_param(params, start_idx, SqlParam::Text(format!("%{s}%")));
+                    let ph = push_param(params, start_idx, SqlParam::Text(format!("%{s}%")))?;
                     Ok(format!("({} ILIKE {ph} ESCAPE '\\')", slashed(col)))
                 }
                 CompareOp::StartsWith => {
                     let s = escape_sql_like(&text());
-                    let ph = push_param(params, start_idx, SqlParam::Text(format!("{s}%")));
+                    let ph = push_param(params, start_idx, SqlParam::Text(format!("{s}%")))?;
                     Ok(format!("({} ILIKE {ph} ESCAPE '\\')", slashed(col)))
                 }
                 CompareOp::EndsWith => {
                     let s = escape_sql_like(&text());
-                    let ph = push_param(params, start_idx, SqlParam::Text(format!("%{s}")));
+                    let ph = push_param(params, start_idx, SqlParam::Text(format!("%{s}")))?;
                     Ok(format!("({} ILIKE {ph} ESCAPE '\\')", slashed(col)))
                 }
                 CompareOp::Like => {
                     let sql_like = glob_to_sql_like(&text());
-                    let ph = push_param(params, start_idx, SqlParam::Text(sql_like));
+                    let ph = push_param(params, start_idx, SqlParam::Text(sql_like))?;
                     Ok(format!("({} ILIKE {ph} ESCAPE '\\')", slashed(col)))
                 }
             }
         }
         Expr::In { field, values } => {
+            if values.len() > MAX_IN_VALUES {
+                return Err(PqlError::ComplexityExceeded(format!(
+                    "IN list exceeds maximum of {MAX_IN_VALUES} values"
+                )));
+            }
             let spec = domain
                 .lookup_field(field)
                 .ok_or_else(|| PqlError::UnknownField {
@@ -1886,7 +2001,7 @@ fn compile_expr_sql(
                 })?;
             let mut phs = Vec::with_capacity(values.len());
             for v in values {
-                let ph = push_param(params, start_idx, literal_to_sql_param(spec, v, now_secs)?);
+                let ph = push_param(params, start_idx, literal_to_sql_param(spec, v, now_secs)?)?;
                 phs.push(comparable_param(spec, &ph));
             }
             Ok(format!(
@@ -1906,12 +2021,12 @@ fn compile_expr_sql(
                 params,
                 start_idx,
                 literal_to_sql_param(spec, low, now_secs)?,
-            );
+            )?;
             let p2 = push_param(
                 params,
                 start_idx,
                 literal_to_sql_param(spec, high, now_secs)?,
-            );
+            )?;
             Ok(format!(
                 "({} BETWEEN {} AND {})",
                 comparable(spec, spec.sql_column),
@@ -1935,6 +2050,34 @@ pub(crate) fn apply_to_buckets(stage: &PipeStage, buckets: &mut Vec<StatsBucket>
         }),
         PipeStage::Limit(n) => buckets.truncate(*n),
         PipeStage::StatsCountBy { .. } | PipeStage::Top { .. } => {}
+    }
+}
+
+/// The `ORDER BY` terms, over the output columns `n` and `key`, that read a
+/// count's buckets in the order `stages` first put them in. A cap on how many
+/// are read then drops only the last ones. Always one of a few fixed texts.
+pub(crate) fn bucket_order_sql(stages: &[&PipeStage]) -> &'static str {
+    let (mut by_key, mut count_desc, mut key_desc) = (false, true, false);
+    // As in `apply_to_buckets`, sorts are stable: the last one leads, and the
+    // ones before it break its ties. After a limit the order chooses nothing.
+    for stage in stages {
+        let PipeStage::Sort { field, desc } = stage else {
+            break;
+        };
+        by_key = !field.eq_ignore_ascii_case("count");
+        if by_key {
+            key_desc = *desc;
+        } else {
+            count_desc = *desc;
+        }
+    }
+    match (by_key, count_desc, key_desc) {
+        (true, _, false) => "key ASC",
+        (true, _, true) => "key DESC",
+        (false, true, false) => "n DESC, key ASC",
+        (false, true, true) => "n DESC, key DESC",
+        (false, false, false) => "n ASC, key ASC",
+        (false, false, true) => "n ASC, key DESC",
     }
 }
 
@@ -2527,6 +2670,69 @@ mod tests {
     }
 
     #[test]
+    fn a_capped_read_in_bucket_order_keeps_what_the_pipeline_wants_first() {
+        let bucket = |key: &str, count| StatsBucket {
+            key: key.to_owned(),
+            count,
+        };
+        // As a count makes them: most first, then by key.
+        let all = vec![
+            bucket("b", 3),
+            bucket("d", 3),
+            bucket("a", 2),
+            bucket("c", 1),
+            bucket("e", 1),
+        ];
+        for (sorts, order) in [
+            ("", "n DESC, key ASC"),
+            ("| sort count", "n ASC, key ASC"),
+            ("| sort COUNT", "n ASC, key ASC"),
+            ("| sort -count", "n DESC, key ASC"),
+            ("| sort action", "key ASC"),
+            ("| sort -action", "key DESC"),
+            ("| sort -action | sort count", "n ASC, key DESC"),
+            ("| sort -action | sort -count", "n DESC, key DESC"),
+            ("| sort count | sort -action", "key DESC"),
+        ] {
+            let q = parse_and_validate(
+                &format!("| stats count by action {sorts} | limit 2 | sort -count"),
+                PqlDomain::Audit,
+                &all_perms(),
+            )
+            .unwrap();
+            let stages: Vec<&PipeStage> = q.pipes[1..].iter().collect();
+            assert_eq!(bucket_order_sql(&stages), order, "{sorts}");
+
+            // What the database does with that order and a cap.
+            let mut read = all.clone();
+            read.sort_by(|a, b| {
+                order
+                    .split(", ")
+                    .map(|term| {
+                        let ord = if term.starts_with("n ") {
+                            a.count.cmp(&b.count)
+                        } else {
+                            a.key.cmp(&b.key)
+                        };
+                        if term.ends_with(" DESC") {
+                            ord.reverse()
+                        } else {
+                            ord
+                        }
+                    })
+                    .fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
+            });
+            read.truncate(2);
+            let mut whole = all.clone();
+            for stage in stages {
+                apply_to_buckets(stage, &mut read);
+                apply_to_buckets(stage, &mut whole);
+            }
+            assert_eq!(read, whole, "{sorts}");
+        }
+    }
+
+    #[test]
     fn pql_regression_utf8_escapes_delimiters_types_time_bounds_and_pipeline_order() {
         let now = 1_700_000_000_i64;
         // 1. Multi-byte UTF-8 after backslash escape does not panic.
@@ -2601,5 +2807,101 @@ mod tests {
                 count: 1
             }]
         );
+
+        // 7. `| stats count by <field> | sort -count` validates, compiles SQL, and sorts buckets.
+        let q_stats_sort = parse_and_validate(
+            "| stats count by action | sort -count",
+            PqlDomain::Audit,
+            &all_perms(),
+        )
+        .unwrap();
+        let sql_stats = compile_sql(&q_stats_sort, PqlDomain::Audit, now, 1).unwrap();
+        assert_eq!(sql_stats.order_by, Some(("COUNT(*)", true)));
+        let PqlExecResult::Stats { buckets, .. } = execute_in_memory(&q_stats_sort, &recs, now)
+        else {
+            panic!("expected stats");
+        };
+        assert_eq!(
+            buckets,
+            vec![
+                StatsBucket {
+                    key: "a".to_owned(),
+                    count: 2
+                },
+                StatsBucket {
+                    key: "b".to_owned(),
+                    count: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pql_input_token_in_pipe_param_and_event_lookback_caps_enforced() {
+        let perms = all_perms();
+
+        // 1. Input byte length cap (16 KiB).
+        let huge = format!("action = \"{}\"", "a".repeat(MAX_QUERY_BYTES));
+        assert!(matches!(parse(&huge), Err(PqlError::ComplexityExceeded(_))));
+
+        // 2. Token count cap.
+        let many_tokens = "(".repeat(MAX_TOKENS + 1);
+        assert!(matches!(
+            parse(&many_tokens),
+            Err(PqlError::ComplexityExceeded(_))
+        ));
+
+        // 3. IN list size cap (100).
+        let over_in = format!(
+            "decision IN [{}]",
+            (0..=MAX_IN_VALUES)
+                .map(|i| format!("v{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(matches!(
+            parse(&over_in),
+            Err(PqlError::ComplexityExceeded(_))
+        ));
+
+        // 4. Total SQL bind params cap (e.g. 6 IN clauses of 100 values = 600 > MAX_SQL_PARAMS).
+        let hundred: String = (0..MAX_IN_VALUES)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let over_params = (0..6)
+            .map(|_| format!("action IN [{hundred}]"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        assert!(matches!(
+            parse_and_validate(&over_params, PqlDomain::Audit, &perms),
+            Err(PqlError::ComplexityExceeded(_))
+        ));
+
+        // 5. Pipe stage count cap (10).
+        let over_pipes = format!("action = a {}", "| limit 10 ".repeat(MAX_PIPE_STAGES + 1));
+        assert!(matches!(
+            parse(&over_pipes),
+            Err(PqlError::ComplexityExceeded(_))
+        ));
+
+        // 6. Bounded max event lookback: time >= 0, time >= -100y, and epoch RFC3339 cannot bypass default bound.
+        for wide in [
+            "time >= 0",
+            "time >= -100y",
+            "time >= \"1970-01-01T00:00:00Z\"",
+            "time BETWEEN -100y AND now()",
+            "time IN [-100y, -1h]",
+        ] {
+            let q = parse_and_validate(wide, PqlDomain::Event, &perms).unwrap();
+            assert!(
+                q.default_time_bound_applied,
+                "wide bound `{wide}` must not bypass mandatory event lookback"
+            );
+        }
+
+        // Bounded lookback within 90 days is accepted without injecting the 7-day default.
+        let bounded = parse_and_validate("time >= -30d", PqlDomain::Event, &perms).unwrap();
+        assert!(!bounded.default_time_bound_applied);
     }
 }

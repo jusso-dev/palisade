@@ -110,38 +110,109 @@ pub fn normalise(path: &str, env: &PathEnv) -> NormalisedPath {
     out
 }
 
-fn normalise_once(path: &str, env: &PathEnv) -> NormalisedPath {
-    let mut text = fold(&path.replace('/', "\\"));
-    let mut via_shadow_copy = false;
-    // Strip device prefixes until none is left, so a nested prefix cannot
-    // survive one pass and change the result of the next.
+fn collapse_separators(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .peekable();
+    let mut leading = 0usize;
+    while chars.peek() == Some(&'\\') {
+        chars.next();
+        leading += 1;
+    }
+    out.push_str(match leading {
+        0 => "",
+        1 => "\\",
+        _ => "\\\\",
+    });
+    let mut previous_was_separator = leading > 0;
+    for c in chars {
+        let is_separator = c == '\\';
+        if !(is_separator && previous_was_separator) {
+            out.push(c);
+        }
+        previous_was_separator = is_separator;
+    }
+    out
+}
+
+fn strip_index_type(mut seg: &str) -> &str {
     loop {
-        if let Some(rest) = [r"\\?\", r"\??\", r"\\.\"]
-            .iter()
-            .find_map(|p| text.strip_prefix(p))
+        if let Some(s) = seg.strip_suffix("::$INDEX_ALLOCATION") {
+            seg = s;
+        } else if let Some(s) = seg.strip_suffix(":$I30:$INDEX_ALLOCATION") {
+            seg = s;
+        } else {
+            return seg;
+        }
+    }
+}
+
+fn normalise_once(path: &str, env: &PathEnv) -> NormalisedPath {
+    let mut text = fold(&collapse_separators(path));
+    let mut via_shadow_copy = false;
+    let mut in_nt_prefix = false;
+    let mut shadow_rewrites = 0u8;
+    // Strip device and NT object-manager prefixes until none is left, so a
+    // nested prefix cannot survive one pass and change the result of the next.
+    loop {
+        if let Some(rest) = [
+            r"\\?\",
+            r"\??\",
+            r"\\.\",
+            r"\GLOBAL??\",
+            r"\DOSDEVICES\",
+            r"GLOBALROOT\??\",
+            r"GLOBALROOT\GLOBAL??\",
+            r"GLOBALROOT\DOSDEVICES\",
+        ]
+        .iter()
+        .find_map(|p| text.strip_prefix(p))
         {
             text = rest.to_owned();
+            in_nt_prefix = true;
             continue;
+        }
+        if in_nt_prefix {
+            if let Some(rest) = [r"??\", r"GLOBAL??\", r"DOSDEVICES\", r"GLOBAL\"]
+                .iter()
+                .find_map(|p| text.strip_prefix(p))
+            {
+                text = rest.to_owned();
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix(r"UNC\") {
+                text = format!(r"\\{rest}");
+                in_nt_prefix = false;
+                continue;
+            }
         }
         let shadow_rest = text
             .strip_prefix(SHADOW_DEVICE)
             .or_else(|| text.strip_prefix(SHADOW_DEVICE_KERNEL));
-        if let Some(rest) = shadow_rest {
+        if let Some(rest) = shadow_rest
+            && shadow_rewrites < 4
+        {
             let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
             via_shadow_copy = true;
+            shadow_rewrites += 1;
+            in_nt_prefix = false;
             text = format!("{}{}", fold(&env.system_drive), rest);
             continue;
         }
         break;
     }
     let unc = text.starts_with(r"\\");
+    let min_root = if unc { 2 } else { 1 };
     let mut segments: Vec<&str> = Vec::new();
-    for seg in text.split('\\') {
+    for raw_seg in text.split('\\') {
+        let seg = strip_index_type(raw_seg);
         match seg {
             "" | "." => {}
             ".." => {
                 // Never climb above the drive or share root.
-                if segments.len() > 1 {
+                if segments.len() > min_root {
                     segments.pop();
                 }
             }
@@ -155,8 +226,8 @@ fn normalise_once(path: &str, env: &PathEnv) -> NormalisedPath {
         }
     }
     // An alternate data stream on the last segment names the same file. The
-    // first segment may be a drive (`C:`), so it is left alone.
-    while segments.len() > 1
+    // root segment(s) (`C:` or `\\server\share`) are left alone.
+    while segments.len() > min_root
         && let Some(last) = segments.last_mut()
         && let Some((name, _stream)) = last.split_once(':')
     {

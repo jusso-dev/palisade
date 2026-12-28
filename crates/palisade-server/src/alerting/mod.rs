@@ -28,6 +28,7 @@
 
 pub mod actions;
 pub mod builtin;
+pub mod dispatcher;
 pub mod engine;
 pub mod expr;
 pub mod incidents;
@@ -42,7 +43,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
-pub use actions::{ActionSpec, ActionStatus, AgentAction, AutomationAudit, GuardrailConfig};
+pub use actions::{
+    ActionSpec, ActionStatus, AgentAction, AutomationAudit, GuardrailConfig, OutboxCounts,
+    OutboxEntry, OutboxStatus,
+};
+pub use dispatcher::{
+    ActionSink, AuditCallback, DEFAULT_ACTION_TIMEOUT, DEFAULT_MAX_CONCURRENCY,
+    DEFAULT_MAX_ROUNDS_PER_TICK, DispatchBatchReport, EndpointSinkHook, LiveActionDispatcher,
+    MgmtActionSink, NotificationSinkHook, OutboxWorkerConfig, SinkError, SinkFuture,
+    run_mgmt_outbox_worker, run_mgmt_outbox_worker_with_enrol, run_outbox_worker,
+};
 pub use engine::{BacktestReport, Detection, Engine, EngineConfig, ThreatLevel};
 pub use incidents::{Alert, AlertBook, AlertStatus, Incident, IncidentStatus};
 pub use model::{AlertRule, RuleError, RuleMode, Severity};
@@ -145,17 +155,17 @@ pub struct AlertingService {
     engine_config: EngineConfig,
     guard_config: GuardrailConfig,
     dispatcher: Arc<dyn ActionDispatcher>,
+    /// Handle to the default [`OutboxDispatcher`] when active, so background
+    /// workers can drain queued actions without downcasting.
+    outbox: Option<Arc<OutboxDispatcher>>,
     /// Written to the audit log before the request that made them ends.
     pending_audits: Mutex<Vec<AutomationAudit>>,
 }
 
 impl Default for AlertingService {
     fn default() -> Self {
-        Self::new(
-            EngineConfig::default(),
-            GuardrailConfig::default(),
-            Arc::new(OutboxDispatcher::default()),
-        )
+        let outbox = Arc::new(OutboxDispatcher::default());
+        Self::with_outbox(EngineConfig::default(), GuardrailConfig::default(), outbox)
     }
 }
 
@@ -172,8 +182,89 @@ impl AlertingService {
             engine_config,
             guard_config,
             dispatcher,
+            outbox: None,
             pending_audits: Mutex::new(Vec::new()),
         }
+    }
+
+    /// A service backed by an explicit [`OutboxDispatcher`] that a background
+    /// [`LiveActionDispatcher`] worker can drain.
+    #[must_use]
+    pub fn with_outbox(
+        engine_config: EngineConfig,
+        guard_config: GuardrailConfig,
+        outbox: Arc<OutboxDispatcher>,
+    ) -> Self {
+        let dispatcher: Arc<dyn ActionDispatcher> =
+            Arc::clone(&outbox) as Arc<dyn ActionDispatcher>;
+        Self {
+            tenants: Tracked::default(),
+            engine_config,
+            guard_config,
+            dispatcher,
+            outbox: Some(outbox),
+            pending_audits: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns the attached [`OutboxDispatcher`], if this service uses one.
+    #[must_use]
+    pub fn outbox(&self) -> Option<Arc<OutboxDispatcher>> {
+        self.outbox.as_ref().map(Arc::clone)
+    }
+
+    /// Reflects a downstream outbox delivery outcome (`Dispatched`, `Failed`,
+    /// or `DeadLettered`) onto the parent alert's [`ActionRecord`] and queues
+    /// a structured `admin.automation.*` [`AutomationAudit`] record.
+    pub fn record_outbox_outcome(&self, entry: &OutboxEntry, now_secs: i64) -> AutomationAudit {
+        let req = &entry.request;
+        // While the outbox worker is scheduling retries (`OutboxStatus::Failed`),
+        // keep the alert's ActionRecord `Pending` with `next_attempt_secs = None`
+        // so `AlertingService::tick` does not re-invoke `OutboxDispatcher::dispatch`
+        // and falsely mark it `Succeeded` before downstream delivery completes.
+        let status = match entry.status {
+            OutboxStatus::Dispatched => ActionStatus::Succeeded,
+            OutboxStatus::DeadLettered => ActionStatus::Failed,
+            OutboxStatus::Pending | OutboxStatus::InFlight | OutboxStatus::Failed => {
+                ActionStatus::Pending
+            }
+        };
+        // Look up the tenant without materialising empty state for stale or unknown tenants.
+        let decided_by = {
+            let mut tenants = self.tenants.lock().unwrap_or_else(PoisonError::into_inner);
+            tenants.get_mut(&req.tenant_id).and_then(|t| {
+                let alert = t.book.alert_mut(&req.alert_id)?;
+                let rec = alert.actions.iter_mut().find(|r| r.id == req.action_id)?;
+                rec.status = status;
+                rec.attempts = entry.attempts;
+                rec.reference.clone_from(&entry.reference);
+                rec.detail.clone_from(&entry.last_error);
+                rec.next_attempt_secs = None;
+                rec.updated_secs = now_secs;
+                rec.decided_by.clone()
+            })
+        };
+        let audit = AutomationAudit {
+            tenant_id: req.tenant_id.clone(),
+            action: format!("admin.automation.{}", req.spec.kind()),
+            success: entry.status == OutboxStatus::Dispatched,
+            target_type: "alert",
+            target_id: req.alert_id.clone(),
+            detail: json!({
+                "rule_id": req.rule_id,
+                "action_id": req.action_id,
+                "status": status,
+                "outbox_status": entry.status,
+                "attempts": entry.attempts,
+                "host_id": req.host_id,
+                "detail": entry.last_error,
+                "reference": entry.reference,
+                "identity": actions::SERVICE_IDENTITY,
+            }),
+            actor: decided_by,
+        };
+        self.push_audits(vec![audit.clone()]);
+        audit
     }
 
     /// The stored state (ADR 0023).

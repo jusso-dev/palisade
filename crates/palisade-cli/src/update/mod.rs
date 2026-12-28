@@ -444,9 +444,25 @@ fn keygen(private: &Path, public: &Path, alg: SignatureAlgorithm) -> Result<(), 
 }
 
 /// Creates a file that must not exist yet; a secret one is readable by its
-/// owner only on Unix.
+/// owner only (`0600` on Unix, owner-only protected DACL on Windows).
 fn write_new(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
     use std::io::Write as _;
+    #[cfg(windows)]
+    if secret {
+        use palisade_fileid::file_security::{create_file_with_sddl, process_user_sid};
+        let sid = process_user_sid().map_err(|e| {
+            format!(
+                "cannot determine process user SID for {}: {e}",
+                path.display()
+            )
+        })?;
+        let sddl = format!("O:{sid}D:P(A;;FA;;;{sid})");
+        let mut file = create_file_with_sddl(path, &sddl)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        return file
+            .write_all(bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()));
+    }
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -454,7 +470,7 @@ fn write_new(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = secret;
     options
         .open(path)

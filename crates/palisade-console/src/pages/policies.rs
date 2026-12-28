@@ -96,7 +96,7 @@ pub fn render_policies_list_page(ctx: &ConsoleContext, policies: &[PolicySummary
                 .elem(
                     el("td").elem(
                         el("a")
-                            .attr("href", &format!("/policies/{}", p.id))
+                            .attr("href", &format!("/policies/{}", url_encode(&p.id)))
                             .text(&p.name),
                     ),
                 )
@@ -316,7 +316,8 @@ const RULE_TABS: &[(&str, &str)] = &[
 /// rule creation wizard, side-by-side policy tester, and revision history/diff (#133, #137).
 #[must_use]
 pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) -> Html {
-    let base = format!("/policies/{}", view.policy.id);
+    let encoded_policy_id = url_encode(&view.policy.id);
+    let base = format!("/policies/{encoded_policy_id}");
     let has_draft = !matches!(
         view.policy.draft_state.as_str(),
         "clean" | "published" | "none"
@@ -354,8 +355,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                                             class: "btn",
                                             method: "POST",
                                             path: &format!(
-                                                "/api/v1/policies/{}/draft/submit",
-                                                view.policy.id
+                                                "/api/v1/policies/{encoded_policy_id}/draft/submit"
                                             ),
                                             body: "",
                                             reason_field: None,
@@ -377,8 +377,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                                             class: "btn",
                                             method: "POST",
                                             path: &format!(
-                                                "/api/v1/policies/{}/draft/review",
-                                                view.policy.id
+                                                "/api/v1/policies/{encoded_policy_id}/draft/review"
                                             ),
                                             body: "{\"decision\":\"approved\"}",
                                             reason_field: Some("comment"),
@@ -521,9 +520,18 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                 "The rule is added to the draft. It takes effect after the draft is published and deployed. Prefer publisher or hash rules: a path rule trusts anything placed at that path.",
             ))
             .elem(
+                el("div")
+                    .class("card")
+                    .attr("role", "note")
+                    .child(render_badge("Path Rule Warning", "warn"))
+                    .elem(el("p").text(
+                        "Folder rules targeting user-writable locations (%UserProfile%, %Temp%, %AppData%, %WinDir%\\Temp, System32\\Tasks) or custom directories outside %ProgramFiles% and %WinDir% (such as C:\\Apps\\* or network shares) allow standard users to run arbitrary binaries unless non-admin write permissions are removed.",
+                    )),
+            )
+            .elem(
                 api_form(
                     "POST",
-                    &format!("/policies/{}/rules", view.policy.id),
+                    &format!("/policies/{encoded_policy_id}/rules"),
                     "Rule added to the draft",
                 )
                 .child(form_field("Rule name", "name", "", true))
@@ -614,8 +622,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                                         class: "btn",
                                         method: "POST",
                                         path: &format!(
-                                            "/api/v1/policies/{}/rollback",
-                                            view.policy.id
+                                            "/api/v1/policies/{encoded_policy_id}/rollback"
                                         ),
                                         body: &format!("{{\"target_revision\":{}}}", rev.revision),
                                         reason_field: Some("reason"),
@@ -705,7 +712,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
             form_field("Reason", "reason", "", true),
             form_field("Ticket reference", "ticket_ref", "", false),
         ],
-        &format!("/api/v1/policies/{}/publish", view.policy.id),
+        &format!("/api/v1/policies/{encoded_policy_id}/publish"),
         ("Publish Revision", "Revision published"),
     );
 
@@ -807,11 +814,17 @@ fn deploy_button(
     item: &PendingDeployRow,
     label: &str,
     class: &str,
-    strategy: &str,
+    strategy: serde_json::Value,
 ) -> Option<Html> {
-    let previous = item
-        .active_revision
-        .map_or_else(|| "null".to_owned(), |r| r.to_string());
+    let body = serde_json::json!({
+        "items": [{
+            "policy_id": item.policy_id,
+            "revision_no": item.revision_no,
+            "previous_revision_no": item.active_revision,
+        }],
+        "strategy": strategy,
+    })
+    .to_string();
     render_api_button(
         ctx,
         "deploy.execute",
@@ -820,11 +833,7 @@ fn deploy_button(
             class,
             method: "POST",
             path: "/api/v1/deployments",
-            body: &format!(
-                "{{\"items\":[{{\"policy_id\":\"{}\",\"revision_no\":{},\
-                 \"previous_revision_no\":{previous}}}],\"strategy\":{strategy}}}",
-                item.policy_id, item.revision_no
-            ),
+            body: &body,
             reason_field: Some("reason"),
             consequence: "",
             done: "Deployment started",
@@ -870,6 +879,7 @@ pub fn render_deployments_and_feeds_page(
 
     let mut dep_rows = el("tbody");
     for d in deployments {
+        let encoded_dep_id = url_encode(&d.id);
         dep_rows = dep_rows.elem(
             el("tr")
                 .elem(el("td").text(&d.policy_revision))
@@ -891,8 +901,7 @@ pub fn render_deployments_and_feeds_page(
                                                 class: "btn",
                                                 method: "POST",
                                                 path: &format!(
-                                                    "/api/v1/deployments/{}/pause",
-                                                    d.id
+                                                    "/api/v1/deployments/{encoded_dep_id}/pause"
                                                 ),
                                                 body: "",
                                                 reason_field: None,
@@ -914,8 +923,7 @@ pub fn render_deployments_and_feeds_page(
                                                 class: "btn",
                                                 method: "POST",
                                                 path: &format!(
-                                                    "/api/v1/deployments/{}/resume",
-                                                    d.id
+                                                    "/api/v1/deployments/{encoded_dep_id}/resume"
                                                 ),
                                                 body: "",
                                                 reason_field: None,
@@ -937,8 +945,7 @@ pub fn render_deployments_and_feeds_page(
                                                 class: "btn",
                                                 method: "POST",
                                                 path: &format!(
-                                                    "/api/v1/deployments/{}/advance",
-                                                    d.id
+                                                    "/api/v1/deployments/{encoded_dep_id}/advance"
                                                 ),
                                                 body: "",
                                                 reason_field: None,
@@ -960,8 +967,7 @@ pub fn render_deployments_and_feeds_page(
                                                 class: "btn btn-danger-quiet",
                                                 method: "POST",
                                                 path: &format!(
-                                                    "/api/v1/deployments/{}/abort",
-                                                    d.id
+                                                    "/api/v1/deployments/{encoded_dep_id}/abort"
                                                 ),
                                                 body: "",
                                                 reason_field: None,
@@ -1009,14 +1015,18 @@ pub fn render_deployments_and_feeds_page(
                                 item,
                                 "Deploy now",
                                 "btn btn-primary",
-                                "{\"type\":\"immediate\"}",
+                                serde_json::json!({"type": "immediate"}),
                             ))
                             .opt_child(deploy_button(
                                 ctx,
                                 item,
                                 "Deploy to 10% first",
                                 "btn",
-                                "{\"type\":\"canary_percent\",\"percentages\":[10,50,100],\"soak_secs\":3600}",
+                                serde_json::json!({
+                                    "type": "canary_percent",
+                                    "percentages": [10, 50, 100],
+                                    "soak_secs": 3600,
+                                }),
                             )),
                     ),
                 ),

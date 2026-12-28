@@ -37,10 +37,33 @@ use sha2::{Digest, Sha256};
 use super::MgmtState;
 use super::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use super::auth::Principal;
+use super::fleet::retention::RetentionHoldSet;
 use super::routes::{
     RouteAccess, audit_action_required, authorize_request, decode_json_body,
     forbidden_missing_perm, next_id_or_500, parse_query_map, problem_resp,
 };
+
+/// Seconds in one calendar day for retention cutoff arithmetic.
+const SECS_PER_DAY: i64 = 86_400;
+
+/// Summary of expired approval artefacts pruned in one retention sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ApprovalPruneReport {
+    /// Decided/terminal approval requests removed (along with their event histories).
+    pub requests: usize,
+    /// Terminal armed-install records removed.
+    pub armed_installs: usize,
+    /// Expired Challenge/Response log entries removed.
+    pub challenge_responses: usize,
+}
+
+impl ApprovalPruneReport {
+    /// Total approval artefacts removed across all collections.
+    #[must_use]
+    pub const fn total(self) -> usize {
+        self.requests + self.armed_installs + self.challenge_responses
+    }
+}
 
 /// Maximum length of a Challenge/Response or Armed Install reason (#121, #123).
 const MAX_REASON_LEN: usize = 1024;
@@ -201,6 +224,8 @@ impl ApprovalStore {
         let sha = input
             .file_sha256
             .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
         let agg = AggregationKey::compute_for_file(tenant_id, input.request_type, sha);
 
@@ -458,6 +483,306 @@ impl ApprovalStore {
         rec.status = ArmedInstallStatus::Revoked;
         rec.revoked_by = Some(revoked_by.to_owned());
         Some(rec.clone())
+    }
+
+    /// Sets or clears the per-request `legal_hold` flag on an approval request.
+    /// Returns `true` if the request existed in `tenant_id`.
+    pub fn set_request_legal_hold(&self, tenant_id: &str, id: &str, held: bool) -> bool {
+        let mut guard = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(req) = guard.get_mut(id).filter(|r| r.tenant_id == tenant_id) else {
+            return false;
+        };
+        req.legal_hold = held;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_request_exception(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        exception: Option<palisade_proto::approvals::ExceptionMeta>,
+    ) -> bool {
+        let mut guard = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(req) = guard.get_mut(id).filter(|r| r.tenant_id == tenant_id) else {
+            return false;
+        };
+        req.exception = exception;
+        true
+    }
+
+    /// Prunes decided/terminal approval requests (and their event histories),
+    /// terminal armed-install sessions, and expired Challenge/Response log
+    /// entries in `tenant_id` strictly older than `retention_days` at
+    /// `now_secs`.
+    ///
+    /// - `retention_days == 0` is treated as disabled and prunes nothing.
+    /// - Open/pending approval requests (`Pending`, `InReview`, `Escalated`,
+    ///   `PendingReview`, `NotLearned`) and active armed installs (`Armed`,
+    ///   `Active`) are NEVER pruned.
+    /// - Approved requests with an exception retain the exception's
+    ///   `review_by_unix_secs` in their retention horizon (never pruned before
+    ///   `review_by_unix_secs + approvals_days`).
+    /// - Records flagged `legal_hold == true`, armed installs linked to open or
+    ///   held approval requests, or records covered by `holds` (tenant, direct
+    ///   device, direct or ancestor group, or matching user hold) are NEVER
+    ///   pruned.
+    pub(crate) fn prune_expired(
+        &self,
+        tenant_id: &str,
+        retention_days: u32,
+        now_secs: i64,
+        holds: &RetentionHoldSet,
+    ) -> ApprovalPruneReport {
+        if retention_days == 0 || holds.hold_all {
+            return ApprovalPruneReport::default();
+        }
+        let cutoff_secs =
+            now_secs.saturating_sub(i64::from(retention_days).saturating_mul(SECS_PER_DAY));
+        let mut report = ApprovalPruneReport::default();
+
+        // 1. Approval requests (and matching event histories). Also record any
+        //    open or held parent request IDs so linked armed installs stay protected.
+        let (removed_request_ids, protected_request_ids): (Vec<String>, BTreeSet<String>) = {
+            let mut guard = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            // Immutable scan first so `Tracked` does not bump change counters on a no-op sweep.
+            let mut to_remove = Vec::new();
+            let mut protected = BTreeSet::new();
+            for (id, req) in guard.iter() {
+                if req.tenant_id != tenant_id {
+                    continue;
+                }
+                if req.status.is_open() || is_request_held(req, holds) {
+                    protected.insert(id.clone());
+                } else if is_prunable_approval_request(req, cutoff_secs, now_secs, holds) {
+                    to_remove.push(id.clone());
+                }
+            }
+            if !to_remove.is_empty() {
+                for id in &to_remove {
+                    guard.remove(id);
+                }
+            }
+            (to_remove, protected)
+        };
+        report.requests = removed_request_ids.len();
+        if !removed_request_ids.is_empty() {
+            let mut ev_guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            if removed_request_ids
+                .iter()
+                .any(|id| ev_guard.contains_key(id))
+            {
+                for id in &removed_request_ids {
+                    ev_guard.remove(id);
+                }
+            }
+        }
+
+        // 2. Terminal armed-install sessions.
+        {
+            let mut guard = self
+                .armed_installs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let to_remove: Vec<String> = guard
+                .iter()
+                .filter(|(_, rec)| {
+                    rec.tenant_id == tenant_id
+                        && is_prunable_armed_install(
+                            rec,
+                            cutoff_secs,
+                            holds,
+                            &protected_request_ids,
+                        )
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !to_remove.is_empty() {
+                for id in &to_remove {
+                    guard.remove(id);
+                }
+                report.armed_installs = to_remove.len();
+            }
+        }
+
+        // 3. Challenge/Response helpdesk log entries.
+        {
+            let mut guard = self.cr_log.lock().unwrap_or_else(|e| e.into_inner());
+            let prunable_count = guard
+                .iter()
+                .filter(|rec| {
+                    rec.tenant_id == tenant_id && is_prunable_cr_record(rec, cutoff_secs, holds)
+                })
+                .count();
+            if prunable_count > 0 {
+                let before = guard.len();
+                guard.retain(|rec| {
+                    rec.tenant_id != tenant_id || !is_prunable_cr_record(rec, cutoff_secs, holds)
+                });
+                report.challenge_responses = before.saturating_sub(guard.len());
+            }
+        }
+
+        report
+    }
+}
+
+fn is_request_held(req: &ApprovalRequest, holds: &RetentionHoldSet) -> bool {
+    if req.legal_hold {
+        return true;
+    }
+    if holds.holds_device_or_groups(
+        &req.computer_id,
+        Some(&req.device.hostname),
+        Some(&req.computer_group_id),
+        &[],
+    ) {
+        return true;
+    }
+    if req.exception.as_ref().is_some_and(|exc| {
+        exc.scope_object_ids
+            .iter()
+            .any(|sid| holds.holds_device_or_groups(sid, None, Some(sid), &[]))
+            || holds.holds_user_id(&exc.risk_accepted_by)
+            || exc
+                .requester_email
+                .as_deref()
+                .is_some_and(|u| holds.holds_user_id(u))
+            || exc
+                .approving_manager
+                .as_deref()
+                .is_some_and(|u| holds.holds_user_id(u))
+    }) {
+        return true;
+    }
+    holds.holds_user_id(&req.requester.user_sid)
+        || req
+            .requester
+            .user_upn
+            .as_deref()
+            .is_some_and(|u| holds.holds_user_id(u))
+        || req
+            .requester
+            .user_display_name
+            .as_deref()
+            .is_some_and(|u| holds.holds_user_id(u))
+        || req
+            .requester
+            .email
+            .as_deref()
+            .is_some_and(|u| holds.holds_user_id(u))
+        || req
+            .decided_by
+            .as_deref()
+            .is_some_and(|u| holds.holds_user_id(u))
+        || req
+            .claimed_by
+            .as_deref()
+            .is_some_and(|u| holds.holds_user_id(u))
+}
+
+fn is_prunable_approval_request(
+    req: &ApprovalRequest,
+    cutoff_secs: i64,
+    now_secs: i64,
+    holds: &RetentionHoldSet,
+) -> bool {
+    if req.status.is_open() || is_request_held(req, holds) {
+        return false;
+    }
+    let mut ref_ts = req
+        .resolved_at_unix_secs
+        .map_or(req.updated_at_unix_secs, |r| {
+            r.max(req.updated_at_unix_secs)
+        });
+    if let Some(exc) = req.exception.as_ref() {
+        if exc.review_by_unix_secs > now_secs {
+            return false;
+        }
+        ref_ts = ref_ts.max(exc.review_by_unix_secs);
+    }
+    ref_ts < cutoff_secs
+}
+
+fn is_prunable_armed_install(
+    rec: &ArmedInstallRecord,
+    cutoff_secs: i64,
+    holds: &RetentionHoldSet,
+    protected_request_ids: &BTreeSet<String>,
+) -> bool {
+    if !matches!(
+        rec.status,
+        ArmedInstallStatus::Ended | ArmedInstallStatus::Expired | ArmedInstallStatus::Revoked
+    ) {
+        return false;
+    }
+    if protected_request_ids.contains(&rec.armed.request_id) {
+        return false;
+    }
+    let fire_end = rec
+        .armed
+        .arm_expires_at_unix_secs
+        .saturating_add(i64::from(rec.armed.fire_duration_minutes).saturating_mul(60));
+    let ref_ts = fire_end.max(rec.armed.armed_at_unix_secs);
+    if ref_ts >= cutoff_secs {
+        return false;
+    }
+    if holds.holds_device_or_groups(&rec.armed.endpoint_id, None, None, &[]) {
+        return false;
+    }
+    if holds.holds_user_id(&rec.armed.approved_by)
+        || rec
+            .armed
+            .user_sid
+            .as_deref()
+            .is_some_and(|u| holds.holds_user_id(u))
+        || rec
+            .revoked_by
+            .as_deref()
+            .is_some_and(|u| holds.holds_user_id(u))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_prunable_cr_record(
+    rec: &ChallengeResponseRecord,
+    cutoff_secs: i64,
+    holds: &RetentionHoldSet,
+) -> bool {
+    let Some(end_secs) = cr_grant_end_secs(rec) else {
+        return false;
+    };
+    if end_secs >= cutoff_secs {
+        return false;
+    }
+    if holds.holds_device_or_groups(&rec.endpoint_id, None, None, &[]) {
+        return false;
+    }
+    if holds.holds_user_id(&rec.issuer_id) {
+        return false;
+    }
+    true
+}
+
+fn cr_grant_end_secs(rec: &ChallengeResponseRecord) -> Option<i64> {
+    match rec.grant_period {
+        GrantPeriod::Once | GrantPeriod::Session => Some(rec.issued_at_unix_secs),
+        GrantPeriod::Hours(hours) => Some(
+            rec.issued_at_unix_secs
+                .saturating_add(i64::from(hours).saturating_mul(3600)),
+        ),
+        GrantPeriod::Until { year, month, day } => {
+            let year = i16::try_from(year).ok()?;
+            let month = i8::try_from(month).ok()?;
+            let day = i8::try_from(day).ok()?;
+            let dt = jiff::civil::Date::new(year, month, day)
+                .ok()?
+                .at(23, 59, 59, 0);
+            let ts = jiff::tz::TimeZone::UTC.to_timestamp(dt).ok()?.as_second();
+            Some(ts.max(rec.issued_at_unix_secs))
+        }
     }
 }
 
@@ -844,7 +1169,7 @@ async fn create_approval(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let input: CreateApprovalInput = match decode_json_body(&body) {
+    let mut input: CreateApprovalInput = match decode_json_body(&body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -863,6 +1188,18 @@ async fn create_approval(
             "Validation failed",
             "file_name and hostname are required",
         );
+    }
+    if let Some(raw_sha) = input.file_sha256.as_deref() {
+        let trimmed = raw_sha.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "Validation failed",
+                "file_sha256 must be 64 hexadecimal characters",
+            );
+        }
+        input.file_sha256 = Some(trimmed.to_ascii_lowercase());
     }
     let id = match next_id_or_500(&state) {
         Ok(id) => id,
@@ -1763,4 +2100,88 @@ fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::token::CreateTokenRequest;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, header};
+    use palisade_proto::events::TenantId;
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn create_approval_validates_file_sha256_hex() {
+        let state = MgmtState::for_tests();
+        let issued = state
+            .api_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: TenantId(state.root_tenant_id),
+                    env: "test".to_owned(),
+                    scopes: vec!["approval.view".to_owned()],
+                    description: "approval-sha-test".to_owned(),
+                    created_by: "tester".to_owned(),
+                    expires_at: None,
+                },
+                state.clock.now(),
+            )
+            .unwrap();
+        let auth = format!("Bearer {}", issued.token.expose());
+        let app = crate::mgmt::routes::router(state);
+
+        // Path traversal in file_sha256 must be rejected with 400.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/approvals")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "computer_id": "comp-1",
+                            "hostname": "WS-1",
+                            "requester_sid": "S-1-5-21-1001",
+                            "file_name": "tool.exe",
+                            "file_path": "C:\\Tools\\tool.exe",
+                            "file_sha256": "../tenant/reset",
+                            "reason": "need tool"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid 64-char hex digest succeeds and is normalized to lowercase.
+        let upper = "A".repeat(64);
+        let resp = app
+            .oneshot(
+                Request::post("/api/v1/approvals")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "computer_id": "comp-1",
+                            "hostname": "WS-1",
+                            "requester_sid": "S-1-5-21-1001",
+                            "file_name": "tool.exe",
+                            "file_path": "C:\\Tools\\tool.exe",
+                            "file_sha256": upper,
+                            "reason": "need tool"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["file_identity"]["sha256"], "a".repeat(64));
+    }
 }

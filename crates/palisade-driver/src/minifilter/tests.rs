@@ -10,7 +10,8 @@ use palisade_core::driver_abi::{
 };
 
 use super::cache::{
-    DEFAULT_SECOND_LOOK_WINDOW_SECS, InvalidationReason, StreamKey, fnv1a_ascii_ci,
+    CacheLookup, CacheMissReason, DEFAULT_SECOND_LOOK_WINDOW_SECS, InvalidationReason,
+    SecondLookReason, StreamKey, fnv1a_ascii_ci,
 };
 use super::callbacks::{
     AdsPolicy, BlockedExeUx, CallerIdentity, CleanupEvent, CreateEvent, DataExecPolicy,
@@ -22,7 +23,8 @@ use super::callbacks::{
 use super::exclusions::{
     ExclusionError, MAX_BREAK_GLASS_WINDOW_MS, POOL_FLAG_NON_PAGED_NX, POOL_TAG_CACHE,
     POOL_TAG_DRIVER, PROCESS_EXCLUSION_WARNING, PoolTagSpec, STATUS_FLT_DO_NOT_DETACH,
-    TrustedAgentEntry, UnloadDecision, UnloadDenyReason, UnloadPolicy, wildcard_match_ascii_ci,
+    TrustedAgentEntry, TrustedAgentList, UnloadDecision, UnloadDenyReason, UnloadPolicy,
+    wildcard_match_ascii_ci,
 };
 use super::port::{
     AllowedClient, ClientCredentials, ConnectionError, DEFAULT_MAX_IN_FLIGHT,
@@ -889,6 +891,50 @@ fn volume_policies_data_exec_create_intent_no_admin_exemption_exclusions_and_unl
     assert_eq!(d_rem_all.ntstatus, STATUS_ACCESS_DENIED);
     assert_eq!(d_rem_all.source, DecisionSource::RemovableDenied);
 
+    // Unregistered (unknown) volumes fail closed under restrictive network/removable policies
+    // instead of silently falling back to VolumeKind::Fixed.
+    let unk_req = make_request(
+        0xDEAD_BEEF,
+        [0x15; 16],
+        AccessKind::ProcessImage,
+        r"\Device\HarddiskVolume99\untracked.exe",
+        r"\Device\HarddiskVolume99\untracked.exe",
+        None,
+    );
+    let d_unk = engine.evaluate_section_sync(&unk_req, 2_350, |_| panic!("must fail closed"));
+    assert_eq!(d_unk.ntstatus, STATUS_ACCESS_DENIED);
+    assert_eq!(d_unk.source, DecisionSource::NetworkDenied);
+
+    // Incompatible major ABI version on a VerdictReply is rejected and does not complete
+    // the pending in-flight request.
+    let abi_req = make_request(
+        FIXED_VOL,
+        [0x17; 16],
+        AccessKind::ProcessImage,
+        r"\Device\HarddiskVolume3\Temp\abi_check.exe",
+        r"\Device\HarddiskVolume3\Temp\abi_check.exe",
+        None,
+    );
+    let SectionSyncStep::AskAgent(q) = engine.on_pre_acquire_for_section_sync(&abi_req, 2_360)
+    else {
+        panic!("expected AskAgent");
+    };
+    let mut bad_reply = reply_for(q.request_id, VerdictAction::Allow, 1, 0, [0; 16]);
+    bad_reply.abi_version = pack_abi_version(9, 0);
+    assert!(
+        engine
+            .complete_agent_verdict(&bad_reply, None, 2_361)
+            .is_none()
+    );
+    assert_eq!(engine.port().in_flight_count(), 1);
+    let good_reply = reply_for(q.request_id, VerdictAction::Allow, 1, 0, [0; 16]);
+    assert!(
+        engine
+            .complete_agent_verdict(&good_reply, None, 2_362)
+            .is_some()
+    );
+    assert_eq!(engine.port().in_flight_count(), 0);
+
     // DataExec is audited by default, blocked when Enforce.
     let data_req = make_request(
         FIXED_VOL,
@@ -1198,4 +1244,423 @@ fn stress_check_10k_mixed_events() {
     );
     assert!(engine.metrics().ads_blocked == 500);
     assert!(engine.metrics().network_denied == 500);
+}
+
+#[test]
+fn set_config_propagates_verdict_timeout_and_second_look_window() {
+    let mut cfg = MinifilterConfig {
+        failure_mode: DriverFailureMode::FailSecure,
+        verdict_timeout_ms: 5_000,
+        second_look_window_secs: 10,
+        ..MinifilterConfig::default()
+    };
+    let mut engine = make_connected_engine(cfg);
+    assert_eq!(engine.port().verdict_timeout_ms(), 5_000);
+    assert_eq!(engine.cache().second_look_window_ms(), 10_000);
+
+    // Update timeout and second-look window via set_config.
+    cfg.failure_mode = DriverFailureMode::FailSafe;
+    cfg.verdict_timeout_ms = 1_500;
+    cfg.second_look_window_secs = 30;
+    engine.set_config(cfg);
+
+    assert_eq!(engine.port().failure_mode(), DriverFailureMode::FailSafe);
+    assert_eq!(engine.port().verdict_timeout_ms(), 1_500);
+    assert_eq!(engine.cache().second_look_window_ms(), 30_000);
+
+    // Verify the updated verdict_timeout_ms actually governs port timeouts.
+    let req = make_request(
+        FIXED_VOL,
+        [0x77; 16],
+        AccessKind::ProcessImage,
+        r"\Device\HarddiskVolume3\Apps\slow.exe",
+        r"\Device\HarddiskVolume3\Apps\slow.exe",
+        None,
+    );
+    let SectionSyncStep::AskAgent(q) = engine.on_pre_acquire_for_section_sync(&req, 10_000) else {
+        panic!("expected AskAgent");
+    };
+    assert_eq!(engine.poll_timeouts(11_499).timed_out_count, 0);
+    assert_eq!(engine.port().in_flight_count(), 1);
+    let batch = engine.poll_timeouts(11_500);
+    assert_eq!(batch.timed_out_count, 1);
+    assert_eq!(batch.fail_safe_allows, 1);
+    assert_eq!(engine.port().in_flight_count(), 0);
+    let _ = q.request_id;
+
+    // Populate cache at generation 1, then advance to generation 2 at t = 20_000.
+    // With the updated 30s window, t = 45_000 (25s later) must still trigger SecondLook
+    // rather than expiring at the old 10s window.
+    let d = engine.evaluate_section_sync(&req, 20_000, |q| {
+        Some((
+            reply_for(q.request_id, VerdictAction::Allow, 1, 300, [0x11; 16]),
+            Some([0xAB; 32]),
+        ))
+    });
+    assert_eq!(d.ntstatus, STATUS_SUCCESS);
+    engine.on_policy_generation_change(2, 20_000);
+
+    let key = StreamKey::new(FIXED_VOL, [0x77; 16], None);
+    let lookup_in_window = engine
+        .cache_mut()
+        .lookup(key, req.usn_or_last_write, 45_000);
+    assert!(
+        matches!(
+            lookup_in_window,
+            CacheLookup::SecondLookRequired {
+                reason: SecondLookReason::PolicyGenerationWindow,
+                ..
+            }
+        ),
+        "expected SecondLookRequired within updated 30s window, got {lookup_in_window:?}"
+    );
+
+    // Past the updated 30s window (t = 50_001), lookup must miss.
+    let lookup_past_window = engine
+        .cache_mut()
+        .lookup(key, req.usn_or_last_write, 50_001);
+    assert_eq!(
+        lookup_past_window,
+        CacheLookup::Miss(CacheMissReason::PolicyGenerationChanged)
+    );
+}
+
+#[test]
+fn trusted_agent_entry_rejects_signer_only_wildcard() {
+    // Reject all-zero (pid == 0 && image_file_id == [0; 16]) even with a valid signer or start_key.
+    assert!(TrustedAgentEntry::new(0, 0, [0u8; 16], "CN=Palisade Agent").is_none());
+    assert!(TrustedAgentEntry::new(0, 999, [0u8; 16], "CN=Palisade Agent").is_none());
+
+    // Specific PID + start_key with zero image_file_id is permitted.
+    let pid_only = TrustedAgentEntry::new(4242, 777, [0u8; 16], "CN=Palisade Agent").unwrap();
+    assert!(pid_only.matches(4242, 777, [0xAA; 16], Some("CN=Palisade Agent")));
+    assert!(!pid_only.matches(4243, 777, [0xAA; 16], Some("CN=Palisade Agent")));
+
+    // Specific image_file_id with zero PID is permitted.
+    let file_only = TrustedAgentEntry::new(0, 0, [0x55; 16], "CN=Palisade Agent").unwrap();
+    assert!(file_only.matches(9999, 123, [0x55; 16], Some("CN=Palisade Agent")));
+    assert!(!file_only.matches(9999, 123, [0x66; 16], Some("CN=Palisade Agent")));
+
+    // Defense-in-depth: mutating fields back to an all-zero wildcard must fail both add() and matches().
+    let mut mutated = file_only;
+    mutated.pid = 0;
+    mutated.image_file_id = [0u8; 16];
+    assert!(!mutated.matches(9999, 123, [0x55; 16], Some("CN=Palisade Agent")));
+    let mut list = TrustedAgentList::new();
+    assert!(!list.add(mutated));
+    assert!(!list.is_trusted(9999, 123, [0x55; 16], Some("CN=Palisade Agent")));
+}
+
+#[test]
+fn data_exec_cannot_bypass_ads_network_or_removable_deny_policies() {
+    for data_exec_policy in [DataExecPolicy::AuditDefault, DataExecPolicy::Ignore] {
+        let cfg = MinifilterConfig {
+            data_exec_policy,
+            ads_policy: AdsPolicy::DenyByDefault,
+            network_execution: NetworkExecutionPolicy::DenyAll,
+            removable_execution: RemovableExecutionPolicy::DenyAll,
+            ..MinifilterConfig::default()
+        };
+        let mut engine = make_connected_engine(cfg);
+
+        // DataExec on ADS must be denied, never audited/ignored through.
+        let ads_req = make_request(
+            FIXED_VOL,
+            [0xA1; 16],
+            AccessKind::DataExec,
+            r"\Device\HarddiskVolume3\Users\alice\doc.txt",
+            r"\Device\HarddiskVolume3\Users\alice\doc.txt",
+            Some(":payload:$DATA"),
+        );
+        let d_ads = engine.evaluate_section_sync(&ads_req, 1_000, |_| None);
+        assert_eq!(d_ads.ntstatus, STATUS_ACCESS_DENIED);
+        assert_eq!(d_ads.source, DecisionSource::AdsBlocked);
+
+        // DataExec on Network volume under DenyAll must be denied.
+        let net_req = make_request(
+            NETWORK_VOL,
+            [0xA2; 16],
+            AccessKind::DataExec,
+            r"\Device\Mup\srv\share\blob.dat",
+            r"\Device\Mup\srv\share\blob.dat",
+            None,
+        );
+        let d_net = engine.evaluate_section_sync(&net_req, 1_100, |_| None);
+        assert_eq!(d_net.ntstatus, STATUS_ACCESS_DENIED);
+        assert_eq!(d_net.source, DecisionSource::NetworkDenied);
+
+        // DataExec on Removable volume under DenyAll must be denied.
+        let rem_req = make_request(
+            REMOVABLE_VOL,
+            [0xA3; 16],
+            AccessKind::DataExec,
+            r"\Device\HarddiskVolume9\blob.dat",
+            r"\Device\HarddiskVolume9\blob.dat",
+            None,
+        );
+        let d_rem = engine.evaluate_section_sync(&rem_req, 1_200, |_| None);
+        assert_eq!(d_rem.ntstatus, STATUS_ACCESS_DENIED);
+        assert_eq!(d_rem.source, DecisionSource::RemovableDenied);
+
+        // DataExec on unsigned Removable file under SignatureRulesOnly must be denied.
+        let mut sig_cfg = cfg;
+        sig_cfg.removable_execution = RemovableExecutionPolicy::SignatureRulesOnly;
+        engine.set_config(sig_cfg);
+        let d_rem_unsigned = engine.evaluate_section_sync(&rem_req, 1_300, |_| None);
+        assert_eq!(d_rem_unsigned.ntstatus, STATUS_ACCESS_DENIED);
+        assert_eq!(
+            d_rem_unsigned.source,
+            DecisionSource::RemovableUnsignedDenied
+        );
+    }
+}
+
+#[test]
+fn in_flight_verdict_tainted_by_mutation_refuses_caching_and_forces_reeval() {
+    enum Mutation {
+        Write,
+        Rename,
+        HardLink,
+        Disposition,
+        CleanupWritten,
+    }
+
+    for mutation in [
+        Mutation::Write,
+        Mutation::Rename,
+        Mutation::HardLink,
+        Mutation::Disposition,
+        Mutation::CleanupWritten,
+    ] {
+        let mut engine = make_connected_engine(MinifilterConfig::default());
+        let file_id = [0xB1; 16];
+        let path = r"\Device\HarddiskVolume3\Temp\race.exe";
+        let req = make_request(
+            FIXED_VOL,
+            file_id,
+            AccessKind::ProcessImage,
+            path,
+            path,
+            None,
+        );
+
+        let SectionSyncStep::AskAgent(q) = engine.on_pre_acquire_for_section_sync(&req, 2_000)
+        else {
+            panic!("expected AskAgent");
+        };
+
+        // Mutate the file while the verdict query is still in flight.
+        match mutation {
+            Mutation::Write => {
+                let _ = engine.on_write(WriteEvent {
+                    volume_serial: FIXED_VOL,
+                    file_id,
+                    writer_pid: 5555,
+                    owner_sid: "S-1-5-21-1-2-3-1001",
+                    now_ms: 2_010,
+                });
+            }
+            Mutation::Rename => {
+                let _ = engine.on_set_information(SetInfoEvent {
+                    volume_serial: FIXED_VOL,
+                    file_id,
+                    kind: SetInfoKind::Rename,
+                });
+            }
+            Mutation::HardLink => {
+                let _ = engine.on_set_information(SetInfoEvent {
+                    volume_serial: FIXED_VOL,
+                    file_id,
+                    kind: SetInfoKind::HardLink,
+                });
+            }
+            Mutation::Disposition => {
+                let _ = engine.on_set_information(SetInfoEvent {
+                    volume_serial: FIXED_VOL,
+                    file_id,
+                    kind: SetInfoKind::Disposition,
+                });
+            }
+            Mutation::CleanupWritten => {
+                let _ = engine.on_cleanup(CleanupEvent {
+                    volume_serial: FIXED_VOL,
+                    file_id,
+                    was_written: true,
+                    pid: 5555,
+                    owner_sid: "S-1-5-21-1-2-3-1001",
+                    now_ms: 2_010,
+                });
+            }
+        }
+
+        // Pre-mutation cacheable Allow arrives after invalidation: must be rejected and NOT cached.
+        let stale_reply = reply_for(q.request_id, VerdictAction::Allow, 1, 300, [0x44; 16]);
+        assert!(
+            engine
+                .complete_agent_verdict(&stale_reply, Some([0x77; 32]), 2_020)
+                .is_none()
+        );
+        assert!(engine.cache().is_empty());
+
+        // Subsequent execution must force a fresh AskAgent (never a stale CacheHit).
+        assert!(matches!(
+            engine.on_pre_acquire_for_section_sync(&req, 2_030),
+            SectionSyncStep::AskAgent(_)
+        ));
+    }
+
+    // Non-mutating events (Cleanup with was_written=false, SetInfoKind::Other) do NOT taint.
+    let mut engine = make_connected_engine(MinifilterConfig::default());
+    let file_id = [0xB2; 16];
+    let path = r"\Device\HarddiskVolume3\Temp\clean.exe";
+    let req = make_request(
+        FIXED_VOL,
+        file_id,
+        AccessKind::ProcessImage,
+        path,
+        path,
+        None,
+    );
+    let SectionSyncStep::AskAgent(q) = engine.on_pre_acquire_for_section_sync(&req, 2_000) else {
+        panic!("expected AskAgent");
+    };
+    let _ = engine.on_cleanup(CleanupEvent {
+        volume_serial: FIXED_VOL,
+        file_id,
+        was_written: false,
+        pid: 5555,
+        owner_sid: "S-1-5-21-1-2-3-1001",
+        now_ms: 2_010,
+    });
+    let _ = engine.on_set_information(SetInfoEvent {
+        volume_serial: FIXED_VOL,
+        file_id,
+        kind: SetInfoKind::Other,
+    });
+    let reply = reply_for(q.request_id, VerdictAction::Allow, 1, 300, [0x44; 16]);
+    let decided = engine
+        .complete_agent_verdict(&reply, Some([0x88; 32]), 2_020)
+        .expect("untainted reply must complete");
+    assert_eq!(decided.ntstatus, STATUS_SUCCESS);
+    assert_eq!(engine.cache().len(), 1);
+}
+
+#[test]
+fn stream_name_normalization_and_path_interop_skips_ads() {
+    let fid = [0xC1; 16];
+    let default_key = StreamKey::new(FIXED_VOL, fid, None);
+    assert_eq!(default_key.stream_hash, 0);
+    for default_form in [
+        Some(""),
+        Some("$DATA"),
+        Some(":$DATA"),
+        Some("::$DATA"),
+        Some("::$data"),
+    ] {
+        assert_eq!(
+            StreamKey::new(FIXED_VOL, fid, default_form),
+            default_key,
+            "{default_form:?}"
+        );
+        let req = make_request(
+            FIXED_VOL,
+            fid,
+            AccessKind::ProcessImage,
+            r"\Device\HarddiskVolume3\Apps\app.exe",
+            r"\Device\HarddiskVolume3\Apps\app.exe",
+            default_form,
+        );
+        assert!(!req.is_ads(), "{default_form:?} must not be ADS");
+    }
+
+    let ads_key = StreamKey::new(FIXED_VOL, fid, Some("payload.exe"));
+    assert_ne!(ads_key.stream_hash, 0);
+    for ads_form in [
+        Some(":payload.exe"),
+        Some("payload.exe:$DATA"),
+        Some(":payload.exe:$DATA"),
+        Some(":PAYLOAD.EXE:$data"),
+    ] {
+        assert_eq!(
+            StreamKey::new(FIXED_VOL, fid, ads_form),
+            ads_key,
+            "{ads_form:?}"
+        );
+        let req = make_request(
+            FIXED_VOL,
+            fid,
+            AccessKind::ProcessImage,
+            r"\Device\HarddiskVolume3\Apps\app.exe",
+            r"\Device\HarddiskVolume3\Apps\app.exe",
+            ads_form,
+        );
+        assert!(req.is_ads(), "{ads_form:?} must be ADS");
+    }
+
+    // Cached ADS Deny cannot be bypassed via `:$DATA` or leading `:` aliasing,
+    // and PathInteropExclusion must NOT exempt an ADS under AdsPolicy::Evaluate.
+    let cfg = MinifilterConfig {
+        ads_policy: AdsPolicy::Evaluate,
+        ..MinifilterConfig::default()
+    };
+    let mut engine = make_connected_engine(cfg);
+    let path = r"\Device\HarddiskVolume3\InteropDir\tool.exe";
+    let excl_id = engine
+        .exclusions_mut()
+        .add_path_interop_exclusion(r"\Device\HarddiskVolume3\InteropDir\*", "interop test")
+        .unwrap();
+
+    // Default stream matches PathInteropExclusion (including `::$DATA` form).
+    let default_req = make_request(
+        FIXED_VOL,
+        fid,
+        AccessKind::ProcessImage,
+        path,
+        path,
+        Some("::$DATA"),
+    );
+    let d_default = engine.evaluate_section_sync(&default_req, 3_000, |_| None);
+    assert_eq!(
+        d_default.source,
+        DecisionSource::PathInteropExclusion {
+            exclusion_id: excl_id
+        }
+    );
+
+    // ADS under the same excluded path must NOT match PathInteropExclusion and must ask the agent.
+    let ads_req = make_request(
+        FIXED_VOL,
+        fid,
+        AccessKind::ProcessImage,
+        path,
+        path,
+        Some(":hidden.exe:$DATA"),
+    );
+    let mut asked = false;
+    let d_ads = engine.evaluate_section_sync(&ads_req, 3_100, |q| {
+        asked = true;
+        assert!(q.is_ads);
+        assert_eq!(q.stream_name(), Some("hidden.exe"));
+        Some((
+            reply_for(q.request_id, VerdictAction::Deny, 1, 300, [0x99; 16]),
+            None,
+        ))
+    });
+    assert!(asked);
+    assert_eq!(d_ads.ntstatus, STATUS_ACCESS_DENIED);
+
+    // Re-requesting the same ADS using unprefixed name hits the cached Deny!
+    let ads_alias = make_request(
+        FIXED_VOL,
+        fid,
+        AccessKind::ProcessImage,
+        path,
+        path,
+        Some("hidden.exe"),
+    );
+    let d_alias = engine.evaluate_section_sync(&ads_alias, 3_200, |_| {
+        panic!("expected cached ADS Deny hit");
+    });
+    assert_eq!(d_alias.ntstatus, STATUS_ACCESS_DENIED);
+    assert_eq!(d_alias.source, DecisionSource::CacheHit);
 }

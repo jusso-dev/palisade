@@ -21,7 +21,9 @@
 //!   connector's cutoff. The mapped duration and scope may narrow or match
 //!   the request but never widen it ([`narrow_grant`]); a widening ticket
 //!   is refused and flagged. The representative service user is the
-//!   approver of record, together with the ticket approver.
+//!   approver of record, together with the ticket approver. A decision
+//!   refused for a reason that can be repaired, such as an expired service
+//!   user, is read and tried again with backoff.
 //! - **Comment sync**: new ticket comments are copied to the request notes
 //!   and Palisade notes are posted to the ticket, each exactly once.
 //! - **Errors** are recorded on the link (`sync_error`, attempt count and
@@ -283,6 +285,17 @@ pub fn narrow_grant(
     })
 }
 
+/// A ticket decision that Palisade refused and will try again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedDecision {
+    /// What the ticket decided.
+    pub outcome: MappedState,
+    /// Why it was refused.
+    pub reason: String,
+    /// How often in a row it was refused for this reason.
+    pub attempts: u32,
+}
+
 /// A Palisade object's ticket on one connector.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketLink {
@@ -324,6 +337,9 @@ pub struct TicketLink {
     pub decision_applied: Option<MappedState>,
     /// Why a ticket decision was not applied (cutoff, widening, ...).
     pub decision_blocked: Option<String>,
+    /// The refusal behind `decision_blocked`, if the decision is tried again.
+    #[serde(default)]
+    pub decision_refused: Option<RefusedDecision>,
     /// The last sync error, shown on the object.
     pub sync_error: Option<String>,
     /// Consecutive failed syncs.
@@ -383,31 +399,89 @@ pub fn correlation_id(tenant_id: &str, connector_id: &str, kind: ObjectKind, id:
 // Network and secrets
 // ---------------------------------------------------------------------------
 
-/// Resolves secrets from the environment: `itsm.table.password` is read
-/// from `PALISADE_ITSM_TABLE_PASSWORD` (or `..._FILE`).
+/// Builds the server secret name (without the `PALISADE_` prefix) for an ITSM
+/// connector secret belonging to `tenant_id`: `ITSM_<TENANT>_<NAME>`.
+///
+/// `<TENANT>` is `tenant_id` with hyphens removed, uppercased, and restricted
+/// to 1–64 ASCII alphanumeric characters (no underscores), so the boundary
+/// between the tenant segment and `<NAME>` is unambiguous and a tenant
+/// administrator can never reach server configuration secrets
+/// (`DATABASE__PASSWORD`, `MANAGEMENT__KEK`, `TLS__KEY`), IdP secrets
+/// (`IDP_...`), or another tenant's ITSM secrets.
+#[must_use]
+pub fn scoped_secret_name(tenant_id: &str, secret_name: &str) -> Option<String> {
+    let tenant: String = tenant_id
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if tenant.is_empty() || tenant.len() > 64 || !tenant.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    if !super::connector::valid_secret_name(secret_name) {
+        return None;
+    }
+    let name: String = secret_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(format!("ITSM_{tenant}_{name}"))
+}
+
+/// Resolves tenant-scoped ITSM secrets from the environment: for tenant
+/// `tenant-a`, `itsm.table.password` is read from
+/// `PALISADE_ITSM_TENANTA_ITSM_TABLE_PASSWORD` (or `..._FILE`).
+///
+/// Unscoped [`SecretResolver::resolve`] calls always fail closed so this
+/// resolver can never be used to read arbitrary `PALISADE_*` server secrets.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EnvSecrets;
 
-impl SecretResolver for EnvSecrets {
-    fn resolve(&self, secret: &SecretRef) -> Result<Secret<String>, NotifyError> {
-        let name: String = secret
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_uppercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+impl EnvSecrets {
+    /// Resolves `secret` for `tenant_id` using the supplied environment lookup.
+    ///
+    /// # Errors
+    ///
+    /// [`NotifyError::Secret`] when `tenant_id` or `secret.name` is invalid, or
+    /// when the scoped variable is missing, ambiguous or unreadable.
+    pub fn resolve_with_env(
+        tenant_id: &str,
+        secret: &SecretRef,
+        env: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Secret<String>, NotifyError> {
+        let Some(name) = scoped_secret_name(tenant_id, &secret.name) else {
+            return Err(NotifyError::Secret(secret.name.clone()));
+        };
         let spec = crate::secret::SecretSpec {
             name: &name,
             max_len: 64 * 1024,
             trim_trailing_newline: true,
         };
-        crate::secret::resolve_secret_string(&spec, |k| std::env::var(k).ok(), None)
+        crate::secret::resolve_secret_string(&spec, env, None)
             .map_err(|_| NotifyError::Secret(secret.name.clone()))
+    }
+}
+
+impl SecretResolver for EnvSecrets {
+    fn resolve(&self, secret: &SecretRef) -> Result<Secret<String>, NotifyError> {
+        // Fail closed when called without a tenant scope: never permit reading
+        // unscoped `PALISADE_*` process secrets (T-integ-07).
+        Err(NotifyError::Secret(secret.name.clone()))
+    }
+
+    fn resolve_for_tenant(
+        &self,
+        tenant_id: &str,
+        secret: &SecretRef,
+    ) -> Result<Secret<String>, NotifyError> {
+        Self::resolve_with_env(tenant_id, secret, |k| std::env::var(k).ok())
     }
 }
 
@@ -956,8 +1030,8 @@ impl ItsmService {
         with_tenant(self, tenant, |t| !t.decisions.is_empty())
     }
 
-    /// Records that a decision was applied to the approval (or refused by
-    /// the approval workflow, with `error`).
+    /// Records that a decision was applied to the approval (or refused for
+    /// good by the approval workflow, with `error`).
     pub fn mark_decision_applied(
         &self,
         tenant: &str,
@@ -974,9 +1048,49 @@ impl ItsmService {
                 if let Some(e) = error {
                     l.decision_blocked = Some(e);
                 }
+                l.decision_refused = None;
                 l.updated_at = now;
             }
         });
+    }
+
+    /// Takes back a decision that was refused for a reason that can be
+    /// repaired, so a later poll reads the ticket and decides again. The wait
+    /// grows while the reason stays the same; a forced poll does not wait.
+    ///
+    /// Returns whether this refusal is a new one, which is worth recording.
+    pub(crate) fn refuse_decision(
+        &self,
+        tenant: &str,
+        d: &TicketDecision,
+        reason: &str,
+        now: i64,
+    ) -> bool {
+        with_tenant(self, tenant, |t| {
+            let key = link_key(&d.connector_id, ObjectKind::Approval, &d.request_id);
+            let Some(l) = t.links.get_mut(&key) else {
+                return true;
+            };
+            let refused_before = l
+                .decision_refused
+                .as_ref()
+                .filter(|r| r.outcome == d.outcome && r.reason == reason)
+                .map_or(0, |r| r.attempts);
+            let attempts = refused_before.saturating_add(1);
+            l.decision_refused = Some(RefusedDecision {
+                outcome: d.outcome,
+                reason: reason.to_owned(),
+                attempts,
+            });
+            l.decision_blocked = Some(reason.to_owned());
+            l.decision_applied = None;
+            l.effective_grant = None;
+            l.approver_of_record = None;
+            l.status = LinkStatus::Open;
+            l.next_retry_at = Some(now.saturating_add(backoff(attempts)));
+            l.updated_at = now;
+            refused_before == 0
+        })
     }
 
     fn forget_token(&self, tenant: &str, connector_id: &str) {
@@ -1089,6 +1203,7 @@ impl ItsmService {
                 approver_of_record: None,
                 decision_applied: None,
                 decision_blocked: None,
+                decision_refused: None,
                 sync_error: None,
                 sync_attempts: 0,
                 next_retry_at: None,
@@ -1457,7 +1572,7 @@ impl ItsmService {
                 .as_deref()
                 .map_or(l.mapped_state, |s| conn.map_state(s));
             l.mapped_state = mapped;
-            if snap.approver.is_some() {
+            if def.field_map.approver.is_some() || snap.approver.is_some() {
                 l.ticket_approver.clone_from(&snap.approver);
             }
             if def.comment_sync {
@@ -1519,7 +1634,7 @@ impl ItsmService {
         let net = self.net.get().ok_or(ItsmError::Unavailable)?;
         let secret = net
             .secrets
-            .resolve(&SecretRef::new(cfg.secret_ref.clone()))
+            .resolve_for_tenant(tenant, &SecretRef::new(cfg.secret_ref.clone()))
             .map_err(|_| ItsmError::Signature("the signing secret is unavailable".to_owned()))?;
         let header = |name: &str| {
             headers
@@ -1759,9 +1874,9 @@ impl ItsmService {
             })
     }
 
-    fn secret(&self, net: &Network, name: &str) -> Result<Secret<String>, ItsmError> {
+    fn secret(&self, tenant: &str, net: &Network, name: &str) -> Result<Secret<String>, ItsmError> {
         net.secrets
-            .resolve(&SecretRef::new(name))
+            .resolve_for_tenant(tenant, &SecretRef::new(name))
             .map_err(|e| ItsmError::Remote {
                 message: e.to_string(),
                 retryable: false,
@@ -1784,7 +1899,7 @@ impl ItsmService {
                 username,
                 password_ref,
             } => {
-                let pw = self.secret(net, password_ref)?;
+                let pw = self.secret(tenant, net, password_ref)?;
                 let raw = Secret::new(format!("{username}:{}", pw.expose()));
                 headers.push((
                     "Authorization".to_owned(),
@@ -1795,7 +1910,7 @@ impl ItsmService {
                 ));
             }
             A::Bearer { token_ref } => {
-                let tok = self.secret(net, token_ref)?;
+                let tok = self.secret(tenant, net, token_ref)?;
                 headers.push((
                     "Authorization".to_owned(),
                     format!("Bearer {}", tok.expose()),
@@ -1806,7 +1921,7 @@ impl ItsmService {
                 key_ref,
                 prefix,
             } => {
-                let key = self.secret(net, key_ref)?;
+                let key = self.secret(tenant, net, key_ref)?;
                 headers.push((
                     header.clone(),
                     format!("{}{}", prefix.as_deref().unwrap_or_default(), key.expose()),
@@ -1826,8 +1941,8 @@ impl ItsmService {
                 let factory = net.mtls.as_ref().ok_or_else(|| {
                     ItsmError::Unsupported("mutual TLS is not available".to_owned())
                 })?;
-                let cert = self.secret(net, cert_ref)?;
-                let key = self.secret(net, private_key_ref)?;
+                let cert = self.secret(tenant, net, cert_ref)?;
+                let key = self.secret(tenant, net, private_key_ref)?;
                 return factory
                     .build(cert.expose(), key.expose())
                     .map_err(|message| ItsmError::Remote {
@@ -1881,9 +1996,9 @@ impl ItsmService {
             ),
             _ => return Err(ItsmError::Unsupported("not an OAuth connector".to_owned())),
         };
-        let client_secret = self.secret(net, secret_ref)?;
+        let client_secret = self.secret(tenant, net, secret_ref)?;
         let refresh = match refresh_ref {
-            Some(r) => Some(self.secret(net, r)?),
+            Some(r) => Some(self.secret(tenant, net, r)?),
             None => None,
         };
         let body = {
@@ -2014,12 +2129,7 @@ impl Drop for PollGuard<'_> {
 const DEFAULT_REPLAY_FLOOR: i64 = 300;
 
 fn needs_full_read(def: &ItsmConnector) -> bool {
-    def.ticket_driven_approvals
-        && (def.field_map.approver.is_some()
-            || def.field_map.duration.is_some()
-            || def.field_map.scope.is_some()
-            || def.field_map.created_at.is_some())
-        || def.comment_sync
+    def.ticket_driven_approvals || def.comment_sync
 }
 
 fn verify_hex_body(sig: &str, body: &[u8], secret: &[u8]) -> Result<(), ItsmError> {
@@ -2075,6 +2185,19 @@ fn decide(
             }
         }
     }
+    let ticket_approver = snap
+        .approver
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned);
+    if outcome == MappedState::Approved && ticket_approver.is_none() {
+        link.decision_blocked = Some(
+            "refused: ticket approver identity is missing, so separation of duties cannot be verified"
+                .to_owned(),
+        );
+        return None;
+    }
     let grant = if outcome == MappedState::Approved {
         match narrow_grant(link.requested, snap) {
             Ok(g) => Some(g),
@@ -2093,10 +2216,7 @@ fn decide(
         request_id: link.object_id.clone(),
         outcome,
         grant,
-        ticket_approver: snap
-            .approver
-            .clone()
-            .or_else(|| link.ticket_approver.clone()),
+        ticket_approver,
         approver_of_record: def
             .representative_service_user
             .clone()

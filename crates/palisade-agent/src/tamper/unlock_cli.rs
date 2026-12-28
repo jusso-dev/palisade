@@ -208,13 +208,15 @@ pub fn has_authorized_session(
     now: Timestamp,
 ) -> io::Result<bool> {
     let state = store.load()?;
-    let now_us = now.unix_micros();
-    let released = op == Operation::Uninstall
-        && state.has_valid_unmanaged_release(now_us.max(state.floor), false);
+    let effective_now = now.unix_micros().max(state.floor);
+    let released =
+        op == Operation::Uninstall && state.has_valid_unmanaged_release(effective_now, false);
     Ok(released
-        || state
-            .session
-            .is_some_and(|session| session.ops & op.bit() != 0 && session.token.expires > now_us))
+        || state.session.is_some_and(|session| {
+            session.ops & op.bit() != 0
+                && session.token.expires > effective_now
+                && !state.was_revoked(&session.token.nonce)
+        }))
 }
 
 /// Redeems any `#222` break-glass credential (Mechanism A, B, C, or D) for any

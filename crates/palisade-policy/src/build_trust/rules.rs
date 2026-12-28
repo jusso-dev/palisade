@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use palisade_core::codeintegrity::RuleOption;
 use palisade_core::{Guid, RuleId, Uuid7};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ use crate::model::{
 use crate::native::ci::ir::{
     AllowedSigner, CertRoot, CiPolicy, FileRule, FileRuleKind, Origin, SCENARIO_USER, Signer,
 };
+use crate::native::ci::multi::ensure_allow_all_for_blocklist_base;
 use crate::native::ci::xml::{XmlEmitOptions, XmlError, emit_xml};
 
 use super::model::{
@@ -74,6 +76,11 @@ pub struct GeneratedRingPolicy {
     pub palisade_deny_rules: Vec<Rule>,
     /// Generated OS-native supplemental code integrity policy IR.
     pub supplemental_policy: CiPolicy,
+    /// Generated OS-native standalone deny-base blocklist policy IR carrying emergency
+    /// revocations whenever matching revocations exist (since OS Code Integrity ignores
+    /// standalone `Deny` rules inside `PolicyType::Supplemental` policies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_blocklist_policy: Option<CiPolicy>,
 }
 
 /// Outcome of checking whether a signed artefact is trusted on a ring.
@@ -300,6 +307,8 @@ pub fn generate_ring_policy(
         &matching_revocations,
         base_policy_id,
     );
+    let revocation_blocklist_policy =
+        build_revocation_blocklist_policy(source, ring, product_name, &matching_revocations);
 
     GeneratedRingPolicy {
         source_id: source.id.clone(),
@@ -310,6 +319,7 @@ pub fn generate_ring_policy(
         palisade_allow_rules,
         palisade_deny_rules,
         supplemental_policy,
+        revocation_blocklist_policy,
     }
 }
 
@@ -628,6 +638,28 @@ fn build_palisade_allow_rule(
     }
 }
 
+fn build_revocation_deny_rule(idx: usize, rev: &EmergencyRevocation) -> FileRule {
+    let deny_id = format!("ID_DENY_D_REVOKE_{}", idx + 1);
+    let mut deny = FileRule::new(deny_id, FileRuleKind::Deny);
+    deny.friendly_name = Some(format!("Emergency revoke {}", rev.id));
+    match &rev.target {
+        RevocationTarget::Hash { sha256 } => {
+            deny.hash = Some(sha256.to_ascii_uppercase());
+        }
+        RevocationTarget::Version { version } => {
+            deny.product_name = Some(rev.product_name.clone());
+            deny.minimum_file_version = Some(version.to_version_ex());
+            deny.maximum_file_version = Some(version.to_version_ex());
+        }
+        RevocationTarget::VersionRange { min, max } => {
+            deny.product_name = Some(rev.product_name.clone());
+            deny.minimum_file_version = Some(min.to_version_ex());
+            deny.maximum_file_version = Some(max.to_version_ex());
+        }
+    }
+    deny
+}
+
 fn build_supplemental_policy(
     source: &TrustedBuildSource,
     ring: &RingBinding,
@@ -646,14 +678,24 @@ fn build_supplemental_policy(
     let friendly = format!("Palisade Build Trust - {product_name} ({})", ring.ring);
     let mut policy = CiPolicy::new_supplemental(policy_id, base_policy_id, friendly);
 
-    if let Some(min_version) = active_min_version {
+    if let Some(min_version) = active_min_version
+        && !certs.is_empty()
+    {
         let fa_id = "ID_FILEATTRIB_F_BUILD_TRUST_1".to_owned();
         let mut fa = FileRule::new(fa_id.clone(), FileRuleKind::FileAttrib);
         fa.friendly_name = Some(format!("{product_name} >= {min_version}"));
         fa.product_name = Some(product_name.to_owned());
         fa.minimum_file_version = Some(min_version.to_version_ex());
-        if !certs.is_empty() {
-            policy.file_rules.push(fa);
+        policy.file_rules.push(fa);
+
+        // Attach revocation Deny rules strictly as `ExceptDenyRule` exceptions on each
+        // AllowedSigner (never as standalone `FileRuleRef` denies inside a Supplemental
+        // policy, which the OS Code Integrity engine ignores).
+        let mut except_deny_ids = Vec::with_capacity(revocations.len());
+        for (idx, rev) in revocations.iter().enumerate() {
+            let deny = build_revocation_deny_rule(idx, rev);
+            except_deny_ids.push(deny.id.clone());
+            policy.file_rules.push(deny);
         }
 
         for (idx, cert) in certs.iter().enumerate() {
@@ -676,6 +718,7 @@ fn build_supplemental_policy(
                 origin: Origin::Palisade,
                 backref: None,
             });
+            policy.ci_signers.push(signer_id.clone());
             for sc in policy
                 .scenarios
                 .iter_mut()
@@ -683,31 +726,45 @@ fn build_supplemental_policy(
             {
                 sc.product_signers.allowed_signers.push(AllowedSigner {
                     signer_id: signer_id.clone(),
-                    except_deny_rules: Vec::new(),
+                    except_deny_rules: except_deny_ids.clone(),
                 });
             }
         }
     }
 
+    policy
+}
+
+fn build_revocation_blocklist_policy(
+    source: &TrustedBuildSource,
+    ring: &RingBinding,
+    product_name: &str,
+    revocations: &[&EmergencyRevocation],
+) -> Option<CiPolicy> {
+    if revocations.is_empty() {
+        return None;
+    }
+    let policy_id = deterministic_guid(&[
+        "palisade-build-trust-revocations",
+        &source.id,
+        product_name,
+        &ring.ring,
+    ]);
+    let friendly = format!(
+        "Palisade Build Trust Revocations - {product_name} ({})",
+        ring.ring
+    );
+    let mut policy = CiPolicy::new_base(policy_id, friendly);
+    policy.options.insert(RuleOption::EnabledUmci);
+    policy
+        .options
+        .insert(RuleOption::EnabledUpdatePolicyNoReboot);
+    policy.options.insert(RuleOption::EnabledUnsignedPolicy);
+    ensure_allow_all_for_blocklist_base(&mut policy);
+
     for (idx, rev) in revocations.iter().enumerate() {
-        let deny_id = format!("ID_DENY_D_REVOKE_{}", idx + 1);
-        let mut deny = FileRule::new(deny_id.clone(), FileRuleKind::Deny);
-        deny.friendly_name = Some(format!("Emergency revoke {}", rev.id));
-        match &rev.target {
-            RevocationTarget::Hash { sha256 } => {
-                deny.hash = Some(sha256.to_ascii_uppercase());
-            }
-            RevocationTarget::Version { version } => {
-                deny.product_name = Some(rev.product_name.clone());
-                deny.minimum_file_version = Some(version.to_version_ex());
-                deny.maximum_file_version = Some(version.to_version_ex());
-            }
-            RevocationTarget::VersionRange { min, max } => {
-                deny.product_name = Some(rev.product_name.clone());
-                deny.minimum_file_version = Some(min.to_version_ex());
-                deny.maximum_file_version = Some(max.to_version_ex());
-            }
-        }
+        let deny = build_revocation_deny_rule(idx, rev);
+        let deny_id = deny.id.clone();
         policy.file_rules.push(deny);
         for sc in policy
             .scenarios
@@ -718,7 +775,7 @@ fn build_supplemental_policy(
         }
     }
 
-    policy
+    Some(policy)
 }
 
 fn deterministic_hash_16(parts: &[&str]) -> [u8; 16] {
@@ -754,5 +811,265 @@ fn truncate_name(s: &str) -> String {
         s.to_owned()
     } else {
         s.chars().take(128).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_trust::model::{
+        BuildSigningCert, BuildVersion, CertProfile, EmergencyRevocation, MinVersionPolicy,
+        RevocationTarget, RingBinding, SECONDS_PER_DAY, SignedReleaseRecord, TrustedBuildSource,
+    };
+    use crate::native::ci::ir::PolicyType;
+    use crate::native::ci::multi::{
+        ActivePolicyBudget, MultiPolicyPlan, PlanStrategy, PolicyUnit, PolicyUnitKind,
+        PolicyUnitRole,
+    };
+    use crate::native::ci::translate::TargetProfile;
+    use crate::native::ci::xml::{ValidationSeverity, validate_xml_ir};
+    use crate::native::simulate::{NativeVerdict, SimulatedFile, simulate_plan};
+    use palisade_core::Mode;
+
+    #[test]
+    fn supplemental_populates_ci_signers_excludes_os_ignored_denies_and_emits_base_revocation_policy()
+     {
+        let root_tbs = "AA".repeat(32);
+        let revoked_hash = "CC".repeat(32);
+        let cert = BuildSigningCert {
+            cert_id: "cert-prod".to_owned(),
+            profile: CertProfile::Release,
+            issuer_cn: "Example Corp Issuing CA".to_owned(),
+            publisher_cn: "Example Corp Prod".to_owned(),
+            root_tbs_sha256: root_tbs.clone(),
+            leaf_thumbprint_sha256: None,
+        };
+        let ring = RingBinding {
+            ring: "ring:prod".to_owned(),
+            device_group_id: "grp-prod".to_owned(),
+            allowed_cert_profiles: vec![CertProfile::Release],
+            dev_profile_only: false,
+        };
+        let source = TrustedBuildSource {
+            id: "src-ci".to_owned(),
+            product_names: vec!["Acme App".to_owned()],
+            cert_ids: vec!["cert-prod".to_owned()],
+            rings: vec![ring.clone()],
+            min_version_policy: MinVersionPolicy::AnyAtOrAbove(BuildVersion::new(2, 0, 0, 0)),
+            grace_period_days: 7,
+            dev_ttl_days: 7,
+            require_provenance: false,
+            allowed_repositories: Vec::new(),
+        };
+        let releases = vec![SignedReleaseRecord {
+            product_name: "Acme App".to_owned(),
+            version: BuildVersion::new(2, 5, 0, 0),
+            ring: "ring:prod".to_owned(),
+            cert_id: "cert-prod".to_owned(),
+            cert_profile: CertProfile::Release,
+            repository: "org/acme".to_owned(),
+            signed_at_unix_secs: 10 * SECONDS_PER_DAY,
+            promoted_at_unix_secs: 10 * SECONDS_PER_DAY,
+            has_valid_provenance: true,
+            artefact_hashes: vec!["11".repeat(32)],
+        }];
+        let revocations = vec![
+            EmergencyRevocation {
+                id: "rev-hash".to_owned(),
+                product_name: "Acme App".to_owned(),
+                target: RevocationTarget::Hash {
+                    sha256: revoked_hash.clone(),
+                },
+                reason: "Compromised build hash".to_owned(),
+                revoked_at_unix_secs: 11 * SECONDS_PER_DAY,
+            },
+            EmergencyRevocation {
+                id: "rev-ver".to_owned(),
+                product_name: "Acme App".to_owned(),
+                target: RevocationTarget::Version {
+                    version: BuildVersion::new(2, 3, 0, 0),
+                },
+                reason: "Critical regression".to_owned(),
+                revoked_at_unix_secs: 11 * SECONDS_PER_DAY,
+            },
+        ];
+
+        let base_id = Guid::from_v4_bytes([0x22; 16]);
+        let now = 12 * SECONDS_PER_DAY;
+
+        // Without revocations: revocation_blocklist_policy is None, ci_signers populated
+        let clean = generate_ring_policy(
+            &source,
+            &ring,
+            "Acme App",
+            std::slice::from_ref(&cert),
+            &releases,
+            &[],
+            base_id,
+            now,
+        );
+        assert!(clean.revocation_blocklist_policy.is_none());
+        assert_eq!(
+            clean.supplemental_policy.ci_signers,
+            vec!["ID_SIGNER_S_BUILD_TRUST_1".to_owned()]
+        );
+
+        // With revocations:
+        let bundle = generate_ring_policy(
+            &source,
+            &ring,
+            "Acme App",
+            &[cert],
+            &releases,
+            &revocations,
+            base_id,
+            now,
+        );
+
+        // 1. Supplemental policy populates ci_signers, attaches except_deny_rules,
+        //    and NEVER emits OS-ignored Deny rules into scenario file_rules_ref!
+        assert_eq!(
+            bundle.supplemental_policy.policy_type,
+            PolicyType::Supplemental
+        );
+        assert_eq!(
+            bundle.supplemental_policy.ci_signers,
+            vec!["ID_SIGNER_S_BUILD_TRUST_1".to_owned()]
+        );
+        let supp_user_sc = bundle
+            .supplemental_policy
+            .scenarios
+            .iter()
+            .find(|s| s.value == SCENARIO_USER)
+            .unwrap();
+        assert!(
+            supp_user_sc.product_signers.file_rules_ref.is_empty(),
+            "supplemental policy must not emit OS-ignored standalone Deny FileRuleRefs"
+        );
+        assert_eq!(
+            supp_user_sc.product_signers.allowed_signers[0].except_deny_rules,
+            vec![
+                "ID_DENY_D_REVOKE_1".to_owned(),
+                "ID_DENY_D_REVOKE_2".to_owned()
+            ]
+        );
+        assert!(
+            validate_xml_ir(&bundle.supplemental_policy)
+                .iter()
+                .all(|i| i.severity != ValidationSeverity::Error)
+        );
+
+        // 2. Base revocation blocklist policy is emitted as PolicyType::Base with Deny rules in file_rules_ref
+        let rev_base = bundle
+            .revocation_blocklist_policy
+            .as_ref()
+            .expect("revocation blocklist base policy");
+        assert_eq!(rev_base.policy_type, PolicyType::Base);
+        assert!(rev_base.options.contains(&RuleOption::EnabledUmci));
+        let rev_user_sc = rev_base
+            .scenarios
+            .iter()
+            .find(|s| s.value == SCENARIO_USER)
+            .unwrap();
+        assert!(
+            rev_user_sc
+                .product_signers
+                .file_rules_ref
+                .contains(&"ID_DENY_D_REVOKE_1".to_owned())
+        );
+        assert!(
+            rev_user_sc
+                .product_signers
+                .file_rules_ref
+                .contains(&"ID_DENY_D_REVOKE_2".to_owned())
+        );
+        assert!(
+            validate_xml_ir(rev_base)
+                .iter()
+                .all(|i| i.severity != ValidationSeverity::Error)
+        );
+
+        // 3. End-to-end simulation: org base + supplemental + revocation base allows v2.5 and blocks revoked hash & v2.3!
+        let mut org_base = CiPolicy::new_base(base_id, "Org Base");
+        org_base.options.insert(RuleOption::EnabledUmci);
+        org_base
+            .options
+            .insert(RuleOption::EnabledAllowSupplementalPolicies);
+
+        let plan = MultiPolicyPlan {
+            strategy: PlanStrategy::BasePlusSupplementals,
+            target: TargetProfile::win11_24h2(),
+            units: vec![
+                PolicyUnit {
+                    kind: PolicyUnitKind::Base,
+                    role: PolicyUnitRole::AllowlistBase,
+                    name: "org-base".to_owned(),
+                    policy: org_base,
+                    mode: Mode::Enforce,
+                    signed: false,
+                    filename: "base.cip".to_owned(),
+                    requires_reboot: false,
+                    target_profile: TargetProfile::win11_24h2(),
+                },
+                PolicyUnit {
+                    kind: PolicyUnitKind::Supplemental,
+                    role: PolicyUnitRole::Supplemental,
+                    name: "build-supp".to_owned(),
+                    policy: bundle.supplemental_policy.clone(),
+                    mode: Mode::Enforce,
+                    signed: false,
+                    filename: "supp.cip".to_owned(),
+                    requires_reboot: false,
+                    target_profile: TargetProfile::win11_24h2(),
+                },
+                PolicyUnit {
+                    kind: PolicyUnitKind::Base,
+                    role: PolicyUnitRole::BlocklistBase,
+                    name: "rev-blocklist".to_owned(),
+                    policy: rev_base.clone(),
+                    mode: Mode::Enforce,
+                    signed: false,
+                    filename: "rev.cip".to_owned(),
+                    requires_reboot: false,
+                    target_profile: TargetProfile::win11_24h2(),
+                },
+            ],
+            slot_usage: ActivePolicyBudget::compute(2, 1, 0, None),
+            diagnostics: Vec::new(),
+            requires_reboot: false,
+        };
+
+        let clean_build = SimulatedFile {
+            path: r"C:\Program Files\Acme\app.exe".to_owned(),
+            hashes: vec!["11".repeat(32)],
+            signer_tbs_hashes: vec![root_tbs.clone()],
+            publisher_cn: Some("Example Corp Prod".to_owned()),
+            issuer_cn: Some("Example Corp Issuing CA".to_owned()),
+            product_name: Some("Acme App".to_owned()),
+            file_version: Some(BuildVersion::new(2, 5, 0, 0).to_version_ex()),
+            ..SimulatedFile::default()
+        };
+        assert_eq!(
+            simulate_plan(&plan, &clean_build).verdict,
+            NativeVerdict::Allowed
+        );
+
+        let revoked_by_hash = SimulatedFile {
+            hashes: vec![revoked_hash],
+            ..clean_build.clone()
+        };
+        assert_eq!(
+            simulate_plan(&plan, &revoked_by_hash).verdict,
+            NativeVerdict::Blocked
+        );
+
+        let revoked_by_ver = SimulatedFile {
+            file_version: Some(BuildVersion::new(2, 3, 0, 0).to_version_ex()),
+            ..clean_build
+        };
+        assert_eq!(
+            simulate_plan(&plan, &revoked_by_ver).verdict,
+            NativeVerdict::Blocked
+        );
     }
 }

@@ -315,6 +315,19 @@ fn writable_dirs_under_the_fixture() {
     )
     .unwrap();
     assert_eq!(r.dirs.len(), 1, "{r:?}");
+
+    // A junction passed directly as a scan root must fail closed as unreadable
+    // rather than trusting the junction's own admin-only ACL.
+    let r_root = enumerate_user_writable_dirs(
+        &[junction.to_str().unwrap().to_owned()],
+        &mut OsDirectories,
+        &opts,
+        &EnumerateOptions::default(),
+        &mut cache,
+    )
+    .unwrap();
+    assert_eq!(r_root.dirs.len(), 1, "{r_root:?}");
+    assert!(r_root.dirs[0].unreadable, "{r_root:?}");
     let _ = std::fs::remove_dir(&junction);
 }
 

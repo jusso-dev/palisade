@@ -19,7 +19,7 @@
 
 mod de;
 pub(crate) mod emit;
-mod parse;
+pub(crate) mod parse;
 
 use core::fmt;
 
@@ -442,6 +442,11 @@ pub fn to_json_value(input: &str, limits: &Limits) -> Result<serde_json::Value, 
             path: &path,
         })?)
     })
+}
+
+/// Decodes a policy document from an already-parsed strict YAML node tree.
+pub(crate) fn decode_document(root: parse::Node) -> Result<YamlDocument, YamlError> {
+    document(root)
 }
 
 /// Builds the document from its tree, checking `schema_version` first as

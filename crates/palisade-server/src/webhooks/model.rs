@@ -576,8 +576,9 @@ pub(crate) struct Normalised {
     pub max_rps: u32,
 }
 
-/// Validates `input` for `tenant` under `settings`. `existing` supplies the
-/// stored secrets an update may keep.
+/// Validates `input`, filling defaults. `existing` carries the previous URL
+/// and auth so an update may keep stored write-only secrets only while the
+/// target origin (scheme, host and port) is unchanged.
 ///
 /// # Errors
 ///
@@ -586,7 +587,7 @@ pub(crate) fn validate(
     input: &WebhookInput,
     tenant: &str,
     settings: &WebhookSettings,
-    existing: Option<&WebhookAuth>,
+    existing: Option<(&str, &WebhookAuth)>,
 ) -> Result<(Normalised, WebhookAuth), ValidationError> {
     let mut errs = Vec::new();
     let name = input.name.trim().to_owned();
@@ -594,12 +595,16 @@ pub(crate) fn validate(
         errs.push("name must be 1 to 100 characters without control characters".to_owned());
     }
     let url = input.url.trim().to_owned();
-    if let Err(e) = settings
+    let parsed_url = match settings
         .ssrf
         .validate_url(&url, settings.allows_http(tenant))
     {
-        errs.push(format!("url: {}", e.message));
-    }
+        Ok(u) => Some(u),
+        Err(e) => {
+            errs.push(format!("url: {}", e.message));
+            None
+        }
+    };
     let mut event_types = Vec::new();
     if input.event_types.is_empty() {
         errs.push("event_types must not be empty".to_owned());
@@ -693,7 +698,10 @@ pub(crate) fn validate(
     if !(1..=MAX_RPS_LIMIT).contains(&max_rps) {
         errs.push(format!("max_rps must be 1 to {MAX_RPS_LIMIT}"));
     }
-    let auth = match build_auth(&input.auth, existing, settings) {
+    let url_origin_same =
+        existing.is_some_and(|(old_url, _)| urls_share_origin(old_url, parsed_url.as_ref()));
+    let existing_auth = existing.map(|(_, a)| a);
+    let auth = match build_auth(&input.auth, existing_auth, url_origin_same, settings) {
         Ok(a) => Some(a),
         Err(e) => {
             errs.extend(e);
@@ -725,10 +733,25 @@ pub(crate) fn validate(
     }
 }
 
+fn same_origin(a: &crate::notify::egress::ParsedUrl, b: &crate::notify::egress::ParsedUrl) -> bool {
+    a.https == b.https && a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port
+}
+
+fn urls_share_origin(old_raw: &str, new_parsed: Option<&crate::notify::egress::ParsedUrl>) -> bool {
+    let Some(new_url) = new_parsed else {
+        return false;
+    };
+    let Ok(old_url) = crate::notify::egress::parse_url(old_raw.trim(), true) else {
+        return false;
+    };
+    same_origin(&old_url, new_url)
+}
+
 fn keep_or_new(
     given: Option<&String>,
     stored: Option<&StoredSecret>,
     what: &str,
+    origin_changed: bool,
     errs: &mut Vec<String>,
 ) -> StoredSecret {
     match given.map(|s| s.as_str()) {
@@ -739,7 +762,13 @@ fn keep_or_new(
             StoredSecret::new(v.to_owned())
         }
         _ => stored.cloned().unwrap_or_else(|| {
-            errs.push(format!("{what} is required"));
+            if origin_changed {
+                errs.push(format!(
+                    "{what} must be re-entered when changing endpoint origin"
+                ));
+            } else {
+                errs.push(format!("{what} is required"));
+            }
             StoredSecret::new(String::new())
         }),
     }
@@ -748,31 +777,48 @@ fn keep_or_new(
 fn build_auth(
     input: &AuthInput,
     existing: Option<&WebhookAuth>,
+    url_origin_same: bool,
     settings: &WebhookSettings,
 ) -> Result<WebhookAuth, Vec<String>> {
     let mut errs = Vec::new();
     let auth = match input {
         AuthInput::None => WebhookAuth::None,
         AuthInput::Bearer { token } => {
-            let stored = match existing {
-                Some(WebhookAuth::Bearer { token }) => Some(token),
-                _ => None,
+            let (stored, origin_changed) = match existing {
+                Some(WebhookAuth::Bearer { token }) if url_origin_same => (Some(token), false),
+                Some(WebhookAuth::Bearer { .. }) => (None, true),
+                _ => (None, false),
             };
             WebhookAuth::Bearer {
-                token: keep_or_new(token.as_ref(), stored, "auth.token", &mut errs),
+                token: keep_or_new(
+                    token.as_ref(),
+                    stored,
+                    "auth.token",
+                    origin_changed,
+                    &mut errs,
+                ),
             }
         }
         AuthInput::Basic { username, password } => {
             if username.is_empty() || username.contains(':') || !valid_header_value(username) {
                 errs.push("auth.username is invalid".to_owned());
             }
-            let stored = match existing {
-                Some(WebhookAuth::Basic { password, .. }) => Some(password),
-                _ => None,
+            let (stored, origin_changed) = match existing {
+                Some(WebhookAuth::Basic { password, .. }) if url_origin_same => {
+                    (Some(password), false)
+                }
+                Some(WebhookAuth::Basic { .. }) => (None, true),
+                _ => (None, false),
             };
             WebhookAuth::Basic {
                 username: username.clone(),
-                password: keep_or_new(password.as_ref(), stored, "auth.password", &mut errs),
+                password: keep_or_new(
+                    password.as_ref(),
+                    stored,
+                    "auth.password",
+                    origin_changed,
+                    &mut errs,
+                ),
             }
         }
         AuthInput::Header { name, value } => {
@@ -781,13 +827,20 @@ fn build_auth(
             {
                 errs.push("auth.name is not a usable header name".to_owned());
             }
-            let stored = match existing {
-                Some(WebhookAuth::Header { value, .. }) => Some(value),
-                _ => None,
+            let (stored, origin_changed) = match existing {
+                Some(WebhookAuth::Header { value, .. }) if url_origin_same => (Some(value), false),
+                Some(WebhookAuth::Header { .. }) => (None, true),
+                _ => (None, false),
             };
             WebhookAuth::Header {
                 name: name.clone(),
-                value: keep_or_new(value.as_ref(), stored, "auth.value", &mut errs),
+                value: keep_or_new(
+                    value.as_ref(),
+                    stored,
+                    "auth.value",
+                    origin_changed,
+                    &mut errs,
+                ),
             }
         }
         AuthInput::Oauth2Cc {
@@ -797,15 +850,31 @@ fn build_auth(
             scope,
             audience,
         } => {
-            if let Err(e) = settings.ssrf.validate_url(token_url, false) {
-                errs.push(format!("auth.token_url: {}", e.message));
-            }
+            let parsed_token_url = match settings.ssrf.validate_url(token_url, false) {
+                Ok(u) => Some(u),
+                Err(e) => {
+                    errs.push(format!("auth.token_url: {}", e.message));
+                    None
+                }
+            };
             if client_id.is_empty() || client_id.len() > 256 {
                 errs.push("auth.client_id is required".to_owned());
             }
-            let stored = match existing {
-                Some(WebhookAuth::Oauth2Cc { client_secret, .. }) => Some(client_secret),
-                _ => None,
+            let (stored, origin_changed) = match existing {
+                Some(WebhookAuth::Oauth2Cc {
+                    token_url: old_token_url,
+                    client_secret,
+                    ..
+                }) => {
+                    let token_origin_same =
+                        urls_share_origin(old_token_url, parsed_token_url.as_ref());
+                    if url_origin_same && token_origin_same {
+                        (Some(client_secret), false)
+                    } else {
+                        (None, true)
+                    }
+                }
+                _ => (None, false),
             };
             WebhookAuth::Oauth2Cc {
                 token_url: token_url.trim().to_owned(),
@@ -814,6 +883,7 @@ fn build_auth(
                     client_secret.as_ref(),
                     stored,
                     "auth.client_secret",
+                    origin_changed,
                     &mut errs,
                 ),
                 scope: scope.clone().filter(|s| !s.is_empty()),
@@ -1082,8 +1152,13 @@ impl WebhookStore {
         let mut guard = self.lock();
         let hooks = guard.get_mut(tenant).ok_or(StoreError::NotFound)?;
         let existing = hooks.get(id).ok_or(StoreError::NotFound)?;
-        let (n, auth) = validate(input, tenant, settings, Some(&existing.hook.auth))
-            .map_err(StoreError::Invalid)?;
+        let (n, auth) = validate(
+            input,
+            tenant,
+            settings,
+            Some((&existing.hook.url, &existing.hook.auth)),
+        )
+        .map_err(StoreError::Invalid)?;
         if hooks
             .values()
             .any(|e| e.hook.id != id && e.hook.name.eq_ignore_ascii_case(&n.name))

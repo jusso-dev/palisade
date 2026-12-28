@@ -23,7 +23,7 @@ use super::tree::CommandLine;
 pub const MAX_CMDLINE_CHARS: usize = 32_767;
 
 /// The redaction patterns that always apply.
-pub use palisade_proto::comms::health::privacy::DEFAULT_PATTERNS;
+pub use palisade_proto::comms::health::privacy::{DEFAULT_PATTERNS, LOG_PATTERNS};
 
 /// How command lines are captured.
 #[derive(Clone, Debug)]
@@ -39,10 +39,14 @@ impl CmdlinePolicy {
     ///
     /// The first extra pattern that does not compile.
     pub fn new<S: AsRef<str>>(capture: bool, extra: &[S]) -> Result<Self, RedactionError> {
-        let mut patterns: Vec<&str> = DEFAULT_PATTERNS.to_vec();
+        let mut patterns: Vec<&str> =
+            Vec::with_capacity(DEFAULT_PATTERNS.len() + LOG_PATTERNS.len() + extra.len());
+        patterns.extend_from_slice(DEFAULT_PATTERNS);
+        patterns.extend_from_slice(LOG_PATTERNS);
+        let base_len = patterns.len();
         patterns.extend(extra.iter().map(AsRef::as_ref));
         let redactor = Redactor::new(&patterns).map_err(|mut e| {
-            e.index = e.index.saturating_sub(DEFAULT_PATTERNS.len());
+            e.index = e.index.saturating_sub(base_len);
             e
         })?;
         Ok(Self { capture, redactor })
@@ -110,6 +114,21 @@ mod tests {
         );
         assert_eq!(text(&p, "net use /password:abc"), "net use[redacted]");
         assert_eq!(text(&p, "cmd.exe /c dir"), "cmd.exe /c dir");
+        // URL basic-auth credentials, Bearer tokens, Palisade API tokens, and regcode are scrubbed.
+        let url_out = text(
+            &p,
+            "git clone https://alice:ghp_secret123@github.com/org/repo.git",
+        );
+        assert!(!url_out.contains("ghp_secret123"), "{url_out}");
+        let bearer_out = text(
+            &p,
+            "curl -H \"Authorization: Bearer eyJhbGci.secret.sig\" https://api.example.com",
+        );
+        assert!(!bearer_out.contains("eyJhbGci"), "{bearer_out}");
+        let reg_out = text(&p, "palisade-agent --regcode=REG-9999-SECRET");
+        assert!(!reg_out.contains("REG-9999-SECRET"), "{reg_out}");
+        let pal_out = text(&p, "pal --use pal_usr_12345678_supersecretvalue");
+        assert!(!pal_out.contains("supersecretvalue"), "{pal_out}");
     }
 
     #[test]

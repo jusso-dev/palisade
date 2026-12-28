@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use super::model::{CatalogueItem, Viewer};
 use super::store::{InstallResult, NewRequest, Settings, StoreError, render_alternatives_variable};
 use crate::mgmt::MgmtState;
-use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
+use crate::mgmt::audit::{ActorKind, AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::auth::Principal;
 use crate::mgmt::routes::{
     RouteAccess, audit_action_required, authorize_request, decode_json_body, parse_query_map,
@@ -154,6 +154,15 @@ fn store_err(e: &StoreError) -> Response {
         ),
         StoreError::Conflict(m) => {
             problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", m.clone())
+        }
+        StoreError::InvalidGrant(m) => problem_resp(
+            StatusCode::FORBIDDEN,
+            "invalid-install-grant",
+            "Invalid install grant",
+            m.clone(),
+        ),
+        StoreError::Forbidden(m) => {
+            problem_resp(StatusCode::FORBIDDEN, "forbidden", "Forbidden", m.clone())
         }
         StoreError::Key(_) => problem_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -511,6 +520,15 @@ async fn requests_submit(
 ) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let b = body!(SubmitBody, bytes);
+    let allow_override = match enforce_user_id(&state, &p, &b.user_id) {
+        Ok(allow) => allow,
+        Err(r) => return *r,
+    };
+    let effective_user_id = if allow_override {
+        b.user_id
+    } else {
+        state.api_auth.person_behind(&p.id)
+    };
     let request = NewRequest {
         item_id: b.item_id,
         app_name: b.app_name,
@@ -522,7 +540,7 @@ async fn requests_submit(
     match state.self_service.submit_request(
         &p.acting_tenant,
         request,
-        &b.user_id,
+        &effective_user_id,
         b.device_id.as_deref(),
         now,
     ) {
@@ -599,6 +617,9 @@ async fn logs(
 async fn browse(State(state): State<MgmtState>, headers: HeaderMap, bytes: Bytes) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let viewer = body!(Viewer, bytes);
+    if let Err(r) = enforce_viewer_user(&state, &p, &viewer) {
+        return *r;
+    }
     let items = state.self_service.visible_to(&p.acting_tenant, &viewer);
     ok(json!({ "total": items.len(), "items": to_value(&items) }))
 }
@@ -620,6 +641,9 @@ async fn alternatives(
 ) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let b = body!(AlternativesBody, bytes);
+    if let Err(r) = enforce_viewer_user(&state, &p, &b.viewer) {
+        return *r;
+    }
     let alts = state.self_service.alternatives(
         &p.acting_tenant,
         b.category.as_deref(),
@@ -630,6 +654,45 @@ async fn alternatives(
         "alternatives": to_value(&alts),
         "catalogue.alternatives": render_alternatives_variable(&alts),
     }))
+}
+
+/// Whether `principal` may act for another user's `user_id` (catalogue
+/// administrators and authenticated endpoint agents).
+fn can_override_viewer_user(principal: &Principal) -> bool {
+    principal.permissions.contains("catalogue.manage") || principal.actor_kind == ActorKind::Agent
+}
+
+/// Ensures `user_id` matches the caller's resolved identity
+/// (`person_behind(&principal.id)`) unless the caller holds an explicit admin
+/// or endpoint agent override.
+fn enforce_user_id(
+    state: &MgmtState,
+    principal: &Principal,
+    user_id: &str,
+) -> Result<bool, Box<Response>> {
+    let allow_override = can_override_viewer_user(principal);
+    if !allow_override {
+        let expected = state.api_auth.person_behind(&principal.id);
+        if user_id != expected {
+            return Err(Box::new(problem_resp(
+                StatusCode::FORBIDDEN,
+                "viewer-mismatch",
+                "Forbidden",
+                "caller may only act for their own user_id",
+            )));
+        }
+    }
+    Ok(allow_override)
+}
+
+/// Ensures `viewer.user_id` matches the caller's resolved identity unless the
+/// caller holds an explicit admin or endpoint agent override.
+fn enforce_viewer_user(
+    state: &MgmtState,
+    principal: &Principal,
+    viewer: &Viewer,
+) -> Result<bool, Box<Response>> {
+    enforce_user_id(state, principal, &viewer.user_id)
 }
 
 #[derive(Deserialize)]
@@ -644,12 +707,17 @@ struct InstallBody {
 async fn install(State(state): State<MgmtState>, headers: HeaderMap, bytes: Bytes) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let b = body!(InstallBody, bytes);
+    let allow_override = match enforce_viewer_user(&state, &p, &b.viewer) {
+        Ok(allow) => allow,
+        Err(r) => return *r,
+    };
     let now = state.now_secs();
-    match state.self_service.request_install(
+    match state.self_service.request_install_with_override(
         &p.acting_tenant,
         &b.item_id,
         b.version.as_deref(),
         &b.viewer,
+        allow_override,
         now,
     ) {
         Ok(d) => ok(to_value(&d)),
@@ -660,6 +728,7 @@ async fn install(State(state): State<MgmtState>, headers: HeaderMap, bytes: Byte
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResultBody {
+    grant_token: String,
     item_id: String,
     version: String,
     viewer: Viewer,
@@ -673,10 +742,14 @@ async fn install_result(
 ) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let b = body!(ResultBody, bytes);
+    if let Err(r) = enforce_viewer_user(&state, &p, &b.viewer) {
+        return *r;
+    }
     let now = state.now_secs();
     let tamper = matches!(b.result, InstallResult::HashMismatch { .. });
     match state.self_service.record_result(
         &p.acting_tenant,
+        &b.grant_token,
         &b.item_id,
         &b.version,
         &b.viewer,
@@ -712,11 +785,18 @@ struct UninstallBody {
 async fn uninstall(State(state): State<MgmtState>, headers: HeaderMap, bytes: Bytes) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let b = body!(UninstallBody, bytes);
+    let allow_override = match enforce_viewer_user(&state, &p, &b.viewer) {
+        Ok(allow) => allow,
+        Err(r) => return *r,
+    };
     let now = state.now_secs();
-    match state
-        .self_service
-        .record_uninstall(&p.acting_tenant, &b.item_id, &b.viewer, now)
-    {
+    match state.self_service.record_uninstall_with_override(
+        &p.acting_tenant,
+        &b.item_id,
+        &b.viewer,
+        allow_override,
+        now,
+    ) {
         Ok(()) => ok(json!({ "recorded": true })),
         Err(e) => store_err(&e),
     }
@@ -737,6 +817,9 @@ async fn entitlements(
 ) -> Response {
     let p = authed!(state, headers, Method::POST, perm("catalogue.install"));
     let b = body!(EntitlementsBody, bytes);
+    if let Err(r) = enforce_viewer_user(&state, &p, &b.viewer) {
+        return *r;
+    }
     let valid = b
         .valid_secs
         .unwrap_or(MAX_ENTITLEMENT_SECS)

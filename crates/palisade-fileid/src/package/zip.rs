@@ -344,17 +344,25 @@ impl<'a> Archive<'a> {
         }
 
         let mut members: Vec<Member> = Vec::with_capacity(count.min(len / 46));
+        let mut folded: Vec<String> = Vec::with_capacity(count.min(len / 46));
         let mut at = to_usize(cd_off).ok_or(ZipError::CentralDirectory)?;
         for _ in 0..count {
             let m = Self::standard_central_entry(data, at)?;
             at = m.central_raw.0 + m.central_raw.1;
+            folded.push(fold(&m.name));
             members.push(m);
         }
         if at as u64 != cd_end {
             return Err(ZipError::CentralDirectory);
         }
+        folded.sort_unstable();
+        if let Some(w) = folded.windows(2).find(|w| w.first() == w.get(1)) {
+            return Err(ZipError::DuplicateName(
+                w.first().cloned().unwrap_or_default(),
+            ));
+        }
         for m in &mut members {
-            Self::standard_local_entry(data, m)?;
+            Self::standard_local_entry(data, m, cd_off)?;
         }
         Ok(Self {
             data,
@@ -418,23 +426,39 @@ impl<'a> Archive<'a> {
         })
     }
 
-    fn standard_local_entry(data: &[u8], m: &mut Member) -> Result<()> {
+    fn standard_local_entry(data: &[u8], m: &mut Member, cd_off: u64) -> Result<()> {
         let bad = || ZipError::LocalHeader(m.name.clone());
         let at = to_usize(m.local_offset).ok_or_else(bad)?;
         if u32_le(data, at) != Some(LOCAL_SIG) {
             return Err(bad());
         }
+        let flags = u16_le(data, at + 6).ok_or_else(bad)?;
         let method = u16_le(data, at + 8).ok_or_else(bad)?;
+        let crc = u32_le(data, at + 14).ok_or_else(bad)?;
+        let csize32 = u32_le(data, at + 18).ok_or_else(bad)?;
+        let usize32 = u32_le(data, at + 22).ok_or_else(bad)?;
         let name_len = usize::from(u16_le(data, at + 26).ok_or_else(bad)?);
         let extra_len = usize::from(u16_le(data, at + 28).ok_or_else(bad)?);
         let name = data.get(at + 30..at + 30 + name_len).ok_or_else(bad)?;
         if name != m.name.as_bytes() || method != m.method {
             return Err(bad());
         }
+        let meaningful = FLAG_ENCRYPTED | FLAG_DESCRIPTOR | FLAG_PATCH | FLAG_STRONG | FLAG_MASKED;
+        let central_flags = u16_le(data, m.central_raw.0 + 8).ok_or_else(bad)?;
+        if flags & meaningful != central_flags & meaningful {
+            return Err(bad());
+        }
+        if flags & FLAG_DESCRIPTOR == 0
+            && (crc != m.crc32
+                || u64::from(csize32) != m.compressed_size
+                || u64::from(usize32) != m.size)
+        {
+            return Err(bad());
+        }
         let data_offset = (at + 30 + name_len + extra_len) as u64;
         let data_end = data_offset
             .checked_add(m.compressed_size)
-            .filter(|&e| e <= data.len() as u64)
+            .filter(|&e| e <= cd_off)
             .ok_or_else(bad)?;
         m.data_offset = data_offset;
         m.end_offset = data_end;
@@ -624,7 +648,8 @@ impl<'a> Archive<'a> {
         if m.size > MAX_MEMBER_SIZE {
             return Err(ZipError::TooLarge(m.name.clone()));
         }
-        let mut out = Vec::with_capacity(to_usize(m.size).unwrap_or(0));
+        let initial_cap = to_usize(m.size).unwrap_or(0).min(64 * 1024);
+        let mut out = Vec::with_capacity(initial_cap);
         self.stream(m, |chunk| out.extend_from_slice(chunk))?;
         Ok(out)
     }

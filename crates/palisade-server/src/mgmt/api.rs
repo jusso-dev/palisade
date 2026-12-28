@@ -8,7 +8,7 @@
 
 use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, PoisonError};
 
 use axum::extract::Request;
@@ -37,6 +37,8 @@ pub const IDEMPOTENCY_TTL_SECS: i64 = 24 * 3600;
 pub const MAX_BATCH_OPS: usize = 500;
 /// Maximum detailed per-item entries returned in a batch response (#185).
 pub const MAX_BATCH_DETAILS: usize = 100;
+/// Maximum queued or running background jobs permitted per tenant.
+pub const MAX_ACTIVE_JOBS_PER_TENANT: usize = 32;
 
 /// Generates a fresh RFC 9562 UUIDv7 using `now_ms` and the OS CSPRNG,
 /// returning an error if the OS CSPRNG fails (never falling back to a fixed
@@ -599,6 +601,45 @@ impl JobStore {
         job
     }
 
+    /// Atomically enqueues a new background job only if `tenant_id` currently
+    /// has fewer than `max_active_per_tenant` `Queued` or `Running` jobs.
+    /// Returns `None` when the tenant is at capacity.
+    pub fn try_enqueue(
+        &self,
+        id: Uuid7,
+        tenant_id: String,
+        job_type: String,
+        created_by: String,
+        now_secs: i64,
+        max_active_per_tenant: usize,
+    ) -> Option<BackgroundJob> {
+        let mut guard = self.lock();
+        let active = guard
+            .values()
+            .filter(|j| {
+                j.tenant_id == tenant_id
+                    && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+            })
+            .count();
+        if active >= max_active_per_tenant {
+            return None;
+        }
+        let job = BackgroundJob {
+            id: id.to_string(),
+            tenant_id,
+            job_type,
+            status: JobStatus::Queued,
+            progress: 0,
+            result: None,
+            problem: None,
+            created_by,
+            created_at_secs: now_secs,
+            finished_at_secs: None,
+        };
+        guard.insert(job.id.clone(), job.clone());
+        Some(job)
+    }
+
     /// Marks a queued job as running. Returns `None` if the job was already
     /// cancelled or finalized.
     pub fn mark_running(&self, job_id: &str, progress: u8) -> Option<BackgroundJob> {
@@ -770,6 +811,7 @@ impl RateLimiter {
     ) -> Result<(), i64> {
         const CLEANUP_THRESHOLD: usize = 256;
         const MAX_BUCKETS: usize = 10_000;
+        const SAME_SECOND_BURST_HEADROOM: usize = 1_024;
 
         let mut state = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         let cutoff = now_secs - self.window_secs;
@@ -786,18 +828,10 @@ impl RateLimiter {
                 !q.is_empty()
             });
             if guard.len() > MAX_BUCKETS {
-                // Evict oldest inactive/low-activity buckets beyond cap.
-                let excess = guard.len() - MAX_BUCKETS;
-                let keys: Vec<(String, String)> = guard
-                    .iter()
-                    .filter(|(_, q)| q.back().is_none_or(|&ts| ts <= cutoff))
-                    .take(excess)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in keys {
-                    guard.remove(&k);
-                }
+                evict_oldest_buckets(guard, MAX_BUCKETS);
             }
+        } else if guard.len() >= MAX_BUCKETS + SAME_SECOND_BURST_HEADROOM {
+            evict_oldest_buckets(guard, MAX_BUCKETS);
         }
         let q = guard
             .entry((client_ip.to_owned(), route_class.to_owned()))
@@ -812,6 +846,23 @@ impl RateLimiter {
         }
         q.push_back(now_secs);
         Ok(())
+    }
+}
+
+fn evict_oldest_buckets(guard: &mut BTreeMap<(String, String), VecDeque<i64>>, max_buckets: usize) {
+    if guard.len() <= max_buckets {
+        return;
+    }
+    let excess = guard.len() - max_buckets;
+    let mut by_age: Vec<(i64, (String, String))> = guard
+        .iter()
+        .map(|(k, q)| (q.back().copied().unwrap_or(i64::MIN), k.clone()))
+        .collect();
+    if excess < by_age.len() {
+        by_age.select_nth_unstable_by(excess, |a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    for (_, k) in by_age.into_iter().take(excess) {
+        guard.remove(&k);
     }
 }
 
@@ -838,20 +889,69 @@ pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     crate::webhooks::ssrf::is_blocked_ip(ip)
 }
 
+/// Returns `true` if `ip` is a link-local or cloud metadata address (including
+/// IPv6 forms embedding a link-local IPv4 address). These addresses are never
+/// permitted by [`validate_outbound_url`], even when an explicit allowlist is
+/// configured.
+fn is_link_local_or_metadata_ip(ip: IpAddr) -> bool {
+    let is_v4_link_local_or_meta =
+        |v4: Ipv4Addr| v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200);
+    match ip {
+        IpAddr::V4(v4) => is_v4_link_local_or_meta(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let o = v6.octets();
+            let siit_v4 = (s[..4].iter().all(|&x| x == 0) && s[4] == 0xFFFF && s[5] == 0)
+                .then(|| Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+            // fe80::/10 link-local or IPv6 cloud IMDS fd00:ec2::254
+            (s[0] & 0xffc0) == 0xfe80
+                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || crate::webhooks::ssrf::embedded_ipv4(v6).is_some_and(is_v4_link_local_or_meta)
+                || siit_v4.is_some_and(is_v4_link_local_or_meta)
+        }
+    }
+}
+
+fn validate_optional_port(port_part: &str) -> Result<(), SsrfError> {
+    if port_part.is_empty() {
+        return Ok(());
+    }
+    let digits = port_part
+        .strip_prefix(':')
+        .filter(|d| !d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| SsrfError("outbound URL has an invalid port".to_owned()))?;
+    match digits.parse::<u16>() {
+        Ok(0) | Err(_) => Err(SsrfError("outbound URL has an invalid port".to_owned())),
+        Ok(_) => Ok(()),
+    }
+}
+
 /// Validates an outbound webhook or integration URL against SSRF rules (#229).
 /// Rejects non-HTTPS (or non-HTTP) schemes, userinfo credentials, `localhost`,
-/// `.local`/`.internal` hostnames, and private/loopback/link-local IPs unless
-/// the host is explicitly present in `explicit_allowlist`.
+/// `.local`/`.internal` hostnames, non-canonical IPv4 spellings, and
+/// private/loopback/link-local IPs. Link-local and cloud metadata IPs are
+/// denied unconditionally even when `explicit_allowlist` is configured.
 pub fn validate_outbound_url(
     raw_url: &str,
     explicit_allowlist: &[String],
 ) -> Result<String, SsrfError> {
     let trimmed = raw_url.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err(SsrfError(
+            "outbound URL must not contain whitespace or control characters".to_owned(),
+        ));
+    }
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .ok_or_else(|| SsrfError("outbound URL must use https:// or http:// scheme".to_owned()))?;
-    let authority = rest.split('/').next().unwrap_or("");
+    let pre_path = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if pre_path.contains('\\') {
+        return Err(SsrfError(
+            "outbound URL authority must not contain backslashes".to_owned(),
+        ));
+    }
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
     if authority.is_empty() {
         return Err(SsrfError("outbound URL is missing a host".to_owned()));
     }
@@ -860,22 +960,47 @@ pub fn validate_outbound_url(
             "outbound URL must not contain embedded userinfo credentials".to_owned(),
         ));
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed
-            .split(']')
-            .next()
-            .ok_or_else(|| SsrfError("malformed IPv6 literal in URL".to_owned()))?
+    let host_lower = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((inside, after)) = bracketed.split_once(']') else {
+            return Err(SsrfError("malformed IPv6 literal in URL".to_owned()));
+        };
+        validate_optional_port(after)?;
+        let Ok(IpAddr::V6(_)) = inside.parse::<IpAddr>() else {
+            return Err(SsrfError("malformed IPv6 literal in URL".to_owned()));
+        };
+        inside.to_ascii_lowercase()
     } else {
-        authority.split(':').next().unwrap_or("")
+        if authority.contains(['[', ']', '%']) {
+            return Err(SsrfError(
+                "outbound URL host contains invalid characters".to_owned(),
+            ));
+        }
+        let raw_host = match authority.split_once(':') {
+            Some((h, port)) => {
+                validate_optional_port(&format!(":{port}"))?;
+                h
+            }
+            None => authority,
+        };
+        crate::notify::egress::validate_host_name(raw_host)
+            .map_err(|_| SsrfError(format!("outbound host '{raw_host}' is invalid")))?
     };
-    let host_lower = host.to_ascii_lowercase();
     if host_lower.is_empty() {
         return Err(SsrfError("outbound URL has empty host".to_owned()));
     }
-    if explicit_allowlist
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
+    if let Ok(ip) = host_lower.parse::<IpAddr>()
+        && is_link_local_or_metadata_ip(ip)
     {
+        return Err(SsrfError(format!(
+            "outbound IP '{ip}' is in a link-local or metadata range unconditionally blocked by SSRF policy"
+        )));
+    }
+    if explicit_allowlist.iter().any(|allowed| {
+        allowed
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&host_lower)
+    }) {
         return Ok(trimmed.to_owned());
     }
     if host_lower == "localhost"
@@ -884,7 +1009,7 @@ pub fn validate_outbound_url(
         || host_lower.ends_with(".internal")
     {
         return Err(SsrfError(format!(
-            "outbound host '{host}' is blocked by SSRF policy"
+            "outbound host '{host_lower}' is blocked by SSRF policy"
         )));
     }
     if let Ok(ip) = host_lower.parse::<IpAddr>()
@@ -1732,6 +1857,141 @@ mod tests {
         assert!(validate_outbound_url("https://hooks.example.com/palisade", &[]).is_ok());
         assert!(
             validate_outbound_url("https://10.20.30.40/hook", &["10.20.30.40".to_owned()]).is_ok()
+        );
+
+        // Hardened authority delimiters, trailing dots, non-standard IPv4 forms,
+        // and unconditional link-local/metadata IP denial.
+        for bad in [
+            "https://127.0.0.1?q=1",
+            "https://127.0.0.1#frag",
+            "https://127.0.0.1\\path",
+            "https://hooks.example.com\\@127.0.0.1/",
+            "https://localhost./api",
+            "https://sub.localhost./api",
+            "https://service.local./api",
+            "https://meta.internal./api",
+            "https://127.1/hook",
+            "https://0177.0.0.1/hook",
+            "https://0x7f.0.0.1/hook",
+            "https://2130706433/hook",
+            "https://0x7f000001/hook",
+            "https://[::1/bad",
+        ] {
+            assert!(
+                validate_outbound_url(bad, &[]).is_err(),
+                "expected hardened SSRF block for {bad}"
+            );
+        }
+        // Link-local and metadata IPs are denied even when explicitly allowlisted.
+        for (url, allow) in [
+            (
+                "https://169.254.169.254/latest/meta-data/",
+                "169.254.169.254",
+            ),
+            (
+                "https://[::ffff:169.254.169.254]/latest/",
+                "::ffff:169.254.169.254",
+            ),
+            ("https://[fe80::1]/hook", "fe80::1"),
+            ("https://[fd00:ec2::254]/latest/", "fd00:ec2::254"),
+        ] {
+            assert!(
+                validate_outbound_url(url, &[allow.to_owned()]).is_err(),
+                "link-local/metadata {url} must not be bypassable via allowlist"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limiter_evicts_oldest_activity_buckets_beyond_cap() {
+        let rl = RateLimiter::new(60);
+        // Fill 9,000 buckets at t=1000 and 2,000 newer buckets at t=1010.
+        for i in 0..9_000_u32 {
+            assert!(
+                rl.check_and_record(&format!("old-{i:05}"), "mgmt_api", 2, 1_000)
+                    .is_ok()
+            );
+        }
+        for i in 0..2_000_u32 {
+            assert!(
+                rl.check_and_record(&format!("new-{i:05}"), "mgmt_api", 2, 1_010)
+                    .is_ok()
+            );
+        }
+        // Trigger a new-second sweep at t=1011 (well within the 60s window so
+        // no entries are expired yet). MAX_BUCKETS (10_000) must still hold.
+        assert!(rl.check_and_record("probe", "mgmt_api", 2, 1_011).is_ok());
+        let map = &rl.buckets.lock().unwrap().by_client;
+        assert!(
+            map.len() <= 10_001,
+            "bucket count must stay bounded near MAX_BUCKETS, got {}",
+            map.len()
+        );
+        // Newer buckets (t=1010) must be retained while oldest (t=1000) were evicted.
+        assert!(map.contains_key(&("new-00000".to_owned(), "mgmt_api".to_owned())));
+        assert!(map.contains_key(&("new-01999".to_owned(), "mgmt_api".to_owned())));
+        assert!(!map.contains_key(&("old-00000".to_owned(), "mgmt_api".to_owned())));
+    }
+
+    #[test]
+    fn job_store_try_enqueue_caps_active_jobs_per_tenant() {
+        let jobs = JobStore::default();
+        let j1 = jobs
+            .try_enqueue(
+                new_uuid7(1_700_000_000_000),
+                "t1".to_owned(),
+                "export".to_owned(),
+                "u1".to_owned(),
+                1000,
+                2,
+            )
+            .expect("first job fits");
+        assert!(
+            jobs.try_enqueue(
+                new_uuid7(1_700_000_000_001),
+                "t1".to_owned(),
+                "export".to_owned(),
+                "u1".to_owned(),
+                1001,
+                2,
+            )
+            .is_some()
+        );
+        // Third active job for t1 is rejected, while another tenant t2 succeeds.
+        assert!(
+            jobs.try_enqueue(
+                new_uuid7(1_700_000_000_002),
+                "t1".to_owned(),
+                "export".to_owned(),
+                "u1".to_owned(),
+                1002,
+                2,
+            )
+            .is_none()
+        );
+        assert!(
+            jobs.try_enqueue(
+                new_uuid7(1_700_000_000_003),
+                "t2".to_owned(),
+                "export".to_owned(),
+                "u2".to_owned(),
+                1003,
+                2,
+            )
+            .is_some()
+        );
+        // Completing one active job frees a slot for t1.
+        assert!(jobs.complete(&j1.id, json!({"ok": true}), 1004).is_some());
+        assert!(
+            jobs.try_enqueue(
+                new_uuid7(1_700_000_000_004),
+                "t1".to_owned(),
+                "export".to_owned(),
+                "u1".to_owned(),
+                1005,
+                2,
+            )
+            .is_some()
         );
     }
 

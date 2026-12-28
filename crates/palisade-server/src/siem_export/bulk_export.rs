@@ -23,6 +23,10 @@ use crate::mgmt::tracked::{Part, TouchMap, Tracked, TrackedGuard, lock_tracked};
 
 /// Default number of jobs that may run at once per tenant.
 pub const DEFAULT_MAX_CONCURRENT_PER_TENANT: usize = 2;
+/// Maximum active (queued or running) export jobs allowed per tenant at once.
+pub const MAX_ACTIVE_JOBS_PER_TENANT: usize = 16;
+/// Maximum total export jobs (active plus finished) retained per tenant.
+pub const MAX_JOBS_PER_TENANT: usize = 100;
 /// Default lifetime of a download token, in seconds.
 pub const DEFAULT_DOWNLOAD_TTL_SECS: i64 = 15 * 60;
 /// How long a finished job and its file are kept.
@@ -232,7 +236,103 @@ impl ExportJobStore {
         self.lock().get(id).map(|e| e.job.format)
     }
 
-    /// Queues a job.
+    /// Returns `true` when `tenant_id` has room for another active
+    /// (queued or running) export job under [`MAX_ACTIVE_JOBS_PER_TENANT`].
+    #[must_use]
+    pub fn has_active_capacity(&self, tenant_id: &str) -> bool {
+        self.lock()
+            .values()
+            .filter(|e| e.job.tenant_id == tenant_id && !e.job.status.is_terminal())
+            .count()
+            < MAX_ACTIVE_JOBS_PER_TENANT
+    }
+
+    fn prune_and_cap_tenant(jobs: &mut TouchMap<String, JobEntry>, tenant_id: &str, now_secs: i64) {
+        jobs.retain(|_, e| {
+            e.job
+                .finished_at_secs
+                .is_none_or(|t| now_secs.saturating_sub(t) < EXPORT_RETENTION_SECS)
+        });
+        let mut tenant_count = jobs
+            .values()
+            .filter(|e| e.job.tenant_id == tenant_id)
+            .count();
+        while tenant_count >= MAX_JOBS_PER_TENANT {
+            let oldest_terminal = jobs
+                .values()
+                .filter(|e| e.job.tenant_id == tenant_id && e.job.status.is_terminal())
+                .min_by_key(|e| {
+                    (
+                        e.job.finished_at_secs.unwrap_or(e.job.created_at_secs),
+                        e.job.created_at_secs,
+                        e.job.id.clone(),
+                    )
+                })
+                .map(|e| e.job.id.clone());
+            let Some(evict_id) = oldest_terminal else {
+                break;
+            };
+            jobs.remove(&evict_id);
+            tenant_count -= 1;
+        }
+    }
+
+    /// Queues a job for `tenant_id`, enforcing [`MAX_ACTIVE_JOBS_PER_TENANT`]
+    /// and evicting the oldest finished jobs of `tenant_id` once
+    /// [`MAX_JOBS_PER_TENANT`] is reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExportJobError::Conflict`] when `tenant_id` already has
+    /// [`MAX_ACTIVE_JOBS_PER_TENANT`] active (queued or running) jobs.
+    pub fn try_enqueue(
+        &self,
+        id: String,
+        tenant_id: &str,
+        created_by: &str,
+        format: ExportFormat,
+        query: &str,
+        now_secs: i64,
+    ) -> Result<ExportJob, ExportJobError> {
+        let mut jobs = self.lock();
+        let active = jobs
+            .values()
+            .filter(|e| e.job.tenant_id == tenant_id && !e.job.status.is_terminal())
+            .count();
+        if active >= MAX_ACTIVE_JOBS_PER_TENANT {
+            return Err(ExportJobError::Conflict(
+                "too many export jobs are already queued or running for this tenant",
+            ));
+        }
+        Self::prune_and_cap_tenant(&mut jobs, tenant_id, now_secs);
+        let job = ExportJob {
+            id: id.clone(),
+            tenant_id: tenant_id.to_owned(),
+            created_by: created_by.to_owned(),
+            format,
+            query: query.to_owned(),
+            status: ExportJobStatus::Queued,
+            progress: 0,
+            records: 0,
+            bytes: 0,
+            problem: None,
+            created_at_secs: now_secs,
+            finished_at_secs: None,
+        };
+        jobs.insert(
+            id,
+            JobEntry {
+                job: job.clone(),
+                cancel_requested: false,
+                run: None,
+                result: None,
+            },
+        );
+        Ok(job)
+    }
+
+    /// Queues a job, pruning expired jobs and capping retained history per
+    /// tenant at [`MAX_JOBS_PER_TENANT`].
     pub fn enqueue(
         &self,
         id: String,
@@ -257,11 +357,7 @@ impl ExportJobStore {
             finished_at_secs: None,
         };
         let mut jobs = self.lock();
-        jobs.retain(|_, e| {
-            e.job
-                .finished_at_secs
-                .is_none_or(|t| now_secs - t < EXPORT_RETENTION_SECS)
-        });
+        Self::prune_and_cap_tenant(&mut jobs, tenant_id, now_secs);
         jobs.insert(
             id,
             JobEntry {

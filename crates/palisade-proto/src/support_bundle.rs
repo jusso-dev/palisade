@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU32;
 
@@ -37,6 +38,11 @@ const X25519_HEADER_LEN: usize = 4 + 1 + 1 + 32;
 const PASSPHRASE_HEADER_LEN: usize = 4 + 1 + 1 + 4 + 16;
 const ZSTD_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 4096;
+const ZIP_GP_FLAG_ENCRYPTED: u16 = 0x0001;
+const ZIP_GP_FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
+const ZIP_GP_FLAG_STRONG_ENCRYPTED: u16 = 0x0040;
+const ZIP_GP_DISALLOWED_FLAGS: u16 =
+    ZIP_GP_FLAG_ENCRYPTED | ZIP_GP_FLAG_DATA_DESCRIPTOR | ZIP_GP_FLAG_STRONG_ENCRYPTED;
 
 /// Errors sealing, opening or packaging a support bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,7 +323,20 @@ pub fn read_zip(bytes: &[u8], max_bytes: usize) -> Result<Vec<ZipEntry>, BundleE
     if read_u32_le(bytes, eocd_pos)? != 0x0605_4b50 {
         return Err(BundleError::InvalidArchive("missing EOCD signature".into()));
     }
+    let disk_number = read_u16_le(bytes, eocd_pos + 4)?;
+    let cd_start_disk = read_u16_le(bytes, eocd_pos + 6)?;
+    if disk_number != 0 || cd_start_disk != 0 {
+        return Err(BundleError::InvalidArchive(
+            "multi-disk ZIP archives are not supported".into(),
+        ));
+    }
+    let disk_entries = usize::from(read_u16_le(bytes, eocd_pos + 8)?);
     let total_entries = usize::from(read_u16_le(bytes, eocd_pos + 10)?);
+    if disk_entries != total_entries {
+        return Err(BundleError::InvalidArchive(
+            "EOCD disk entry count mismatch".into(),
+        ));
+    }
     if total_entries > MAX_ZIP_ENTRIES {
         return Err(BundleError::InvalidArchive("too many ZIP entries".into()));
     }
@@ -325,13 +344,21 @@ pub fn read_zip(bytes: &[u8], max_bytes: usize) -> Result<Vec<ZipEntry>, BundleE
         .map_err(|_| BundleError::InvalidArchive("central directory size overflow".into()))?;
     let cd_offset = usize::try_from(read_u32_le(bytes, eocd_pos + 16)?)
         .map_err(|_| BundleError::InvalidArchive("central directory offset overflow".into()))?;
-    if cd_offset.saturating_add(cd_size) != eocd_pos {
+    let eocd_comment_len = read_u16_le(bytes, eocd_pos + 20)?;
+    if eocd_comment_len != 0 {
+        return Err(BundleError::InvalidArchive(
+            "ZIP archive comment is not allowed".into(),
+        ));
+    }
+    if cd_offset.checked_add(cd_size) != Some(eocd_pos) {
         return Err(BundleError::InvalidArchive(
             "central directory bounds mismatch".into(),
         ));
     }
 
     let mut entries = Vec::with_capacity(total_entries);
+    let mut local_spans: Vec<(usize, usize)> = Vec::with_capacity(total_entries);
+    let mut seen_names = BTreeSet::new();
     let mut cursor = cd_offset;
     let mut total_uncompressed = 0usize;
     for _ in 0..total_entries {
@@ -340,6 +367,12 @@ pub fn read_zip(bytes: &[u8], max_bytes: usize) -> Result<Vec<ZipEntry>, BundleE
                 "invalid central directory entry signature".into(),
             ));
         }
+        let cd_flags = read_u16_le(bytes, cursor + 8)?;
+        if cd_flags & ZIP_GP_DISALLOWED_FLAGS != 0 {
+            return Err(BundleError::InvalidArchive(format!(
+                "disallowed ZIP central directory flags 0x{cd_flags:04x}"
+            )));
+        }
         let method = read_u16_le(bytes, cursor + 10)?;
         if method != 0 {
             return Err(BundleError::InvalidArchive(format!(
@@ -347,18 +380,24 @@ pub fn read_zip(bytes: &[u8], max_bytes: usize) -> Result<Vec<ZipEntry>, BundleE
             )));
         }
         let expected_crc = read_u32_le(bytes, cursor + 16)?;
-        let comp_size = usize::try_from(read_u32_le(bytes, cursor + 20)?)
-            .map_err(|_| BundleError::InvalidArchive("entry size overflow".into()))?;
-        let uncomp_size = usize::try_from(read_u32_le(bytes, cursor + 24)?)
-            .map_err(|_| BundleError::InvalidArchive("entry size overflow".into()))?;
-        if comp_size != uncomp_size {
+        let comp_size_u32 = read_u32_le(bytes, cursor + 20)?;
+        let uncomp_size_u32 = read_u32_le(bytes, cursor + 24)?;
+        if comp_size_u32 != uncomp_size_u32 {
             return Err(BundleError::InvalidArchive(
                 "stored entry size mismatch".into(),
             ));
         }
+        let uncomp_size = usize::try_from(uncomp_size_u32)
+            .map_err(|_| BundleError::InvalidArchive("entry size overflow".into()))?;
         let name_len = usize::from(read_u16_le(bytes, cursor + 28)?);
         let extra_len = usize::from(read_u16_le(bytes, cursor + 30)?);
         let comment_len = usize::from(read_u16_le(bytes, cursor + 32)?);
+        let entry_disk = read_u16_le(bytes, cursor + 34)?;
+        if entry_disk != 0 {
+            return Err(BundleError::InvalidArchive(
+                "multi-disk ZIP entry is not supported".into(),
+            ));
+        }
         let local_offset = usize::try_from(read_u32_le(bytes, cursor + 42)?)
             .map_err(|_| BundleError::InvalidArchive("local header offset overflow".into()))?;
         let name_start = cursor
@@ -367,6 +406,15 @@ pub fn read_zip(bytes: &[u8], max_bytes: usize) -> Result<Vec<ZipEntry>, BundleE
         let name_end = name_start
             .checked_add(name_len)
             .ok_or_else(|| BundleError::InvalidArchive("offset overflow".into()))?;
+        let next_cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| BundleError::InvalidArchive("central cursor overflow".into()))?;
+        if next_cursor > eocd_pos {
+            return Err(BundleError::InvalidArchive(
+                "central directory entry extends past EOCD".into(),
+            ));
+        }
         let name_bytes = bytes
             .get(name_start..name_end)
             .ok_or_else(|| BundleError::InvalidArchive("truncated entry name".into()))?;
@@ -378,22 +426,71 @@ pub fn read_zip(bytes: &[u8], max_bytes: usize) -> Result<Vec<ZipEntry>, BundleE
                 "unsafe ZIP entry path `{name}`"
             )));
         }
+        if !seen_names.insert(name.clone()) {
+            return Err(BundleError::InvalidArchive(format!(
+                "duplicate ZIP entry `{name}`"
+            )));
+        }
 
         if read_u32_le(bytes, local_offset)? != 0x0403_4b50 {
             return Err(BundleError::InvalidArchive(
                 "invalid local file header signature".into(),
             ));
         }
+        let local_flags = read_u16_le(bytes, local_offset + 6)?;
+        if local_flags & ZIP_GP_DISALLOWED_FLAGS != 0 {
+            return Err(BundleError::InvalidArchive(format!(
+                "disallowed ZIP local header flags 0x{local_flags:04x}"
+            )));
+        }
+        if local_flags != cd_flags {
+            return Err(BundleError::InvalidArchive(format!(
+                "local header flags mismatch for `{name}`"
+            )));
+        }
+        if read_u16_le(bytes, local_offset + 8)? != method {
+            return Err(BundleError::InvalidArchive(
+                "local header compression method mismatch".into(),
+            ));
+        }
+        let local_crc = read_u32_le(bytes, local_offset + 14)?;
+        let local_comp_size = read_u32_le(bytes, local_offset + 18)?;
+        let local_uncomp_size = read_u32_le(bytes, local_offset + 22)?;
+        if local_crc != expected_crc
+            || local_comp_size != comp_size_u32
+            || local_uncomp_size != uncomp_size_u32
+        {
+            return Err(BundleError::InvalidArchive(format!(
+                "local header metadata mismatch for `{name}`"
+            )));
+        }
         let local_name_len = usize::from(read_u16_le(bytes, local_offset + 26)?);
         let local_extra_len = usize::from(read_u16_le(bytes, local_offset + 28)?);
-        let data_start = local_offset
+        let local_name_start = local_offset
             .checked_add(30)
-            .and_then(|v| v.checked_add(local_name_len))
-            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or_else(|| BundleError::InvalidArchive("local name offset overflow".into()))?;
+        let local_name_end = local_name_start
+            .checked_add(local_name_len)
+            .ok_or_else(|| BundleError::InvalidArchive("local name end overflow".into()))?;
+        let local_name_bytes = bytes
+            .get(local_name_start..local_name_end)
+            .ok_or_else(|| BundleError::InvalidArchive("truncated local entry name".into()))?;
+        if local_name_bytes != name_bytes {
+            return Err(BundleError::InvalidArchive(format!(
+                "local header filename mismatch for `{name}`"
+            )));
+        }
+        let data_start = local_name_end
+            .checked_add(local_extra_len)
             .ok_or_else(|| BundleError::InvalidArchive("local data offset overflow".into()))?;
         let data_end = data_start
             .checked_add(uncomp_size)
             .ok_or_else(|| BundleError::InvalidArchive("local data end overflow".into()))?;
+        if data_end > cd_offset {
+            return Err(BundleError::InvalidArchive(
+                "entry payload overlaps central directory".into(),
+            ));
+        }
         let data = bytes
             .get(data_start..data_end)
             .ok_or_else(|| BundleError::InvalidArchive("truncated entry data".into()))?;
@@ -406,14 +503,32 @@ pub fn read_zip(bytes: &[u8], max_bytes: usize) -> Result<Vec<ZipEntry>, BundleE
         if total_uncompressed > limit {
             return Err(BundleError::TooLarge(total_uncompressed));
         }
+        local_spans.push((local_offset, data_end));
         entries.push(ZipEntry {
             name,
             data: data.to_vec(),
         });
-        cursor = name_end
-            .checked_add(extra_len)
-            .and_then(|v| v.checked_add(comment_len))
-            .ok_or_else(|| BundleError::InvalidArchive("central cursor overflow".into()))?;
+        cursor = next_cursor;
+    }
+    if cursor != eocd_pos {
+        return Err(BundleError::InvalidArchive(
+            "trailing bytes inside central directory".into(),
+        ));
+    }
+    local_spans.sort_unstable_by_key(|&(start, _)| start);
+    let mut expected_offset = 0usize;
+    for (start, end) in local_spans {
+        if start != expected_offset {
+            return Err(BundleError::InvalidArchive(
+                "local file headers do not contiguously tile archive payload".into(),
+            ));
+        }
+        expected_offset = end;
+    }
+    if expected_offset != cd_offset {
+        return Err(BundleError::InvalidArchive(
+            "unreferenced bytes before central directory".into(),
+        ));
     }
     Ok(entries)
 }
@@ -826,5 +941,233 @@ mod tests {
             },
         ];
         assert!(build_zip(&dup, 0, MAX_BUNDLE_BYTES).is_err());
+
+        // read_zip must reject local/CD name mismatch, duplicate CD names, and trailing CD bytes.
+        let mut mismatch = build_zip(&single, 1_780_000_000, MAX_BUNDLE_BYTES).unwrap();
+        // Local header filename starts at byte 30 ("health.json" -> "xealth.json").
+        mismatch[30] = b'x';
+        assert!(matches!(
+            read_zip(&mismatch, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+
+        let two = vec![
+            ZipEntry {
+                name: "a.txt".into(),
+                data: b"1".to_vec(),
+            },
+            ZipEntry {
+                name: "b.txt".into(),
+                data: b"2".to_vec(),
+            },
+        ];
+        let mut dup_cd = build_zip(&two, 1_780_000_000, MAX_BUNDLE_BYTES).unwrap();
+        // Rename second entry "b.txt" -> "a.txt" in both local header and central directory.
+        for i in 0..dup_cd.len().saturating_sub(5) {
+            if &dup_cd[i..i + 5] == b"b.txt" {
+                dup_cd[i] = b'a';
+            }
+        }
+        assert!(matches!(
+            read_zip(&dup_cd, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+
+        let mut trailing_cd = build_zip(&single, 1_780_000_000, MAX_BUNDLE_BYTES).unwrap();
+        let eocd_start = trailing_cd.len() - 22;
+        let cd_size = read_u32_le(&trailing_cd, eocd_start + 12).unwrap();
+        trailing_cd.splice(eocd_start..eocd_start, [0u8, 0u8, 0u8, 0u8]);
+        let new_eocd_start = trailing_cd.len() - 22;
+        let new_cd_size = (cd_size + 4).to_le_bytes();
+        trailing_cd[new_eocd_start + 12..new_eocd_start + 16].copy_from_slice(&new_cd_size);
+        assert!(matches!(
+            read_zip(&trailing_cd, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+    }
+
+    #[test]
+    fn read_zip_rejects_smuggling_and_header_desync_vectors() {
+        // Empty archive is valid when cleanly formed, but not with unreferenced prefix bytes.
+        let empty = build_zip(&[], 1_780_000_000, MAX_BUNDLE_BYTES).unwrap();
+        assert!(read_zip(&empty, MAX_BUNDLE_BYTES).unwrap().is_empty());
+
+        let mut empty_with_prefix = b"SMUGGLED".to_vec();
+        empty_with_prefix.extend_from_slice(&empty);
+        let eocd = empty_with_prefix.len() - 22;
+        empty_with_prefix[eocd + 16..eocd + 20].copy_from_slice(&8u32.to_le_bytes());
+        assert!(matches!(
+            read_zip(&empty_with_prefix, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+
+        let two = vec![
+            ZipEntry {
+                name: "a.txt".into(),
+                data: b"alpha".to_vec(),
+            },
+            ZipEntry {
+                name: "b.txt".into(),
+                data: b"bravo".to_vec(),
+            },
+        ];
+        let base = build_zip(&two, 1_780_000_000, MAX_BUNDLE_BYTES).unwrap();
+        let eocd = base.len() - 22;
+        let cd_offset = usize::try_from(read_u32_le(&base, eocd + 16).unwrap()).unwrap();
+
+        // 1. Multi-disk EOCD (disk_number != 0, cd_start_disk != 0, disk_entries != total_entries).
+        for (rel, val) in [(4usize, 1u16), (6, 1), (8, 1)] {
+            let mut bad = base.clone();
+            bad[eocd + rel..eocd + rel + 2].copy_from_slice(&val.to_le_bytes());
+            assert!(
+                matches!(
+                    read_zip(&bad, MAX_BUNDLE_BYTES),
+                    Err(BundleError::InvalidArchive(_))
+                ),
+                "EOCD offset +{rel} should be rejected"
+            );
+        }
+
+        // 2. Non-zero EOCD comment length and trailing bytes after EOCD.
+        let mut bad_comment_len = base.clone();
+        bad_comment_len[eocd + 20..eocd + 22].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            read_zip(&bad_comment_len, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+        let mut trailing_after_eocd = base.clone();
+        trailing_after_eocd[eocd + 20..eocd + 22].copy_from_slice(&4u16.to_le_bytes());
+        trailing_after_eocd.extend_from_slice(b"junk");
+        assert!(matches!(
+            read_zip(&trailing_after_eocd, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+
+        // 3. Disallowed GP flags (encrypted 0x0001, data descriptor 0x0008, strong encrypted 0x0040)
+        //    and local-vs-CD GP flags mismatch.
+        for bad_flag in [0x0001u16, 0x0008, 0x0040] {
+            let mut both = base.clone();
+            let flags = (0x0800u16 | bad_flag).to_le_bytes();
+            both[6..8].copy_from_slice(&flags);
+            both[cd_offset + 8..cd_offset + 10].copy_from_slice(&flags);
+            assert!(
+                matches!(
+                    read_zip(&both, MAX_BUNDLE_BYTES),
+                    Err(BundleError::InvalidArchive(_))
+                ),
+                "GP flag 0x{bad_flag:04x} should be rejected"
+            );
+        }
+        let mut flag_desync = base.clone();
+        flag_desync[6..8].copy_from_slice(&0x0000u16.to_le_bytes());
+        assert!(matches!(
+            read_zip(&flag_desync, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+
+        // 4. Local header CRC, compressed size, and uncompressed size parity vs CD.
+        for local_field_offset in [14usize, 18, 22] {
+            let mut desync = base.clone();
+            desync[local_field_offset] ^= 0x01;
+            assert!(
+                matches!(
+                    read_zip(&desync, MAX_BUNDLE_BYTES),
+                    Err(BundleError::InvalidArchive(_))
+                ),
+                "local header field at +{local_field_offset} mismatch should be rejected"
+            );
+        }
+
+        // 5. Multi-disk entry start disk in CD.
+        let mut bad_entry_disk = base.clone();
+        bad_entry_disk[cd_offset + 34..cd_offset + 36].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            read_zip(&bad_entry_disk, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+
+        // 6. Prepended forged local entry with shifted CD offsets (ZIP-smuggling).
+        let smuggled = build_zip(
+            &[ZipEntry {
+                name: "forged.txt".into(),
+                data: b"evil".to_vec(),
+            }],
+            1_780_000_000,
+            MAX_BUNDLE_BYTES,
+        )
+        .unwrap();
+        let forged_local_len =
+            usize::try_from(read_u32_le(&smuggled, smuggled.len() - 22 + 16).unwrap()).unwrap();
+        let mut prepended = Vec::with_capacity(forged_local_len + base.len());
+        prepended.extend_from_slice(&smuggled[..forged_local_len]);
+        prepended.extend_from_slice(&base);
+        let shift = u32::try_from(forged_local_len).unwrap();
+        let new_eocd = prepended.len() - 22;
+        let new_cd_offset = read_u32_le(&base, eocd + 16).unwrap() + shift;
+        prepended[new_eocd + 16..new_eocd + 20].copy_from_slice(&new_cd_offset.to_le_bytes());
+        let mut cur = usize::try_from(new_cd_offset).unwrap();
+        for _ in 0..2 {
+            let old_loc = read_u32_le(&prepended, cur + 42).unwrap();
+            prepended[cur + 42..cur + 46].copy_from_slice(&(old_loc + shift).to_le_bytes());
+            let nlen = usize::from(read_u16_le(&prepended, cur + 28).unwrap());
+            let elen = usize::from(read_u16_le(&prepended, cur + 30).unwrap());
+            let comment_len = usize::from(read_u16_le(&prepended, cur + 32).unwrap());
+            cur += 46 + nlen + elen + comment_len;
+        }
+        assert!(matches!(
+            read_zip(&prepended, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+
+        // 7. Gap between two local entries.
+        let second_local =
+            usize::try_from(read_u32_le(&base, cd_offset + 46 + 5 + 42).unwrap()).unwrap();
+        let mut gapped = base.clone();
+        gapped.splice(second_local..second_local, [0u8; 4]);
+        let g_eocd = gapped.len() - 22;
+        let g_cd_offset = cd_offset + 4;
+        gapped[g_eocd + 16..g_eocd + 20]
+            .copy_from_slice(&u32::try_from(g_cd_offset).unwrap().to_le_bytes());
+        let second_cd = g_cd_offset + 46 + 5;
+        gapped[second_cd + 42..second_cd + 46]
+            .copy_from_slice(&u32::try_from(second_local + 4).unwrap().to_le_bytes());
+        assert!(matches!(
+            read_zip(&gapped, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+
+        // 8. Gap between last local entry and central directory.
+        let mut tail_gap = base.clone();
+        tail_gap.splice(cd_offset..cd_offset, [0u8; 4]);
+        let t_eocd = tail_gap.len() - 22;
+        tail_gap[t_eocd + 16..t_eocd + 20]
+            .copy_from_slice(&u32::try_from(cd_offset + 4).unwrap().to_le_bytes());
+        assert!(matches!(
+            read_zip(&tail_gap, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
+
+        // 9. Overlapping local spans (two CD records pointing to the same local header).
+        let same_data = vec![
+            ZipEntry {
+                name: "x.txt".into(),
+                data: b"same".to_vec(),
+            },
+            ZipEntry {
+                name: "y.txt".into(),
+                data: b"same".to_vec(),
+            },
+        ];
+        let mut overlap = build_zip(&same_data, 1_780_000_000, MAX_BUNDLE_BYTES).unwrap();
+        let o_eocd = overlap.len() - 22;
+        let o_cd = usize::try_from(read_u32_le(&overlap, o_eocd + 16).unwrap()).unwrap();
+        let second_cd_pos = o_cd + 46 + 5;
+        // Point second CD entry at offset 0 and rename its CD entry to match local header name check
+        // (overlap check still triggers even if a valid duplicate local offset were crafted).
+        overlap[second_cd_pos + 42..second_cd_pos + 46].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            read_zip(&overlap, MAX_BUNDLE_BYTES),
+            Err(BundleError::InvalidArchive(_))
+        ));
     }
 }

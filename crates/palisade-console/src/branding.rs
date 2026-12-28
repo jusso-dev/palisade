@@ -6,6 +6,27 @@ use serde::{Deserialize, Serialize};
 /// Maximum allowed length for a tenant custom `product_name` (#148).
 pub const MAX_PRODUCT_NAME_CHARS: usize = 40;
 
+/// Maximum allowed length for `organisation_name`.
+pub const MAX_ORGANISATION_NAME_CHARS: usize = 120;
+
+/// Maximum allowed length for `support.support_phone`.
+pub const MAX_SUPPORT_PHONE_CHARS: usize = 40;
+
+/// Maximum allowed length for `support.support_hours`.
+pub const MAX_SUPPORT_HOURS_CHARS: usize = 120;
+
+/// Maximum allowed length for `login_banner.title`.
+pub const MAX_LOGIN_BANNER_TITLE_CHARS: usize = 160;
+
+/// Maximum allowed length for `email.footer_text`.
+pub const MAX_EMAIL_FOOTER_CHARS: usize = 500;
+
+/// Maximum allowed length for `email.sender_display_name`.
+pub const MAX_SENDER_DISPLAY_NAME_CHARS: usize = 80;
+
+/// Maximum allowed length for `default_locale` (BCP-47 tag).
+pub const MAX_LOCALE_CHARS: usize = 35;
+
 /// Maximum allowed logo asset payload size in bytes (256 KiB per #148).
 pub const MAX_LOGO_BYTES: usize = 256 * 1024;
 
@@ -80,53 +101,62 @@ pub fn meets_wcag_aa_large(fg_hex: &str, bg_hex: &str) -> bool {
 
 /// Validates a branding asset URI (logo, tray icon, favicon).
 ///
-/// Permits `/assets/...` paths and `https://` URLs. Rejects `javascript:`,
-/// `data:`, `file:`, `vbscript:`, protocol-relative `//`, and control chars.
+/// Permits `/assets/...` paths (without `..`, `\`, `?`, `#`, or whitespace) and
+/// `https://` URLs. Rejects arbitrary same-origin routes, `javascript:`,
+/// `data:`, `file:`, `vbscript:`, protocol-relative `//` or `/\`, and control chars.
 #[must_use]
 pub fn is_valid_asset_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 {
-        return false;
-    }
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return false;
-    }
-    if trimmed.starts_with("//") {
-        return false;
-    }
-    if trimmed.starts_with('/') {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("https://")
+    crate::html::sanitize_asset_src(uri).is_some()
 }
 
-/// Validates a support URL (`https://` only).
+/// Validates a support URL (`https://` only, strict host, no whitespace/control chars).
 #[must_use]
 pub fn is_valid_support_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return false;
-    }
-    trimmed.to_ascii_lowercase().starts_with("https://")
+    crate::html::is_valid_https_url(url)
 }
 
-/// Validates a support email address (basic safe syntax without control chars).
+/// Validates a support email address (strict single address without `mailto:`
+/// parameter delimiters `?`, `&`, `#`, `,`, `;`, whitespace, or control chars).
 #[must_use]
 pub fn is_valid_email(email: &str) -> bool {
+    if email.chars().any(char::is_control) {
+        return false;
+    }
     let trimmed = email.trim();
-    if trimmed.is_empty() || trimmed.len() > 254 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
+    if trimmed.is_empty() || trimmed.len() > 254 || trimmed.chars().any(char::is_whitespace) {
         return false;
     }
     let mut parts = trimmed.split('@');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(local), Some(domain), None) => {
-            !local.is_empty()
-                && domain.contains('.')
-                && !domain.starts_with('.')
-                && !domain.ends_with('.')
+            if local.is_empty()
+                || local.len() > 64
+                || local.starts_with('.')
+                || local.ends_with('.')
+                || local.contains("..")
+            {
+                return false;
+            }
+            let local_ok = local.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'$'
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'='
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'{'
+                            | b'|'
+                            | b'}'
+                            | b'~'
+                            | b'.'
+                    )
+            });
+            local_ok && domain.contains('.') && crate::html::is_valid_ldh_hostname(domain)
         }
         _ => false,
     }
@@ -401,25 +431,28 @@ impl BrandingConfig {
             .fold(base.clone(), |acc, layer| acc.apply_override(layer))
     }
 
-    /// Validates product name length, asset URIs, support channels, and WCAG AA
-    /// colour contrast for every configured colour pair.
+    /// Validates product/organisation text fields, lengths, control characters,
+    /// asset URIs, support channels, login banner, email branding, locale, and
+    /// WCAG AA colour contrast for every configured colour pair.
     #[must_use]
     pub fn validate(&self) -> Vec<BrandingValidationError> {
         let mut errors = Vec::new();
-        let trimmed_name = self.product_name.trim();
-        if trimmed_name.is_empty() {
-            errors.push(BrandingValidationError {
-                field: "product_name".to_owned(),
-                message: "Product name must not be empty".to_owned(),
-            });
-        } else if trimmed_name.chars().count() > MAX_PRODUCT_NAME_CHARS {
-            errors.push(BrandingValidationError {
-                field: "product_name".to_owned(),
-                message: format!(
-                    "Product name exceeds maximum length of {MAX_PRODUCT_NAME_CHARS} characters"
-                ),
-            });
-        }
+        validate_single_line_text(
+            "product_name",
+            "Product name",
+            &self.product_name,
+            MAX_PRODUCT_NAME_CHARS,
+            true,
+            &mut errors,
+        );
+        validate_single_line_text(
+            "organisation_name",
+            "Organisation name",
+            &self.organisation_name,
+            MAX_ORGANISATION_NAME_CHARS,
+            true,
+            &mut errors,
+        );
 
         for (field, uri) in [
             ("logo_uri", &self.logo_uri),
@@ -433,7 +466,8 @@ impl BrandingConfig {
             {
                 errors.push(BrandingValidationError {
                     field: field.to_owned(),
-                    message: "Asset URI must be a relative /assets path or https:// URL".to_owned(),
+                    message: "Asset URI must be a relative /assets/... path or https:// URL"
+                        .to_owned(),
                 });
             }
         }
@@ -454,6 +488,97 @@ impl BrandingConfig {
                 message: "Support URL must use https://".to_owned(),
             });
         }
+        if let Some(phone) = &self.support.support_phone {
+            validate_single_line_text(
+                "support.support_phone",
+                "Support phone",
+                phone,
+                MAX_SUPPORT_PHONE_CHARS,
+                false,
+                &mut errors,
+            );
+        }
+        if let Some(hours) = &self.support.support_hours {
+            validate_single_line_text(
+                "support.support_hours",
+                "Support hours",
+                hours,
+                MAX_SUPPORT_HOURS_CHARS,
+                false,
+                &mut errors,
+            );
+        }
+
+        validate_single_line_text(
+            "login_banner.title",
+            "Login banner title",
+            &self.login_banner.title,
+            MAX_LOGIN_BANNER_TITLE_CHARS,
+            false,
+            &mut errors,
+        );
+        if self
+            .login_banner
+            .body
+            .chars()
+            .any(|c| c.is_control() && c != '\n')
+        {
+            errors.push(BrandingValidationError {
+                field: "login_banner.body".to_owned(),
+                message:
+                    "Login banner body must not contain carriage returns or control characters"
+                        .to_owned(),
+            });
+        } else if self
+            .login_banner
+            .body
+            .chars()
+            .nth(crate::html::MAX_MARKDOWN_CHARS)
+            .is_some()
+        {
+            errors.push(BrandingValidationError {
+                field: "login_banner.body".to_owned(),
+                message: format!(
+                    "Login banner body exceeds maximum length of {} characters",
+                    crate::html::MAX_MARKDOWN_CHARS
+                ),
+            });
+        }
+
+        if let Some(footer) = &self.email.footer_text {
+            validate_single_line_text(
+                "email.footer_text",
+                "Email footer text",
+                footer,
+                MAX_EMAIL_FOOTER_CHARS,
+                false,
+                &mut errors,
+            );
+        }
+        if let Some(sender) = &self.email.sender_display_name {
+            validate_single_line_text(
+                "email.sender_display_name",
+                "Email sender display name",
+                sender,
+                MAX_SENDER_DISPLAY_NAME_CHARS,
+                false,
+                &mut errors,
+            );
+        }
+
+        let trimmed_locale = self.default_locale.trim();
+        if self.default_locale.chars().any(char::is_control)
+            || trimmed_locale.is_empty()
+            || trimmed_locale.len() > MAX_LOCALE_CHARS
+            || !trimmed_locale
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            errors.push(BrandingValidationError {
+                field: "default_locale".to_owned(),
+                message: "Default locale must be a valid BCP-47 language tag".to_owned(),
+            });
+        }
 
         let pairs: [(&str, &ColourPair); 5] = [
             ("colours.accent", &self.colours.accent),
@@ -471,6 +596,35 @@ impl BrandingConfig {
         }
 
         errors
+    }
+}
+
+fn validate_single_line_text(
+    field: &str,
+    label: &str,
+    value: &str,
+    max_chars: usize,
+    required: bool,
+    errors: &mut Vec<BrandingValidationError>,
+) {
+    if value.chars().any(char::is_control) {
+        errors.push(BrandingValidationError {
+            field: field.to_owned(),
+            message: format!("{label} must not contain newlines or control characters"),
+        });
+        return;
+    }
+    let trimmed = value.trim();
+    if required && trimmed.is_empty() {
+        errors.push(BrandingValidationError {
+            field: field.to_owned(),
+            message: format!("{label} must not be empty"),
+        });
+    } else if trimmed.chars().nth(max_chars).is_some() {
+        errors.push(BrandingValidationError {
+            field: field.to_owned(),
+            message: format!("{label} exceeds maximum length of {max_chars} characters"),
+        });
     }
 }
 

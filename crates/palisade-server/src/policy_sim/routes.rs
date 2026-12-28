@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -44,10 +45,30 @@ use crate::mgmt::routes::{
 };
 
 use super::{
-    PolicySimServerError, RolloutGateVerification, SIMULATION_RETENTION_SECS, SimulationProgress,
-    SimulationRecord, SimulationResult, SimulationStatus, parse_canonical_policy_value,
-    resolve_managed_policy,
+    MAX_CONCURRENT_SIMULATIONS, MAX_SIMULATION_EVENTS, MAX_SIMULATION_SAMPLE_PATHS,
+    MAX_SIMULATION_TOP_N, PolicySimServerError, RolloutGateVerification, SIMULATION_RETENTION_SECS,
+    SimulationProgress, SimulationRecord, SimulationResult, SimulationStatus,
+    parse_canonical_policy_value, resolve_managed_policy,
 };
+
+static SIMULATION_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SIMULATIONS)));
+
+pub(crate) async fn run_blocking_with_permit<F, T>(
+    semaphore: Arc<tokio::sync::Semaphore>,
+    work: F,
+) -> Result<Result<T, tokio::task::JoinError>, tokio::sync::AcquireError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = semaphore.acquire_owned().await?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await)
+}
 
 const fn perm(p: &'static str) -> RouteAccess {
     RouteAccess::Permission {
@@ -205,31 +226,54 @@ fn resolve_policy_ref(
     ))
 }
 
-fn load_corpus(
-    state: &MgmtState,
-    tenant_id: &str,
-    source: Option<CorpusSourceSpec>,
-) -> Result<Vec<CorpusEvent>, PolicySimServerError> {
-    let source = source.unwrap_or(CorpusSourceSpec::TenantEvents);
+fn validate_corpus_spec(source: Option<&CorpusSourceSpec>) -> Result<(), PolicySimServerError> {
     match source {
+        Some(CorpusSourceSpec::Events { events }) if events.len() > MAX_SIMULATION_EVENTS => {
+            Err(PolicySimServerError::Validation(format!(
+                "simulation corpus ({} events) exceeds maximum of {MAX_SIMULATION_EVENTS} events",
+                events.len()
+            )))
+        }
+        Some(CorpusSourceSpec::SyntheticInventory { hosts, files }) => {
+            let total = hosts.len().saturating_mul(files.len());
+            if total > MAX_SIMULATION_EVENTS {
+                return Err(PolicySimServerError::Validation(format!(
+                    "synthetic inventory corpus ({} hosts x {} files = {} events) exceeds maximum of {MAX_SIMULATION_EVENTS} events",
+                    hosts.len(),
+                    files.len(),
+                    total
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn build_corpus_blocking(
+    source: CorpusSourceSpec,
+    tenant_records: Vec<serde_json::Map<String, Value>>,
+) -> Result<Vec<CorpusEvent>, PolicySimServerError> {
+    let events = match source {
         CorpusSourceSpec::TenantEvents => {
-            let records = state.events.records_for_tenant(tenant_id);
-            let mut events = Vec::with_capacity(records.len());
-            for (idx, rec) in records.iter().enumerate() {
+            let start = tenant_records.len().saturating_sub(MAX_SIMULATION_EVENTS);
+            let slice = &tenant_records[start..];
+            let mut events = Vec::with_capacity(slice.len());
+            for (idx, rec) in slice.iter().enumerate() {
                 let ev = ndjson_object_to_event(rec, idx + 1)
                     .map_err(|e| PolicySimServerError::Validation(e.to_string()))?;
                 events.push(ev);
             }
-            Ok(events)
+            events
         }
-        CorpusSourceSpec::Events { events } => Ok(events),
+        CorpusSourceSpec::Events { events } => events,
         CorpusSourceSpec::Ndjson { data } => parse_native_ndjson(data.as_bytes())
-            .map_err(|e| PolicySimServerError::Validation(e.to_string())),
+            .map_err(|e| PolicySimServerError::Validation(e.to_string()))?,
         CorpusSourceSpec::CodeIntegrityXml { data } => parse_code_integrity_xml(data.as_bytes())
-            .map_err(|e| PolicySimServerError::Validation(e.to_string())),
+            .map_err(|e| PolicySimServerError::Validation(e.to_string()))?,
         CorpusSourceSpec::LegacyRuleCollectionXml { data } => {
             parse_legacy_rule_collection_xml(data.as_bytes())
-                .map_err(|e| PolicySimServerError::Validation(e.to_string()))
+                .map_err(|e| PolicySimServerError::Validation(e.to_string()))?
         }
         CorpusSourceSpec::Csv { data, map } => {
             let specs: Vec<String> = map.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -237,12 +281,28 @@ fn load_corpus(
             let col_map = CsvColumnMap::from_specs(refs)
                 .map_err(|e| PolicySimServerError::Validation(e.to_string()))?;
             parse_csv(data.as_bytes(), &col_map)
-                .map_err(|e| PolicySimServerError::Validation(e.to_string()))
+                .map_err(|e| PolicySimServerError::Validation(e.to_string()))?
         }
         CorpusSourceSpec::SyntheticInventory { hosts, files } => {
-            Ok(generate_synthetic_inventory_corpus(&hosts, &files))
+            let total = hosts.len().saturating_mul(files.len());
+            if total > MAX_SIMULATION_EVENTS {
+                return Err(PolicySimServerError::Validation(format!(
+                    "synthetic inventory corpus ({} hosts x {} files = {} events) exceeds maximum of {MAX_SIMULATION_EVENTS} events",
+                    hosts.len(),
+                    files.len(),
+                    total
+                )));
+            }
+            generate_synthetic_inventory_corpus(&hosts, &files)
         }
+    };
+    if events.len() > MAX_SIMULATION_EVENTS {
+        return Err(PolicySimServerError::Validation(format!(
+            "simulation corpus ({} events) exceeds maximum of {MAX_SIMULATION_EVENTS} events",
+            events.len()
+        )));
     }
+    Ok(events)
 }
 
 /// `POST /api/v1/simulations` — create and run a policy simulation against an
@@ -282,66 +342,99 @@ async fn create_simulation(
         None => None,
     };
 
-    let raw_corpus = match load_corpus(&state, &principal.acting_tenant, req.corpus) {
-        Ok(c) => c,
-        Err(err) => return map_error(err),
-    };
-    let (corpus, deduplication) = if req.deduplicate {
-        let (deduped, summary) = deduplicate_corpus(raw_corpus);
-        (deduped, Some(summary))
-    } else {
-        (raw_corpus, None)
-    };
+    if let Err(err) = validate_corpus_spec(req.corpus.as_ref()) {
+        return map_error(err);
+    }
 
     let mut opts = SimulationOptions {
         mode_override,
         ..SimulationOptions::default()
     };
     if let Some(n) = req.top_n {
-        opts.top_n = n;
+        opts.top_n = n.min(MAX_SIMULATION_TOP_N);
     }
     if let Some(n) = req.max_sample_paths {
-        opts.max_sample_paths = n;
+        opts.max_sample_paths = n.min(MAX_SIMULATION_SAMPLE_PATHS);
     }
 
-    let total_events = corpus.len();
-    let (result, rollout_gate) = match baseline {
-        Some(base_pol) => {
-            let diff = match simulate_diff(&base_pol, &candidate, &corpus, &opts) {
-                Ok(r) => r,
-                Err(e) => return map_error(PolicySimServerError::Validation(e.to_string())),
-            };
-            let gate = match &req.thresholds {
-                Some(th) => {
-                    let eval = evaluate_thresholds(&diff, th);
-                    RolloutGateVerification {
-                        checked: true,
-                        passed: eval.passed,
-                        exit_code: eval.exit_code,
-                        evaluation: Some(eval),
+    let corpus_spec = req.corpus.unwrap_or(CorpusSourceSpec::TenantEvents);
+    let tenant_records = if matches!(corpus_spec, CorpusSourceSpec::TenantEvents) {
+        state.events.records_for_tenant(&principal.acting_tenant)
+    } else {
+        Vec::new()
+    };
+    let deduplicate = req.deduplicate;
+    let thresholds = req.thresholds;
+
+    let sim_output = match run_blocking_with_permit(Arc::clone(&SIMULATION_SEMAPHORE), move || {
+        let raw_corpus = build_corpus_blocking(corpus_spec, tenant_records)?;
+        let (corpus, deduplication) = if deduplicate {
+            let (deduped, summary) = deduplicate_corpus(raw_corpus);
+            (deduped, Some(summary))
+        } else {
+            (raw_corpus, None)
+        };
+        let total_events = corpus.len();
+        let (result, rollout_gate) = match baseline {
+            Some(base_pol) => {
+                let diff = simulate_diff(&base_pol, &candidate, &corpus, &opts)
+                    .map_err(|e| PolicySimServerError::Validation(e.to_string()))?;
+                let gate = match &thresholds {
+                    Some(th) => {
+                        let eval = evaluate_thresholds(&diff, th);
+                        RolloutGateVerification {
+                            checked: true,
+                            passed: eval.passed,
+                            exit_code: eval.exit_code,
+                            evaluation: Some(eval),
+                        }
                     }
-                }
-                None => RolloutGateVerification {
+                    None => RolloutGateVerification {
+                        checked: false,
+                        passed: true,
+                        exit_code: EXIT_OK,
+                        evaluation: None,
+                    },
+                };
+                (SimulationResult::Diff(Box::new(diff)), gate)
+            }
+            None => {
+                let single = simulate_single(&candidate, &corpus, &opts)
+                    .map_err(|e| PolicySimServerError::Validation(e.to_string()))?;
+                let gate = RolloutGateVerification {
                     checked: false,
                     passed: true,
                     exit_code: EXIT_OK,
                     evaluation: None,
-                },
-            };
-            (SimulationResult::Diff(Box::new(diff)), gate)
+                };
+                (SimulationResult::Single(Box::new(single)), gate)
+            }
+        };
+        Ok::<_, PolicySimServerError>((total_events, deduplication, result, rollout_gate))
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            return problem_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "simulation-unavailable",
+                "Service unavailable",
+                "simulation worker pool is unavailable",
+            );
         }
-        None => {
-            let single = match simulate_single(&candidate, &corpus, &opts) {
-                Ok(r) => r,
-                Err(e) => return map_error(PolicySimServerError::Validation(e.to_string())),
-            };
-            let gate = RolloutGateVerification {
-                checked: false,
-                passed: true,
-                exit_code: EXIT_OK,
-                evaluation: None,
-            };
-            (SimulationResult::Single(Box::new(single)), gate)
+    };
+
+    let (total_events, deduplication, result, rollout_gate) = match sim_output {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => return map_error(err),
+        Err(_) => {
+            return problem_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "simulation-failed",
+                "Internal server error",
+                "simulation execution task failed",
+            );
         }
     };
 

@@ -22,6 +22,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use base64::Engine as _;
@@ -355,6 +356,20 @@ impl OtlpExporterConfig {
     /// Returns an [`OtlpConfigError`] describing the first violated rule.
     pub fn validate(&self) -> Result<(), OtlpConfigError> {
         validate_https_endpoint(&self.endpoint)?;
+        self.validate_parameters()
+    }
+
+    /// Validates headers, TLS secret references, and numeric tuning parameters
+    /// without running the default public-only endpoint SSRF check.
+    ///
+    /// Callers that apply a custom `SsrfPolicy` (for example to permit an
+    /// administrator-allowlisted on-premises collector or a localhost test
+    /// listener) should call this method alongside their policy's URL check.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`OtlpConfigError`] describing the first violated rule.
+    pub fn validate_parameters(&self) -> Result<(), OtlpConfigError> {
         if self.headers.len() > MAX_HEADERS {
             return Err(OtlpConfigError::TooManyHeaders(self.headers.len()));
         }
@@ -475,7 +490,9 @@ crate::impl_display_error!(OtlpEncodeError, |s, f| match s {
     Self::Json(msg) => write!(f, "failed to encode OTLP JSON payload: {msg}"),
 });
 
-/// Validates that `endpoint` is a strict `https://` collector URL with no embedded userinfo.
+/// Validates that `endpoint` is a strict, publicly routable `https://` collector URL
+/// with no embedded userinfo, non-canonical IPv4 spellings, internal hostnames, or
+/// private/reserved IP literals.
 pub fn validate_https_endpoint(endpoint: &str) -> Result<(), OtlpConfigError> {
     if endpoint.is_empty() || endpoint.len() > 2048 {
         return Err(OtlpConfigError::InvalidEndpoint(
@@ -484,10 +501,10 @@ pub fn validate_https_endpoint(endpoint: &str) -> Result<(), OtlpConfigError> {
     }
     if endpoint
         .bytes()
-        .any(|b| b <= 0x20 || b == 0x7f || b == b'?' || b == b'#')
+        .any(|b| b <= 0x20 || b >= 0x7f || b == b'?' || b == b'#')
     {
         return Err(OtlpConfigError::InvalidEndpoint(
-            "endpoint must not contain whitespace, control characters, query strings, or fragments",
+            "endpoint must not contain whitespace, control, non-ASCII characters, query strings, or fragments",
         ));
     }
     let Some(rest) = endpoint.strip_prefix("https://") else {
@@ -504,34 +521,43 @@ pub fn validate_https_endpoint(endpoint: &str) -> Result<(), OtlpConfigError> {
             "endpoint must not embed userinfo credentials",
         ));
     }
-    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+    if authority.contains('\\') || authority.contains('%') {
+        return Err(OtlpConfigError::InvalidEndpoint(
+            "host contains invalid characters",
+        ));
+    }
+    let (host, is_ipv6_literal, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
             return Err(OtlpConfigError::InvalidEndpoint(
                 "unterminated IPv6 host literal",
             ));
         };
+        if ipv6.parse::<Ipv6Addr>().is_err() {
+            return Err(OtlpConfigError::InvalidEndpoint(
+                "malformed IPv6 host literal",
+            ));
+        }
         let port = match tail {
             "" => None,
             t => Some(t.strip_prefix(':').ok_or(OtlpConfigError::InvalidEndpoint(
                 "invalid port separator after IPv6 host",
             ))?),
         };
-        (ipv6, port)
+        (ipv6.to_ascii_lowercase(), true, port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h, Some(p))
+        (h.to_ascii_lowercase(), false, Some(p))
     } else {
-        (authority, None)
+        (authority.to_ascii_lowercase(), false, None)
     };
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
-    {
-        return Err(OtlpConfigError::InvalidEndpoint(
-            "host contains invalid characters",
-        ));
-    }
     if let Some(port_str) = port_opt {
+        if port_str.is_empty()
+            || port_str.len() > 5
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(OtlpConfigError::InvalidEndpoint(
+                "port must be a valid 1..=65535 integer",
+            ));
+        }
         let port: u16 = port_str.parse().map_err(|_| {
             OtlpConfigError::InvalidEndpoint("port must be a valid 1..=65535 integer")
         })?;
@@ -539,7 +565,153 @@ pub fn validate_https_endpoint(endpoint: &str) -> Result<(), OtlpConfigError> {
             return Err(OtlpConfigError::InvalidEndpoint("port must not be 0"));
         }
     }
+    if is_ipv6_literal {
+        let ip = host
+            .parse::<Ipv6Addr>()
+            .map_err(|_| OtlpConfigError::InvalidEndpoint("malformed IPv6 host literal"))?;
+        if !is_public_ip(IpAddr::V6(ip)) {
+            return Err(OtlpConfigError::InvalidEndpoint(
+                "endpoint address is not publicly routable",
+            ));
+        }
+        return Ok(());
+    }
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if host.is_empty() || host.len() > 253 {
+        return Err(OtlpConfigError::InvalidEndpoint(
+            "endpoint host is empty or too long",
+        ));
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if !is_public_ip(IpAddr::V4(ip)) {
+            return Err(OtlpConfigError::InvalidEndpoint(
+                "endpoint address is not publicly routable",
+            ));
+        }
+        return Ok(());
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    for label in &labels {
+        let ok = !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-');
+        if !ok {
+            return Err(OtlpConfigError::InvalidEndpoint(
+                "host contains invalid characters",
+            ));
+        }
+    }
+    if labels.last().is_some_and(|last| {
+        last.bytes().all(|b| b.is_ascii_digit())
+            || (last.starts_with("0x")
+                && last.len() > 2
+                && last[2..].bytes().all(|b| b.is_ascii_hexdigit()))
+    }) {
+        return Err(OtlpConfigError::InvalidEndpoint(
+            "host looks like a non-canonical IP address",
+        ));
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err(OtlpConfigError::InvalidEndpoint(
+            "endpoint host is internal and not publicly routable",
+        ));
+    }
     Ok(())
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = embedded_v4_in_v6(v6) {
+                return is_public_v4(v4);
+            }
+            is_public_v6(v6)
+        }
+    }
+}
+
+fn embedded_v4_in_v6(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = ip.segments();
+    let o = ip.octets();
+    let tail = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    if s[..6].iter().all(|x| *x == 0) && (s[6] != 0 || s[7] > 1) {
+        return Some(tail);
+    }
+    if s[..4].iter().all(|x| *x == 0) && s[4] == 0xFFFF && s[5] == 0 {
+        return Some(tail);
+    }
+    if s[0] == 0x0064 && s[1] == 0xFF9B && s[2..6].iter().all(|x| *x == 0) {
+        return Some(tail);
+    }
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    None
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let reserved = a == 0
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || (a == 100 && (b & 0xC0) == 64)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b & 0xFE) == 18)
+        || a >= 240;
+    !reserved
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    let s0 = ip.segments()[0];
+    let s1 = ip.segments()[1];
+    let reserved = ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (s0 & 0xFE00) == 0xFC00
+        || (s0 & 0xFFC0) == 0xFE80
+        || (s0 & 0xFFC0) == 0xFEC0
+        || (s0 == 0x2001 && s1 == 0)
+        || (s0 == 0x0064 && s1 == 0xFF9B && ip.segments()[2] == 1)
+        || (s0 == 0x2001 && s1 == 0x0002 && ip.segments()[2] == 0)
+        || (s0 == 0x2001 && s1 == 0x0DB8)
+        || (s0 == 0x3FFF && (s1 & 0xF000) == 0)
+        || (s0 == 0x0100 && s1 == 0 && ip.segments()[2] == 0 && ip.segments()[3] == 0);
+    !reserved
+}
+
+/// Returns `true` if `name` is a transport-managed or hop-by-hop HTTP header
+/// that callers must not override via custom `headers` secret references.
+#[must_use]
+pub fn is_forbidden_header_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("content-type")
+        || name.eq_ignore_ascii_case("content-encoding")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("expect")
+        || name.eq_ignore_ascii_case("user-agent")
 }
 
 fn validate_header_name(name: &str) -> Result<(), OtlpConfigError> {
@@ -549,7 +721,7 @@ fn validate_header_name(name: &str) -> Result<(), OtlpConfigError> {
     let valid = name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if !valid {
+    if !valid || is_forbidden_header_name(name) {
         return Err(OtlpConfigError::InvalidHeaderName(name.to_owned()));
     }
     Ok(())

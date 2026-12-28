@@ -34,15 +34,37 @@ pub struct StreamKey {
     pub stream_hash: u64,
 }
 
+/// Normalises an NTFS stream name (such as `FLT_FILE_NAME_INFORMATION.Stream`),
+/// stripping any leading `:` prefix and trailing `:$DATA` suffix (ASCII
+/// case-insensitive). Returns `None` for the default `$DATA` stream
+/// (including `""`, `"$DATA"`, `":$DATA"`, and `"::$DATA"`).
+#[must_use]
+pub fn normalize_stream_name(stream_name: Option<&str>) -> Option<&str> {
+    let s = stream_name?;
+    let without_suffix = if s.len() >= 6
+        && s.as_bytes()
+            .get(s.len() - 6..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b":$DATA"))
+    {
+        s.get(..s.len() - 6).unwrap_or(s)
+    } else {
+        s
+    };
+    let trimmed = without_suffix.trim_start_matches(':');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("$DATA") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 impl StreamKey {
     /// Builds a [`StreamKey`] from volume serial, 128-bit file ID, and optional stream name.
     #[must_use]
     pub fn new(volume_serial: u64, file_id: [u8; 16], stream_name: Option<&str>) -> Self {
-        let stream_hash = match stream_name {
-            Some(name) if !name.is_empty() && !name.eq_ignore_ascii_case("$DATA") => {
-                fnv1a_ascii_ci(name)
-            }
-            _ => 0,
+        let stream_hash = match normalize_stream_name(stream_name) {
+            Some(name) => fnv1a_ascii_ci(name),
+            None => 0,
         };
         Self {
             volume_serial,
@@ -314,6 +336,17 @@ impl<const N: usize> StreamContextCache<N> {
     #[must_use]
     pub const fn policy_update_in_progress(&self) -> bool {
         self.policy_update_in_progress
+    }
+
+    /// Configured **Second look** re-evaluation window in milliseconds.
+    #[must_use]
+    pub const fn second_look_window_ms(&self) -> u64 {
+        self.second_look_window_ms
+    }
+
+    /// Updates the **Second look** re-evaluation window in seconds.
+    pub fn set_second_look_window_secs(&mut self, second_look_window_secs: u64) {
+        self.second_look_window_ms = second_look_window_secs.saturating_mul(1_000);
     }
 
     /// Snapshot of cumulative cache statistics.

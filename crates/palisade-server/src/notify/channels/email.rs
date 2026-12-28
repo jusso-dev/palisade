@@ -17,6 +17,7 @@
 //!
 //! DKIM signing is left to the relay.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +39,8 @@ const MAX_REPLY_LINE: usize = 4096;
 const MAX_REPLY_LINES: usize = 64;
 /// Refresh OAuth2 tokens this long before they expire.
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
+/// Maximum number of OAuth2 access tokens cached across channels and tenants.
+const MAX_CACHED_TOKENS: usize = 256;
 
 /// How the SMTP connection is secured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +308,29 @@ fn dot_stuff(data: &str) -> String {
     out
 }
 
+/// Cache key isolating OAuth2 access tokens across endpoints, clients, scopes,
+/// and credential references so distinct tenants/channels never share tokens.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OAuth2CacheKey {
+    token_url: String,
+    client_id: String,
+    scope: String,
+    client_secret_ref: String,
+    refresh_token_ref: Option<String>,
+}
+
+impl OAuth2CacheKey {
+    fn from_config(o: &OAuth2Config) -> Self {
+        Self {
+            token_url: o.token_url.clone(),
+            client_id: o.client_id.clone(),
+            scope: o.scope.clone(),
+            client_secret_ref: o.client_secret_ref.name.clone(),
+            refresh_token_ref: o.refresh_token_ref.as_ref().map(|r| r.name.clone()),
+        }
+    }
+}
+
 /// A cached OAuth2 access token.
 struct CachedToken {
     token: Secret<String>,
@@ -327,7 +353,7 @@ pub struct EmailSender {
     pub http: Arc<dyn HttpTransport>,
     /// Session timeout.
     pub timeout: Duration,
-    token: Mutex<Option<CachedToken>>,
+    tokens: Mutex<BTreeMap<OAuth2CacheKey, CachedToken>>,
 }
 
 impl std::fmt::Debug for EmailSender {
@@ -358,7 +384,7 @@ impl EmailSender {
             secrets,
             http,
             timeout: super::DEFAULT_TIMEOUT,
-            token: Mutex::new(None),
+            tokens: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -412,11 +438,14 @@ impl EmailSender {
         o: &OAuth2Config,
         now_secs: i64,
     ) -> Result<Secret<String>, NotifyError> {
-        if let Ok(g) = self.token.lock()
-            && let Some(c) = g.as_ref()
-            && c.expires_at > now_secs
+        let key = OAuth2CacheKey::from_config(o);
+        if let Ok(mut g) = self.tokens.lock()
+            && let Some(c) = g.get(&key)
         {
-            return Ok(Secret::new(c.token.expose().clone()));
+            if c.expires_at > now_secs {
+                return Ok(Secret::new(c.token.expose().clone()));
+            }
+            g.remove(&key);
         }
         let (url, target) = self
             .egress
@@ -470,12 +499,30 @@ impl EmailSender {
             ));
         }
         let lifetime = parsed.expires_in.unwrap_or(300).clamp(0, 86_400);
+        let expires_at = now_secs
+            .saturating_add(lifetime)
+            .saturating_sub(TOKEN_REFRESH_MARGIN_SECS);
         let token = Secret::new(parsed.access_token);
-        if let Ok(mut g) = self.token.lock() {
-            *g = Some(CachedToken {
-                token: Secret::new(token.expose().clone()),
-                expires_at: now_secs + lifetime - TOKEN_REFRESH_MARGIN_SECS,
-            });
+        if let Ok(mut g) = self.tokens.lock() {
+            g.retain(|_, c| c.expires_at > now_secs);
+            if expires_at > now_secs {
+                if !g.contains_key(&key)
+                    && g.len() >= MAX_CACHED_TOKENS
+                    && let Some(evict_key) = g
+                        .iter()
+                        .min_by_key(|(_, c)| c.expires_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    g.remove(&evict_key);
+                }
+                g.insert(
+                    key,
+                    CachedToken {
+                        token: Secret::new(token.expose().clone()),
+                        expires_at,
+                    },
+                );
+            }
         }
         Ok(token)
     }
@@ -544,17 +591,27 @@ impl EmailSender {
                     s.secret_command(&STANDARD.encode(cred.expose()), &[235])
                         .await?;
                 }
-                Auth::Xoauth2 { .. } => {
-                    let code = s
+                Auth::Xoauth2 { oauth2, .. } => {
+                    let key = OAuth2CacheKey::from_config(oauth2);
+                    let code = match s
                         .secret_command(&format!("AUTH XOAUTH2 {}", cred.expose()), &[235, 334])
-                        .await?;
+                        .await
+                    {
+                        Ok(code) => code,
+                        Err(err) => {
+                            if let Ok(mut g) = self.tokens.lock() {
+                                g.remove(&key);
+                            }
+                            return Err(err);
+                        }
+                    };
                     if code == 334 {
                         // The relay sent an error challenge: answer with an
                         // empty line to finish the exchange, then fail.
                         let _ = s.command("", &[535]).await;
-                        // A rejected token may have been revoked: drop it.
-                        if let Ok(mut g) = self.token.lock() {
-                            *g = None;
+                        // A rejected token may have been revoked: drop only this key.
+                        if let Ok(mut g) = self.tokens.lock() {
+                            g.remove(&key);
                         }
                         return Err(NotifyError::permanent(
                             "SMTP relay rejected the XOAUTH2 token",

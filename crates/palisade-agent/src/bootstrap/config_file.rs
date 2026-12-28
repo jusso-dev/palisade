@@ -353,13 +353,13 @@ impl SignedBootstrapConfig {
     }
 
     /// Parses and cryptographically verifies a signed bootstrap config file at
-    /// `now`. If `expected_ca_pin` is supplied, the embedded `root_key` must
-    /// hash to it.
+    /// `now`. An authoritative `expected_ca_pin` is required; missing or
+    /// mismatched pins fail closed with [`BootstrapConfigError::PinMismatch`].
     ///
     /// # Errors
     ///
     /// [`BootstrapConfigError`] on any missing signature, tampered bytes,
-    /// untrusted key, pin mismatch, or invalid payload.
+    /// untrusted key, missing or mismatched pin, or invalid payload.
     pub fn verify_toml(
         raw_toml: &str,
         expected_ca_pin: Option<&Sha256Hex>,
@@ -370,7 +370,8 @@ impl SignedBootstrapConfig {
         envelope.verify(expected_ca_pin, now)
     }
 
-    /// Verifies this parsed envelope at `now`.
+    /// Verifies this parsed envelope at `now` against an authoritative
+    /// `expected_ca_pin`. Missing pins fail closed.
     ///
     /// # Errors
     ///
@@ -392,9 +393,10 @@ impl SignedBootstrapConfig {
         }
         let root_key = self.root_key.into_bytes();
         let root_pin = spki_sha256(&root_key);
-        if let Some(expected) = expected_ca_pin
-            && root_pin != *expected
-        {
+        let Some(expected) = expected_ca_pin else {
+            return Err(BootstrapConfigError::PinMismatch);
+        };
+        if root_pin != *expected {
             return Err(BootstrapConfigError::PinMismatch);
         }
         let root = PublicKey::from_spki_der(&root_key)
@@ -510,6 +512,98 @@ pub struct ImportReport {
     pub policy_activated: Option<Activated>,
 }
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn has_reparse_component(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut prefix = PathBuf::new();
+        for comp in path.components() {
+            prefix.push(comp.as_os_str());
+            if matches!(
+                comp,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            ) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) => {
+                    if is_reparse_or_symlink(&meta) {
+                        return true;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => is_reparse_or_symlink(&meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
+    }
+}
+
+/// Checks that `dir` (or, if it does not yet exist on disk and has no explicit
+/// descriptor, its nearest existing ancestor from which `create_dir_all` will
+/// inherit its DACL) is a real directory — never a symlink or Windows NTFS
+/// reparse point/junction — writable only by SYSTEM, Administrators, and
+/// `TrustedInstaller`.
+fn destination_protected<F: FileSystem>(fs: &F, dir: &Path) -> bool {
+    if has_reparse_component(dir) {
+        return false;
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return false;
+            }
+            protected(fs, None, dir)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if fs
+                .security_descriptor(&dir.to_string_lossy())
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return protected(fs, None, dir);
+            }
+            for ancestor in dir.ancestors().skip(1) {
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(meta) => {
+                        return !is_reparse_or_symlink(&meta)
+                            && meta.is_dir()
+                            && protected(fs, None, ancestor);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return false,
+                }
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 /// Verifies and imports a signed `CONFIGFILE` into `install_root`
 /// (`%ProgramData%\Palisade`) and `data_dir` (`%ProgramData%\Palisade\data`).
 ///
@@ -518,9 +612,9 @@ pub struct ImportReport {
 ///
 /// # Errors
 ///
-/// [`BootstrapConfigError`] on any ACL failure, signature failure, validation
-/// error, or bundled policy activation failure. Nothing is written until the
-/// envelope signature and payload validate.
+/// [`BootstrapConfigError`] on any ACL failure, signature failure, missing or
+/// mismatched CA pin, validation error, or bundled policy activation failure.
+/// Nothing is written until the envelope signature, pin, and payload validate.
 pub fn import_signed_config<F: FileSystem>(
     fs: &F,
     make_protector: &dyn Fn() -> io::Result<Box<dyn Protector>>,
@@ -530,7 +624,7 @@ pub fn import_signed_config<F: FileSystem>(
     expected_ca_pin: Option<&Sha256Hex>,
     now: Timestamp,
 ) -> Result<ImportReport, BootstrapConfigError> {
-    if !protected(fs, None, install_root) {
+    if !destination_protected(fs, install_root) || !destination_protected(fs, data_dir) {
         return Err(BootstrapConfigError::UnprotectedDestination);
     }
     let raw_bytes = super::read_limited(config_path, MAX_SIGNED_CONFIG_BYTES)
@@ -569,6 +663,9 @@ pub fn import_signed_config<F: FileSystem>(
     let mut policy_activated = None;
     if let Some(boot) = &verified.payload.bootstrap {
         if let (Some(tenant), Some(group)) = (boot.tenant, boot.group) {
+            if !destination_protected(fs, data_dir) {
+                return Err(BootstrapConfigError::UnprotectedDestination);
+            }
             let trust = OfflineTrust {
                 tenant,
                 group,
@@ -752,11 +849,85 @@ fn render_clean_config_toml(layer: &ConfigLayer) -> String {
     out
 }
 
+/// Resolves an authoritative root CA pin for `--import-config` from trusted
+/// local sources, failing closed when absent or malformed:
+///
+/// 1. Explicit CLI `--ca-pin` value (if supplied).
+/// 2. `PALISADE_CA_PIN` process environment variable.
+/// 3. Installed registry setting (`PALISADE_CA_PIN` or `CaPin`).
+/// 4. Already-enrolled sealed device identity (`IdentityStore`).
+/// 5. Existing sealed offline trust anchor (`OfflineTrustStore`).
+#[cfg(any(windows, test))]
+fn resolve_authoritative_ca_pin(
+    cli_pin: Option<&str>,
+    var: &impl Fn(&str) -> Option<String>,
+    installed: &impl Fn(&str) -> Result<Option<String>, String>,
+    make_protector: &dyn Fn() -> io::Result<Box<dyn Protector>>,
+    data_dir: &Path,
+    now: Timestamp,
+) -> Result<Sha256Hex, String> {
+    if let Some(pin) = cli_pin {
+        let trimmed = pin.trim();
+        if !trimmed.is_empty() {
+            return crate::comms::enrol::parse_pin(trimmed)
+                .map_err(|e| format!("invalid --ca-pin: {e}"));
+        }
+    }
+    if let Some(pin) = var("PALISADE_CA_PIN") {
+        let trimmed = pin.trim();
+        if !trimmed.is_empty() {
+            return crate::comms::enrol::parse_pin(trimmed)
+                .map_err(|e| format!("invalid PALISADE_CA_PIN: {e}"));
+        }
+    }
+    for name in ["PALISADE_CA_PIN", "CaPin"] {
+        if let Some(pin) = installed(name)? {
+            let trimmed = pin.trim();
+            if !trimmed.is_empty() {
+                return crate::comms::enrol::parse_pin(trimmed)
+                    .map_err(|e| format!("invalid installed {name}: {e}"));
+            }
+        }
+    }
+    let id_protector =
+        make_protector().map_err(|e| format!("cannot initialize data protector: {e}"))?;
+    let id_store = crate::comms::identity::IdentityStore::new(data_dir, id_protector);
+    if let Some(identity) = id_store
+        .load()
+        .map_err(|e| format!("cannot inspect existing device identity: {e}"))?
+    {
+        return Ok(spki_sha256(&identity.root_key));
+    }
+    let trust_protector =
+        make_protector().map_err(|e| format!("cannot initialize data protector: {e}"))?;
+    let trust_store = OfflineTrustStore::new(data_dir, trust_protector);
+    if let Some((trust, _)) = trust_store
+        .load(now)
+        .map_err(|e| format!("cannot inspect existing offline trust anchor: {e}"))?
+    {
+        return Ok(spki_sha256(&trust.root_key));
+    }
+    Err(
+        "refusing to import bootstrap config without an authoritative CA pin \
+         (supply --ca-pin, set PALISADE_CA_PIN, or install with CA_PIN=sha256/<64-hex>)"
+            .to_owned(),
+    )
+}
+
 /// `palisade-agent --import-config=<path>`, run by the installer as SYSTEM:
-/// verifies a signed bootstrap `agent.toml` and imports it into
-/// `%ProgramData%\Palisade` before the service starts.
+/// verifies a signed bootstrap `agent.toml` against an authoritative CA pin
+/// and imports it into `%ProgramData%\Palisade` before the service starts.
 #[cfg(windows)]
 pub fn run_import_config(config_path: &Path) -> std::process::ExitCode {
+    run_import_config_with_pin(config_path, None)
+}
+
+/// Variant of [`run_import_config`] accepting an explicit CLI `--ca-pin` value.
+#[cfg(windows)]
+pub fn run_import_config_with_pin(
+    config_path: &Path,
+    cli_pin: Option<&str>,
+) -> std::process::ExitCode {
     use palisade_core::platform::Clock as _;
     let install_root = match crate::config::default_path() {
         Ok(Some(path)) => path.parent().map(Path::to_path_buf),
@@ -773,27 +944,31 @@ pub fn run_import_config(config_path: &Path) -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let expected_pin = match std::env::var("PALISADE_CA_PIN") {
-        Ok(pin) if !pin.trim().is_empty() => match crate::comms::enrol::parse_pin(pin.trim()) {
-            Ok(parsed) => Some(parsed),
-            Err(e) => {
-                eprintln!("palisade-agent: invalid PALISADE_CA_PIN: {e}");
-                return std::process::ExitCode::FAILURE;
-            }
-        },
-        _ => None,
-    };
     let now_micros = crate::platform::SystemClock.now_utc().0;
     let now = Timestamp::from_unix_micros(now_micros).unwrap_or(Timestamp::MIN);
     let make_protector =
         || -> io::Result<Box<dyn Protector>> { Ok(crate::policy_cache::protect::platform()) };
+    let expected_pin = match resolve_authoritative_ca_pin(
+        cli_pin,
+        &|k| std::env::var(k).ok(),
+        &crate::comms::installed_transport,
+        &make_protector,
+        &data_dir,
+        now,
+    ) {
+        Ok(pin) => pin,
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     match import_signed_config(
         &crate::platform::windows::WindowsFileSystem,
         &make_protector,
         &install_root,
         &data_dir,
         config_path,
-        expected_pin.as_ref(),
+        Some(&expected_pin),
         now,
     ) {
         Ok(report) => {
@@ -816,4 +991,308 @@ pub fn run_import_config(config_path: &Path) -> std::process::ExitCode {
 #[allow(dead_code)]
 pub(crate) fn read_signed_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     super::read_limited(path, MAX_SIGNED_CONFIG_BYTES)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::policy_cache::protect::MemoryProtector;
+    use palisade_core::test_util::{MockFile, MockFileSystem};
+    use palisade_fileid::fsctx::{
+        acl::{Ace, SecurityDescriptor, mask},
+        sid::well_known,
+    };
+    use palisade_proto::pki::{
+        KeyPurpose, KeyStatus, SignedTrustSet, SoftwareSigner, TrustedKey, Validity,
+    };
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct SharedProt(Arc<MemoryProtector>);
+    impl Protector for SharedProt {
+        fn protect(&self, d: &[u8], p: &[u8]) -> io::Result<Vec<u8>> {
+            self.0.protect(d, p)
+        }
+        fn unprotect(&self, d: &[u8], p: &[u8]) -> io::Result<Vec<u8>> {
+            self.0.unprotect(d, p)
+        }
+    }
+
+    fn locked_sd() -> Vec<u8> {
+        SecurityDescriptor::new(
+            Some(well_known::LOCAL_SYSTEM),
+            Some(vec![
+                Ace::allow(well_known::LOCAL_SYSTEM, mask::FILE_ALL_ACCESS),
+                Ace::allow(well_known::ADMINISTRATORS, mask::FILE_ALL_ACCESS),
+            ]),
+        )
+        .to_self_relative()
+        .unwrap()
+    }
+
+    fn user_writable_sd() -> Vec<u8> {
+        SecurityDescriptor::new(
+            Some(well_known::LOCAL_SYSTEM),
+            Some(vec![
+                Ace::allow(well_known::LOCAL_SYSTEM, mask::FILE_ALL_ACCESS),
+                Ace::allow(well_known::USERS, mask::FILE_ALL_ACCESS),
+            ]),
+        )
+        .to_self_relative()
+        .unwrap()
+    }
+
+    fn signed_fixture(now: Timestamp) -> (String, Sha256Hex, Vec<u8>, Vec<u8>) {
+        let validity = Validity::new(
+            Timestamp::from_unix_micros(now.unix_micros() - 86_400 * 1_000_000).unwrap(),
+            Timestamp::from_unix_micros(now.unix_micros() + 30 * 86_400 * 1_000_000).unwrap(),
+        )
+        .unwrap();
+        let mut signer = SoftwareSigner::new();
+        let root_kid = signer
+            .generate(KeyPurpose::RootCa, SignatureAlgorithm::EcdsaP384Sha384)
+            .unwrap();
+        let policy_kid = signer
+            .generate(KeyPurpose::PolicySigning, SignatureAlgorithm::Ed25519)
+            .unwrap();
+        let root_pub = signer.public_key(&root_kid).unwrap();
+        let mut trust_set = TrustSet::new(
+            1,
+            now,
+            &[
+                SignatureAlgorithm::EcdsaP384Sha384,
+                SignatureAlgorithm::Ed25519,
+            ],
+        )
+        .unwrap();
+        trust_set
+            .add_trust_key(
+                TrustedKey::new(
+                    root_pub.clone(),
+                    KeyPurpose::RootCa,
+                    SignatureAlgorithm::EcdsaP384Sha384,
+                    KeyStatus::Active,
+                    validity,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        trust_set
+            .add_policy_key(
+                TrustedKey::new(
+                    signer.public_key(&policy_kid).unwrap(),
+                    KeyPurpose::PolicySigning,
+                    SignatureAlgorithm::Ed25519,
+                    KeyStatus::Active,
+                    validity,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let signed_ts = SignedTrustSet::sign(&trust_set, &signer, &[root_kid])
+            .unwrap()
+            .encode();
+        let root_der = root_pub.spki_der().to_vec();
+        let ca_pin = spki_sha256(&root_der);
+        let env = SignedBootstrapConfig::sign(
+            "offline = true\n".to_owned(),
+            root_der.clone(),
+            signed_ts.clone(),
+            policy_kid,
+            &signer,
+        )
+        .unwrap();
+        (env.to_toml().unwrap(), ca_pin, root_der, signed_ts)
+    }
+
+    #[test]
+    fn verify_toml_fails_closed_without_expected_ca_pin() {
+        let now = Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap();
+        let (raw_toml, pin, _, _) = signed_fixture(now);
+        assert!(matches!(
+            SignedBootstrapConfig::verify_toml(&raw_toml, None, now),
+            Err(BootstrapConfigError::PinMismatch)
+        ));
+        assert!(SignedBootstrapConfig::verify_toml(&raw_toml, Some(&pin), now).is_ok());
+    }
+
+    #[test]
+    fn resolve_authoritative_ca_pin_checks_sources_and_fails_closed_when_absent() {
+        let now = Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap();
+        let (_, pin, root_der, signed_ts) = signed_fixture(now);
+        let pin_str = format!("sha256/{pin}");
+        let dir =
+            std::env::temp_dir().join(format!("palisade-cfg-pin-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Arc::new(MemoryProtector::new().unwrap());
+        let make_prot =
+            || -> io::Result<Box<dyn Protector>> { Ok(Box::new(SharedProt(Arc::clone(&shared)))) };
+
+        // No pin source anywhere -> must fail closed.
+        assert!(
+            resolve_authoritative_ca_pin(None, &|_| None, &|_| Ok(None), &make_prot, &dir, now)
+                .is_err()
+        );
+
+        // CLI pin wins.
+        assert_eq!(
+            resolve_authoritative_ca_pin(
+                Some(&pin_str),
+                &|_| None,
+                &|_| Ok(None),
+                &make_prot,
+                &dir,
+                now
+            )
+            .unwrap(),
+            pin
+        );
+
+        // Env PALISADE_CA_PIN resolves.
+        assert_eq!(
+            resolve_authoritative_ca_pin(
+                None,
+                &|k| (k == "PALISADE_CA_PIN").then(|| pin_str.clone()),
+                &|_| Ok(None),
+                &make_prot,
+                &dir,
+                now
+            )
+            .unwrap(),
+            pin
+        );
+
+        // Installed registry CaPin resolves.
+        assert_eq!(
+            resolve_authoritative_ca_pin(
+                None,
+                &|_| None,
+                &|k| Ok((k == "CaPin").then(|| pin_str.clone())),
+                &make_prot,
+                &dir,
+                now
+            )
+            .unwrap(),
+            pin
+        );
+
+        // Existing OfflineTrustStore resolves when env/registry are absent.
+        let mut tb = [0x11u8; 16];
+        tb[6] = 0x71;
+        tb[8] = 0x81;
+        let mut gb = [0x22u8; 16];
+        gb[6] = 0x72;
+        gb[8] = 0x82;
+        let trust_store = OfflineTrustStore::new(&dir, make_prot().unwrap());
+        trust_store
+            .save(
+                &OfflineTrust {
+                    tenant: TenantId(Uuid7::from_bytes(tb).unwrap()),
+                    group: Uuid7::from_bytes(gb).unwrap(),
+                    root_key: root_der,
+                    trust_set: signed_ts,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_authoritative_ca_pin(None, &|_| None, &|_| Ok(None), &make_prot, &dir, now)
+                .unwrap(),
+            pin
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_signed_config_enforces_protected_data_dir() {
+        let now = Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap();
+        let (raw_toml, pin, _, _) = signed_fixture(now);
+        let base =
+            std::env::temp_dir().join(format!("palisade-cfg-datadir-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let install_root = base.join("root");
+        let data_dir = base.join("custom-data");
+        std::fs::create_dir_all(&install_root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = base.join("agent.signed.toml");
+        std::fs::write(&cfg_path, raw_toml).unwrap();
+
+        let shared = Arc::new(MemoryProtector::new().unwrap());
+        let make_prot =
+            || -> io::Result<Box<dyn Protector>> { Ok(Box::new(SharedProt(Arc::clone(&shared)))) };
+
+        // install_root is protected, but existing data_dir is user-writable -> fail closed!
+        let mut fs = MockFileSystem::new();
+        fs.insert(
+            &install_root.to_string_lossy(),
+            MockFile::directory().descriptor(locked_sd()),
+        );
+        fs.insert(
+            &data_dir.to_string_lossy(),
+            MockFile::directory().descriptor(user_writable_sd()),
+        );
+        assert!(matches!(
+            import_signed_config(
+                &fs,
+                &make_prot,
+                &install_root,
+                &data_dir,
+                &cfg_path,
+                Some(&pin),
+                now,
+            ),
+            Err(BootstrapConfigError::UnprotectedDestination)
+        ));
+        assert!(!install_root.join("agent.toml").exists());
+
+        // Also fail closed when data_dir has no readable descriptor.
+        let mut fs_missing = MockFileSystem::new();
+        fs_missing.insert(
+            &install_root.to_string_lossy(),
+            MockFile::directory().descriptor(locked_sd()),
+        );
+        assert!(matches!(
+            import_signed_config(
+                &fs_missing,
+                &make_prot,
+                &install_root,
+                &data_dir,
+                &cfg_path,
+                Some(&pin),
+                now,
+            ),
+            Err(BootstrapConfigError::UnprotectedDestination)
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_data = base.join("link-data");
+            std::os::unix::fs::symlink(&install_root, &link_data).unwrap();
+            let mut fs_link = MockFileSystem::new();
+            fs_link.insert(
+                &install_root.to_string_lossy(),
+                MockFile::directory().descriptor(locked_sd()),
+            );
+            fs_link.insert(
+                &link_data.to_string_lossy(),
+                MockFile::directory().descriptor(locked_sd()),
+            );
+            assert!(matches!(
+                import_signed_config(
+                    &fs_link,
+                    &make_prot,
+                    &install_root,
+                    &link_data,
+                    &cfg_path,
+                    Some(&pin),
+                    now,
+                ),
+                Err(BootstrapConfigError::UnprotectedDestination)
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

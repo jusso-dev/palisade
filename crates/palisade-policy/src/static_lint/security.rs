@@ -316,6 +316,7 @@ fn check_rule_security(
             | ActionKind::AllowContained
             | ActionKind::AllowElevated
             | ActionKind::TrustSource
+            | ActionKind::Ignore
     );
     if !is_allowing {
         return;
@@ -390,6 +391,32 @@ fn check_rule_security(
     check_unrestricted_interpreter(&criteria, set_id, set_idx, rule, rule_idx, out);
 }
 
+/// Known OS-protected Windows root folders where non-admin write access is
+/// denied by default (outside the specific user-writable subfolders listed in
+/// [`KNOWN_USER_WRITABLE_SUBFOLDERS`]).
+pub const PROTECTED_WINDOWS_ROOTS: &[&str] = &[
+    "%programfiles%",
+    "%programfiles(x86)%",
+    "%windir%",
+    "%systemroot%",
+    "%system32%",
+    "\\program files",
+    "\\program files (x86)",
+    "\\windows",
+];
+
+/// Risk classification for a path-based allow rule (`PAL2001`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderAllowRisk {
+    /// Path targets a known user-writable location or a fleet-reported
+    /// non-admin-writable directory (error-level `PAL2001`).
+    UserWritable(String),
+    /// Folder rule targets a custom directory or network share outside
+    /// OS-protected roots (`%ProgramFiles%`, `%WinDir%`) without fleet ACL
+    /// verification that non-admin write access is removed (warning-level `PAL2001`).
+    CustomNonProtectedRoot(String),
+}
+
 fn check_user_writable_paths(
     criteria: &[&Criterion],
     fleet_writable: &[WritablePathEntry],
@@ -403,6 +430,7 @@ fn check_user_writable_paths(
         if !crit.operator.is_positive() || !matches!(crit.field.class(), FieldClass::Path) {
             continue;
         }
+        let mut custom_root_warning: Option<(String, String)> = None;
         for val in &crit.values {
             if let Some(reason) = is_user_writable_path(val, fleet_writable) {
                 out.push(
@@ -417,8 +445,174 @@ fn check_user_writable_paths(
                 );
                 return;
             }
+            if custom_root_warning.is_none()
+                && is_folder_scope_criterion(crit, val)
+                && let Some(FolderAllowRisk::CustomNonProtectedRoot(reason)) =
+                    classify_folder_allow_risk(val, fleet_writable)
+            {
+                custom_root_warning = Some((val.clone(), reason));
+            }
+        }
+        if let Some((val, reason)) = custom_root_warning {
+            out.push(
+                RawDiagnostic::new(
+                    "PAL2001",
+                    format!(
+                        "folder allow rule `{}` targets custom non-protected path `{val}` ({reason})",
+                        rule.name
+                    ),
+                )
+                .on_rule(set_id, rule.id, set_idx, rule_idx)
+                .with_severity_override(LintSeverity::Warning),
+            );
+            return;
         }
     }
+}
+
+fn is_folder_scope_criterion(crit: &Criterion, raw_val: &str) -> bool {
+    if crit.field == Field::PathDirectory {
+        return true;
+    }
+    if crit.field != Field::PathFull {
+        return false;
+    }
+    let norm = raw_val.trim().replace('/', "\\");
+    matches!(crit.operator, Operator::StartsWith)
+        || norm.ends_with('\\')
+        || norm.ends_with("\\*")
+        || norm.ends_with("\\**")
+}
+
+/// Normalises a Windows path or rule pattern for security lint comparison:
+/// trims whitespace, maps `/` to `\`, lowercases ASCII, collapses repeated
+/// separators (preserving a leading `\\` UNC prefix), and resolves `.` and
+/// `..` traversal segments without escaping the drive, UNC, or `%VAR%` root.
+#[must_use]
+pub fn normalize_windows_lint_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    if replaced.is_empty() {
+        return String::new();
+    }
+    let (prefix, rest) = if let Some(after_unc) = replaced.strip_prefix("\\\\") {
+        ("\\\\".to_owned(), after_unc)
+    } else if replaced.len() >= 2
+        && replaced.as_bytes()[0].is_ascii_alphabetic()
+        && replaced.as_bytes()[1] == b':'
+    {
+        let drive = &replaced[..2];
+        let tail = &replaced[2..];
+        if let Some(after_slash) = tail.strip_prefix('\\') {
+            (format!("{drive}\\"), after_slash)
+        } else {
+            (drive.to_owned(), tail)
+        }
+    } else if let Some(after_slash) = replaced.strip_prefix('\\') {
+        ("\\".to_owned(), after_slash)
+    } else {
+        (String::new(), replaced.as_str())
+    };
+
+    let mut segments: Vec<&str> = Vec::new();
+    let mut env_root = false;
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            let min_len = usize::from(env_root);
+            if segments.len() > min_len {
+                segments.pop();
+            }
+            continue;
+        }
+        if segments.is_empty()
+            && prefix.is_empty()
+            && seg.starts_with('%')
+            && seg.ends_with('%')
+            && seg.len() >= 3
+        {
+            env_root = true;
+        }
+        segments.push(seg);
+    }
+
+    if segments.is_empty() {
+        prefix
+    } else if prefix.is_empty() || prefix.ends_with('\\') || prefix.ends_with(':') {
+        format!("{prefix}{}", segments.join("\\"))
+    } else {
+        format!("{prefix}\\{}", segments.join("\\"))
+    }
+}
+
+/// Classifies whether a path or folder allow rule targets a known user-writable
+/// location or an unverified custom directory outside OS-protected roots.
+#[must_use]
+pub fn classify_folder_allow_risk(
+    raw_path: &str,
+    fleet_writable: &[WritablePathEntry],
+) -> Option<FolderAllowRisk> {
+    if let Some(reason) = is_user_writable_path(raw_path, fleet_writable) {
+        return Some(FolderAllowRisk::UserWritable(reason));
+    }
+    let norm = normalize_windows_lint_path(raw_path);
+    if norm.is_empty() {
+        return None;
+    }
+    let without_drive = strip_drive_prefix(&norm);
+
+    // If a fleet ACL snapshot explicitly verified this path (or an ancestor)
+    // as non-user-writable, suppress the custom-root advisory.
+    for entry in fleet_writable {
+        if entry.non_admin_writable {
+            continue;
+        }
+        let target = normalize_windows_lint_path(&entry.path);
+        let target_clean = target.trim_end_matches('\\');
+        if target_clean.is_empty() {
+            continue;
+        }
+        let target_no_drive = strip_drive_prefix(target_clean);
+        if norm == target_clean
+            || norm.starts_with(&format!("{target_clean}\\"))
+            || without_drive == target_no_drive
+            || without_drive.starts_with(&format!("{target_no_drive}\\"))
+        {
+            return None;
+        }
+    }
+
+    if norm.starts_with("\\\\") {
+        return Some(FolderAllowRisk::CustomNonProtectedRoot(
+            "network share path is outside OS-protected local folders; prefer publisher or hash rules".to_owned(),
+        ));
+    }
+
+    // Only classify rooted/drive/env paths; bare filenames are handled by PAL2003.
+    let has_root = norm.starts_with('%')
+        || norm.starts_with('\\')
+        || (norm.len() >= 2
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':');
+    if !has_root {
+        return None;
+    }
+
+    let is_protected = PROTECTED_WINDOWS_ROOTS.iter().any(|&root| {
+        if root.starts_with('%') {
+            norm == root || norm.starts_with(&format!("{root}\\"))
+        } else {
+            without_drive == root || without_drive.starts_with(&format!("{root}\\"))
+        }
+    });
+    if is_protected {
+        return None;
+    }
+
+    Some(FolderAllowRisk::CustomNonProtectedRoot(
+        "outside %ProgramFiles% and %WinDir%; verify non-admin write ACLs are removed or prefer publisher/hash rules".to_owned(),
+    ))
 }
 
 /// Returns a descriptive reason if `raw_path` falls under any known user-writable
@@ -428,15 +622,18 @@ pub fn is_user_writable_path(
     raw_path: &str,
     fleet_writable: &[WritablePathEntry],
 ) -> Option<String> {
-    let norm = raw_path.trim().replace('/', "\\").to_ascii_lowercase();
+    let norm = normalize_windows_lint_path(raw_path);
     let without_drive = strip_drive_prefix(&norm);
 
     for entry in fleet_writable {
         if !entry.non_admin_writable {
             continue;
         }
-        let target = entry.path.trim().replace('/', "\\").to_ascii_lowercase();
+        let target = normalize_windows_lint_path(&entry.path);
         let target_clean = target.trim_end_matches('\\');
+        if target_clean.is_empty() {
+            continue;
+        }
         if norm == target_clean
             || norm.starts_with(&format!("{target_clean}\\"))
             || without_drive == strip_drive_prefix(target_clean)

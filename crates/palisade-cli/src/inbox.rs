@@ -282,7 +282,17 @@ fn read_token(path: &Path, stdin: impl io::Read) -> Result<Zeroizing<String>, St
             .read_to_string(&mut token)
             .map_err(|e| format!("cannot read the token from stdin: {e}"))?;
     } else {
-        let file = File::open(path).map_err(|e| format!("cannot read the token file: {e}"))?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) => {
+                // On Windows, opening a directory fails with ERROR_ACCESS_DENIED
+                // rather than returning a handle whose metadata reports !is_file().
+                if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+                    return Err("token file is not a regular file".into());
+                }
+                return Err(format!("cannot read the token file: {e}"));
+            }
+        };
         let meta = file
             .metadata()
             .map_err(|e| format!("cannot inspect the token file: {e}"))?;

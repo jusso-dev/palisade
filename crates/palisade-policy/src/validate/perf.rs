@@ -219,10 +219,16 @@ impl Validator {
     }
 
     fn check_exclusion(&mut self, base: &str, item: &PerfExclusion, allow_sha256: bool) {
+        let stripped_metadata = self.stripped_metadata;
         let mut invalid = |field: &str, msg: String| {
             self.push(ErrorCode::InvalidExclusion, &format!("{base}/{field}"), msg);
         };
-        if item.owner.trim().is_empty() || item.owner.chars().count() > MAX_OWNER_CHARS {
+        let owner_invalid = if stripped_metadata {
+            item.owner.chars().count() > MAX_OWNER_CHARS
+        } else {
+            item.owner.trim().is_empty() || item.owner.chars().count() > MAX_OWNER_CHARS
+        };
+        if owner_invalid {
             invalid(
                 "owner",
                 format!("an exclusion needs an owner of 1 to {MAX_OWNER_CHARS} characters"),
@@ -264,13 +270,6 @@ fn is_sha256(p: &str) -> bool {
         .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn norm(path: &str) -> String {
-    path.replace('/', "\\")
-        .to_lowercase()
-        .trim_end_matches('\\')
-        .to_owned()
-}
-
 fn within(inner: &str, outer: &str) -> bool {
     inner == outer
         || inner
@@ -281,10 +280,19 @@ fn within(inner: &str, outer: &str) -> bool {
 /// Validates an exclusion path prefix against `palisade_agent::perf::exclusions::Exclusion::validate` (#65, #446).
 fn validate_exclusion_path(pattern: &str) -> Result<(), String> {
     const BAD_ABS: &str = "bad pattern: an absolute path on a drive, such as D:\\Data\\Builds";
-    let p = norm(pattern);
-    let b = p.as_bytes();
+    if pattern
+        .chars()
+        .any(|c| c.is_control() || super::is_bidi_control(c))
+    {
+        return Err(
+            "bad pattern: must not contain control or bidirectional formatting characters"
+                .to_owned(),
+        );
+    }
+    let raw = pattern.replace('/', "\\").to_lowercase();
+    let b = raw.as_bytes();
     let drive = b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':');
-    if drive && b.len() == 2 {
+    if drive && (b.len() == 2 || (b.len() == 3 && b[2] == b'\\')) {
         return Err(format!(
             "the pattern overlaps the protected location {pattern}"
         ));
@@ -292,23 +300,35 @@ fn validate_exclusion_path(pattern: &str) -> Result<(), String> {
     if !drive || b.get(2) != Some(&b'\\') {
         return Err(BAD_ABS.to_owned());
     }
-    if p.contains(['*', '?', '<', '>', '"', '|']) {
+    if raw.contains(['*', '?', '<', '>', '"', '|']) {
         return Err("bad pattern: no wildcards".to_owned());
     }
-    if p.split('\\').any(|c| c == ".." || c == ".") {
-        return Err("bad pattern: no . or .. components".to_owned());
+    let rest: Vec<&str> = raw[3..].split('\\').collect();
+    let last = rest.len().saturating_sub(1);
+    for (i, c) in rest.iter().enumerate() {
+        if c.is_empty() && i != last {
+            return Err("bad pattern: must not contain an empty component (`\\\\`)".to_owned());
+        }
+        if matches!(*c, "." | "..") {
+            return Err("bad pattern: no . or .. components".to_owned());
+        }
+        if c.ends_with(['.', ' ']) {
+            return Err("bad pattern: a component must not end with `.` or a space".to_owned());
+        }
+        if c.contains(':') {
+            return Err("bad pattern: `:` is only allowed after the drive letter".to_owned());
+        }
     }
+    let p = raw.strip_suffix('\\').unwrap_or(&raw);
     if p.split('\\').count() < 3 {
         return Err(format!(
             "the pattern overlaps the protected location {pattern}"
         ));
     }
-    let Some(drive_prefix) = p.get(..2) else {
-        return Err(BAD_ABS.to_owned());
-    };
+    let drive_prefix = &p[..2];
     for dir in NEVER_DIRS {
         let protected = format!("{drive_prefix}\\{dir}");
-        if within(&p, &protected) || within(&protected, &p) {
+        if within(p, &protected) || within(&protected, p) {
             return Err(format!(
                 "the pattern overlaps the protected location {protected}"
             ));
@@ -316,7 +336,7 @@ fn validate_exclusion_path(pattern: &str) -> Result<(), String> {
     }
     for dir in ROOT_DIRS {
         let root = format!("{drive_prefix}\\{dir}");
-        if within(&root, &p) {
+        if within(&root, p) {
             return Err(format!(
                 "the pattern overlaps the protected location {root}"
             ));
@@ -685,6 +705,86 @@ mod tests {
                 .unwrap_err()
                 .iter()
                 .any(|e| e.code == ErrorCode::InvalidExclusion)
+        );
+    }
+
+    #[test]
+    fn exclusion_path_hardening_rejects_traversal_ads_trailing_and_controls() {
+        for valid in [r"D:\Data\Builds", r"D:\Data\Builds\", "D:/Data/Builds/"] {
+            let mut doc = PolicyBuilder::new().build();
+            doc.policy.exclusions.inventory_exclusions.push(excl(valid));
+            doc.validate()
+                .unwrap_or_else(|e| panic!("expected {valid} valid, got {e:?}"));
+        }
+
+        for bad in [
+            r"C:\\Windows",
+            r"C:\\Users",
+            r"C:\Program Files\\Palisade",
+            r"D:\\Data",
+            r"D:\Data\Builds\\",
+            r"C:\\",
+            r"C:\Windows.\System32",
+            r"C:\Program Files\Palisade ",
+            r"D:\Data\Builds.",
+            r"D:\Data\Builds ",
+            r"D:\Data\Builds:stream",
+            r"C:\Windows:ads\System32",
+            "D:\\Data\\Builds\0",
+            "D:\\Data\\\nBuilds",
+            "D:\\Data\\\rBuilds",
+            "D:\\Data\\\u{202e}Builds",
+            r"D:\Builds\",
+            "C:foo\\bar",
+        ] {
+            let mut doc = PolicyBuilder::new().build();
+            doc.policy.exclusions.inventory_exclusions.push(excl(bad));
+            assert!(
+                doc.validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|e| e.code == ErrorCode::InvalidExclusion),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_bundle_allows_stripped_owner_but_enforces_length_and_path_rules() {
+        let mut stripped = PolicyBuilder::new().build();
+        stripped
+            .policy
+            .exclusions
+            .inventory_exclusions
+            .push(PerfExclusion {
+                owner: String::new(),
+                ..excl(r"D:\Data\Builds")
+            });
+        assert!(
+            stripped
+                .clone()
+                .validate()
+                .unwrap_err()
+                .iter()
+                .any(|e| e.code == ErrorCode::InvalidExclusion && e.path.ends_with("/owner"))
+        );
+        stripped.clone().validate_bundle().unwrap();
+
+        let mut overlong = PolicyBuilder::new().build();
+        overlong
+            .policy
+            .exclusions
+            .inventory_exclusions
+            .push(PerfExclusion {
+                owner: "x".repeat(crate::model::perf::limits::MAX_OWNER_CHARS + 1),
+                ..excl(r"D:\Data\Builds")
+            });
+        assert!(
+            overlong
+                .validate_bundle()
+                .unwrap_err()
+                .iter()
+                .any(|e| e.code == ErrorCode::InvalidExclusion && e.path.ends_with("/owner"))
         );
     }
 }

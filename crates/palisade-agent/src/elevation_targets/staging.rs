@@ -17,11 +17,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io;
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use palisade_core::platform::{FileSystem, OpenFile, PlatformError, UtcTime};
-use palisade_fileid::fsctx::acl::{EvaluationOptions, ObjectKind, SecurityDescriptor, evaluate};
+use palisade_fileid::fsctx::acl::{
+    Ancestor, EvaluationOptions, ObjectKind, SecurityDescriptor, assess_path, evaluate,
+};
 use palisade_policy::elevation_targets::normalize_path;
 use sha2::{Digest as _, Sha256};
 
@@ -31,6 +33,11 @@ pub const STAGING_DIR_SDDL: &str = "O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA
 
 /// The largest package the agent stages: 8 GiB.
 pub const MAX_STAGED_BYTES: u64 = 8 << 30;
+
+/// Maximum bytes [`DiskStagingSink::read_back`] will buffer in memory for
+/// callers that invoke it directly; [`InstallerStager::stage`] streams via
+/// [`StagingSink::write_and_hash`] and never buffers the full file.
+const MAX_READ_BACK_BYTES: u64 = 64 << 20;
 
 /// The read size while hashing and copying.
 const CHUNK: usize = 1 << 20;
@@ -96,6 +103,202 @@ pub trait StagingSink {
     fn read_back(&mut self, file: &Path) -> io::Result<Vec<u8>>;
     /// Removes `file`.
     fn remove(&mut self, file: &Path) -> io::Result<()>;
+
+    /// Streams chunks yielded by `read_chunk` to `file` (bounded by
+    /// `max_bytes`), then verifies the written copy by computing its lowercase
+    /// hex SHA-256 and verified byte length.
+    ///
+    /// The default implementation delegates to [`Self::create_file`],
+    /// [`Self::append`], and [`Self::read_back`] for in-memory test sinks.
+    /// [`DiskStagingSink`] overrides this to perform creation, streaming
+    /// writes, sync, rewind, and bounded streaming SHA-256 verification on a
+    /// single `create_new(true)` reparse-point-rejecting file handle.
+    fn write_and_hash(
+        &mut self,
+        file: &Path,
+        max_bytes: u64,
+        mut read_chunk: impl FnMut(&mut [u8]) -> Result<usize, StagingError>,
+    ) -> Result<(String, u64), StagingError>
+    where
+        Self: Sized,
+    {
+        self.create_file(file).map_err(StagingError::Sink)?;
+        let mut buf = vec![0u8; CHUNK];
+        let mut offset = 0u64;
+        loop {
+            let n = match read_chunk(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = self.remove(file);
+                    return Err(e);
+                }
+            };
+            let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+                break;
+            };
+            offset = offset.saturating_add(n as u64);
+            if offset > max_bytes {
+                let _ = self.remove(file);
+                return Err(StagingError::TooLarge(offset));
+            }
+            if let Err(e) = self.append(file, chunk) {
+                let _ = self.remove(file);
+                return Err(StagingError::Sink(e));
+            }
+        }
+        let back = self.read_back(file).map_err(StagingError::Sink)?;
+        let back_len = u64::try_from(back.len()).unwrap_or(u64::MAX);
+        if back_len > max_bytes {
+            let _ = self.remove(file);
+            return Err(StagingError::TooLarge(back_len));
+        }
+        Ok((hex(&Sha256::digest(&back)), back_len))
+    }
+}
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn reject_reparse_components(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut prefix = PathBuf::new();
+        for comp in path.components() {
+            prefix.push(comp.as_os_str());
+            if matches!(
+                comp,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            ) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) => {
+                    if is_reparse_or_symlink(&meta) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "refusing symlink or reparse point in staging path",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if is_reparse_or_symlink(&meta) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing symlink in staging path",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn verify_regular_handle(file: &std::fs::File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staging target is not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+fn open_create_new_no_reparse(file: &Path, read: bool) -> io::Result<std::fs::File> {
+    reject_reparse_components(file)?;
+    match std::fs::symlink_metadata(file) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing non-file or reparse point at staging target",
+                ));
+            }
+            std::fs::remove_file(file)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(read).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let handle = opts.open(file)?;
+    verify_regular_handle(&handle)?;
+    Ok(handle)
+}
+
+fn open_existing_no_reparse(file: &Path, read: bool, append: bool) -> io::Result<std::fs::File> {
+    reject_reparse_components(file)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(read).append(append);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let handle = opts.open(file)?;
+    verify_regular_handle(&handle)?;
+    Ok(handle)
+}
+
+fn hash_handle_bounded(file: &mut std::fs::File, max_bytes: u64) -> io::Result<(String, u64)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+            break;
+        };
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged file exceeded maximum allowed size during verification",
+            ));
+        }
+        hasher.update(chunk);
+    }
+    Ok((hex(&hasher.finalize()), total))
 }
 
 /// The staging sink on the local disk. On Windows it applies
@@ -105,6 +308,7 @@ pub struct DiskStagingSink;
 
 impl StagingSink for DiskStagingSink {
     fn create_admin_only_dir(&mut self, dir: &Path) -> io::Result<()> {
+        reject_reparse_components(dir)?;
         std::fs::create_dir_all(dir)?;
         #[cfg(windows)]
         crate::ffi::security::apply(
@@ -116,6 +320,7 @@ impl StagingSink for DiskStagingSink {
     }
 
     fn dir_descriptor(&mut self, dir: &Path) -> io::Result<Option<Vec<u8>>> {
+        reject_reparse_components(dir)?;
         #[cfg(windows)]
         {
             crate::ffi::security::read(
@@ -132,23 +337,84 @@ impl StagingSink for DiskStagingSink {
     }
 
     fn create_file(&mut self, file: &Path) -> io::Result<()> {
-        std::fs::write(file, [])
+        let _ = open_create_new_no_reparse(file, false)?;
+        Ok(())
     }
 
     fn append(&mut self, file: &Path, data: &[u8]) -> io::Result<()> {
-        use std::io::Write as _;
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(file)?
-            .write_all(data)
+        open_existing_no_reparse(file, false, true)?.write_all(data)
     }
 
     fn read_back(&mut self, file: &Path) -> io::Result<Vec<u8>> {
-        std::fs::read(file)
+        let handle = open_existing_no_reparse(file, true, false)?;
+        let mut out = Vec::new();
+        handle
+            .take(MAX_READ_BACK_BYTES.saturating_add(1))
+            .read_to_end(&mut out)?;
+        if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_READ_BACK_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged file exceeds in-memory read_back cap; use streaming verification",
+            ));
+        }
+        Ok(out)
     }
 
     fn remove(&mut self, file: &Path) -> io::Result<()> {
         std::fs::remove_file(file)
+    }
+
+    fn write_and_hash(
+        &mut self,
+        file: &Path,
+        max_bytes: u64,
+        mut read_chunk: impl FnMut(&mut [u8]) -> Result<usize, StagingError>,
+    ) -> Result<(String, u64), StagingError> {
+        let mut handle = open_create_new_no_reparse(file, true).map_err(StagingError::Sink)?;
+        let mut buf = vec![0u8; CHUNK];
+        let mut written = 0u64;
+        loop {
+            let n = match read_chunk(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(handle);
+                    let _ = self.remove(file);
+                    return Err(e);
+                }
+            };
+            let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+                break;
+            };
+            written = written.saturating_add(n as u64);
+            if written > max_bytes {
+                drop(handle);
+                let _ = self.remove(file);
+                return Err(StagingError::TooLarge(written));
+            }
+            if let Err(e) = handle.write_all(chunk) {
+                drop(handle);
+                let _ = self.remove(file);
+                return Err(StagingError::Sink(e));
+            }
+        }
+        if let Err(e) = handle.sync_all() {
+            drop(handle);
+            let _ = self.remove(file);
+            return Err(StagingError::Sink(e));
+        }
+        match hash_handle_bounded(&mut handle, max_bytes) {
+            Ok((digest, verified_len)) if verified_len == written => Ok((digest, verified_len)),
+            Ok(_) => {
+                drop(handle);
+                let _ = self.remove(file);
+                Err(StagingError::CopyMismatch)
+            }
+            Err(e) => {
+                drop(handle);
+                let _ = self.remove(file);
+                Err(StagingError::Sink(e))
+            }
+        }
     }
 }
 
@@ -277,14 +543,17 @@ impl<S: StagingSink> InstallerStager<S> {
         self.sink
             .create_admin_only_dir(&dir)
             .map_err(StagingError::Sink)?;
-        let descriptor = self.sink.dir_descriptor(&dir).map_err(StagingError::Sink)?;
-        if !staging_dir_is_secure(descriptor.as_deref(), self.require_descriptor) {
-            return Err(StagingError::InsecureStagingDir);
-        }
+        self.verify_staging_hierarchy(&dir)?;
         let target = dir.join(name);
-        self.copy(fs, source, &target)?;
-        let back = self.sink.read_back(&target).map_err(StagingError::Sink)?;
-        if hex(&Sha256::digest(&back)) != actual {
+        let mut file = fs.open(source).map_err(StagingError::Source)?;
+        let mut offset = 0u64;
+        let (staged_hash, staged_size) =
+            self.sink.write_and_hash(&target, MAX_STAGED_BYTES, |buf| {
+                let n = file.read_at(offset, buf).map_err(StagingError::Source)?;
+                offset = offset.saturating_add(n as u64);
+                Ok(n)
+            })?;
+        if staged_hash != actual || staged_size != size {
             let _ = self.sink.remove(&target);
             return Err(StagingError::CopyMismatch);
         }
@@ -295,32 +564,59 @@ impl<S: StagingSink> InstallerStager<S> {
         })
     }
 
-    fn copy<F: FileSystem>(
-        &mut self,
-        fs: &F,
-        source: &str,
-        target: &Path,
-    ) -> Result<(), StagingError> {
-        let mut file = fs.open(source).map_err(StagingError::Source)?;
-        self.sink.create_file(target).map_err(StagingError::Sink)?;
-        let mut buf = vec![0u8; CHUNK];
-        let mut offset = 0u64;
-        loop {
-            let n = file
-                .read_at(offset, &mut buf)
-                .map_err(StagingError::Source)?;
-            let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
-                return Ok(());
-            };
-            self.sink
-                .append(target, chunk)
-                .map_err(StagingError::Sink)?;
-            offset += n as u64;
-            if offset > MAX_STAGED_BYTES {
-                let _ = self.sink.remove(target);
-                return Err(StagingError::TooLarge(offset));
-            }
+    /// Verifies DACLs for the per-hash directory `dir`, `self.root`, and every
+    /// ancestor directory above `self.root` so a non-admin cannot swap or
+    /// tamper with any directory in the staging hierarchy.
+    fn verify_staging_hierarchy(&mut self, dir: &Path) -> Result<(), StagingError> {
+        let dir_desc = self.sink.dir_descriptor(dir).map_err(StagingError::Sink)?;
+        if !staging_dir_is_secure(dir_desc.as_deref(), self.require_descriptor) {
+            return Err(StagingError::InsecureStagingDir);
         }
+        let root_desc = self
+            .sink
+            .dir_descriptor(&self.root)
+            .map_err(StagingError::Sink)?;
+        if !staging_dir_is_secure(root_desc.as_deref(), self.require_descriptor) {
+            return Err(StagingError::InsecureStagingDir);
+        }
+        let parsed_root = root_desc
+            .as_deref()
+            .and_then(|bytes| SecurityDescriptor::from_self_relative(bytes).ok());
+        let mut ancestors = Vec::new();
+        for ancestor in self
+            .root
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let ancestor_desc = self
+                .sink
+                .dir_descriptor(ancestor)
+                .map_err(StagingError::Sink)?;
+            if ancestor_desc.is_none() && !self.require_descriptor {
+                continue;
+            }
+            let parsed = ancestor_desc
+                .as_deref()
+                .and_then(|bytes| SecurityDescriptor::from_self_relative(bytes).ok());
+            ancestors.push(Ancestor {
+                path: ancestor.to_string_lossy().into_owned(),
+                descriptor: parsed,
+            });
+        }
+        if (self.require_descriptor || parsed_root.is_some() || !ancestors.is_empty())
+            && let Some(root_sd) = parsed_root.as_ref()
+            && assess_path(
+                Some(root_sd),
+                ObjectKind::Directory,
+                &ancestors,
+                &EvaluationOptions::default(),
+            )
+            .path_user_writable()
+        {
+            return Err(StagingError::InsecureStagingDir);
+        }
+        Ok(())
     }
 }
 
@@ -402,5 +698,186 @@ impl ProtectionLedger {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.trees.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use palisade_core::test_util::{MockFile, MockFileSystem};
+    use palisade_fileid::fsctx::acl::{Ace, mask};
+    use palisade_fileid::fsctx::sid::well_known;
+
+    fn admin_only_sd() -> Vec<u8> {
+        SecurityDescriptor::new(
+            Some(well_known::ADMINISTRATORS),
+            Some(vec![
+                Ace::allow(well_known::LOCAL_SYSTEM, mask::FILE_ALL_ACCESS),
+                Ace::allow(well_known::ADMINISTRATORS, mask::FILE_ALL_ACCESS),
+            ]),
+        )
+        .to_self_relative()
+        .unwrap()
+    }
+
+    fn user_writable_sd() -> Vec<u8> {
+        SecurityDescriptor::new(
+            Some(well_known::ADMINISTRATORS),
+            Some(vec![
+                Ace::allow(well_known::LOCAL_SYSTEM, mask::FILE_ALL_ACCESS),
+                Ace::allow(well_known::USERS, mask::FILE_ALL_ACCESS),
+            ]),
+        )
+        .to_self_relative()
+        .unwrap()
+    }
+
+    #[derive(Default)]
+    struct PerPathSink {
+        descriptors: BTreeMap<PathBuf, Vec<u8>>,
+        files: BTreeMap<PathBuf, Vec<u8>>,
+    }
+
+    impl StagingSink for PerPathSink {
+        fn create_admin_only_dir(&mut self, _dir: &Path) -> io::Result<()> {
+            Ok(())
+        }
+        fn dir_descriptor(&mut self, dir: &Path) -> io::Result<Option<Vec<u8>>> {
+            Ok(self.descriptors.get(dir).cloned())
+        }
+        fn create_file(&mut self, file: &Path) -> io::Result<()> {
+            self.files.insert(file.to_owned(), Vec::new());
+            Ok(())
+        }
+        fn append(&mut self, file: &Path, data: &[u8]) -> io::Result<()> {
+            self.files.entry(file.to_owned()).or_default().extend(data);
+            Ok(())
+        }
+        fn read_back(&mut self, file: &Path) -> io::Result<Vec<u8>> {
+            Ok(self.files.get(file).cloned().unwrap_or_default())
+        }
+        fn remove(&mut self, file: &Path) -> io::Result<()> {
+            self.files.remove(file);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stager_verifies_root_and_ancestor_dacls() {
+        let pkg_data = b"installer payload";
+        let hash = hex(&Sha256::digest(pkg_data));
+        let mut fs = MockFileSystem::new();
+        fs.insert(r"C:\src\app.msi", MockFile::new(pkg_data));
+
+        let root = PathBuf::from("parent").join("staging");
+        let per_hash = root.join(&hash);
+
+        // 1. Subdir is admin-only, but root is user-writable -> refused.
+        let mut bad_root = PerPathSink::default();
+        bad_root
+            .descriptors
+            .insert(per_hash.clone(), admin_only_sd());
+        bad_root
+            .descriptors
+            .insert(root.clone(), user_writable_sd());
+        bad_root
+            .descriptors
+            .insert(PathBuf::from("parent"), admin_only_sd());
+        let mut stager = InstallerStager::new(&root, bad_root).require_descriptor(true);
+        assert!(matches!(
+            stager.stage(&fs, r"C:\src\app.msi", &hash),
+            Err(StagingError::InsecureStagingDir)
+        ));
+
+        // 2. Subdir and root are admin-only, but ancestor is user-writable -> refused.
+        let mut bad_ancestor = PerPathSink::default();
+        bad_ancestor
+            .descriptors
+            .insert(per_hash.clone(), admin_only_sd());
+        bad_ancestor
+            .descriptors
+            .insert(root.clone(), admin_only_sd());
+        bad_ancestor
+            .descriptors
+            .insert(PathBuf::from("parent"), user_writable_sd());
+        let mut stager = InstallerStager::new(&root, bad_ancestor).require_descriptor(true);
+        assert!(matches!(
+            stager.stage(&fs, r"C:\src\app.msi", &hash),
+            Err(StagingError::InsecureStagingDir)
+        ));
+
+        // 3. Entire hierarchy admin-only -> succeeds.
+        let mut all_ok = PerPathSink::default();
+        all_ok.descriptors.insert(per_hash, admin_only_sd());
+        all_ok.descriptors.insert(root.clone(), admin_only_sd());
+        all_ok
+            .descriptors
+            .insert(PathBuf::from("parent"), admin_only_sd());
+        let mut stager = InstallerStager::new(&root, all_ok).require_descriptor(true);
+        assert!(stager.stage(&fs, r"C:\src\app.msi", &hash).is_ok());
+    }
+
+    #[test]
+    fn disk_staging_sink_streams_on_single_handle_enforces_bound_and_rejects_symlinks() {
+        let dir =
+            std::env::temp_dir().join(format!("palisade-staging-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sink = DiskStagingSink;
+        sink.create_admin_only_dir(&dir).unwrap();
+
+        let target = dir.join("pkg.msi");
+        let payload = b"streaming-installer-bytes-0123456789";
+        let mut pos = 0usize;
+        let (digest, len) = sink
+            .write_and_hash(&target, 1024, |buf| {
+                let rem = &payload[pos..];
+                let n = rem.len().min(7).min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                pos += n;
+                Ok(n)
+            })
+            .unwrap();
+        assert_eq!(digest, hex(&Sha256::digest(payload)));
+        assert_eq!(len, payload.len() as u64);
+
+        // Exceeding max_bytes fails closed and removes the partial file.
+        let oversized = dir.join("too-big.msi");
+        let mut sent = false;
+        let err = sink
+            .write_and_hash(&oversized, 8, |buf| {
+                if sent {
+                    return Ok(0);
+                }
+                sent = true;
+                buf[..16].copy_from_slice(&[0x41; 16]);
+                Ok(16)
+            })
+            .unwrap_err();
+        assert!(matches!(err, StagingError::TooLarge(16)));
+        assert!(!oversized.exists());
+
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.bin");
+            std::fs::write(&outside, b"do-not-overwrite").unwrap();
+            let link = dir.join("link.msi");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(sink.create_file(&link).is_err());
+            let mut called = false;
+            assert!(matches!(
+                sink.write_and_hash(&link, 1024, |buf| {
+                    if called {
+                        return Ok(0);
+                    }
+                    called = true;
+                    buf[..4].copy_from_slice(b"evil");
+                    Ok(4)
+                }),
+                Err(StagingError::Sink(_))
+            ));
+            assert_eq!(std::fs::read(&outside).unwrap(), b"do-not-overwrite");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

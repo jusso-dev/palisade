@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Html, bidi_ltr_code, el};
+use crate::html::{Html, bidi_ltr_code, el, url_encode};
 use crate::shell::{
     ApiAction, ConsoleContext, render_api_button, render_app_shell, render_badge, render_empty_row,
     render_pql_bar, render_query_error,
@@ -149,7 +149,7 @@ pub fn render_files_list_page(
                 .elem(
                     el("td").elem(
                         el("a")
-                            .attr("href", &format!("/files/{}", f.sha256))
+                            .attr("href", &format!("/files/{}", url_encode(&f.sha256)))
                             .text(&f.name),
                     ),
                 )
@@ -223,6 +223,12 @@ pub fn render_file_detail_page(ctx: &ConsoleContext, view: &FileDetailView) -> H
             el("div").class("btn-group").opt_child(
                 (view.file.global_state != "blocked")
                     .then(|| {
+                        let block_body = serde_json::json!({
+                            "action": "add",
+                            "list": "block",
+                            "hashes": [&view.file.sha256],
+                        })
+                        .to_string();
                         render_api_button(
                             ctx,
                             "rule.manage_hash",
@@ -231,10 +237,7 @@ pub fn render_file_detail_page(ctx: &ConsoleContext, view: &FileDetailView) -> H
                                 class: "btn btn-danger",
                                 method: "POST",
                                 path: "/api/v1/hashes/batch",
-                                body: &format!(
-                                    "{{\"action\":\"add\",\"list\":\"block\",\"hashes\":[\"{}\"]}}",
-                                    view.file.sha256
-                                ),
+                                body: &block_body,
                                 reason_field: Some("reason"),
                                 consequence: "",
                                 done: "File added to the block list",

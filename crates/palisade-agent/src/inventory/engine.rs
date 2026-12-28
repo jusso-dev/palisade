@@ -766,30 +766,144 @@ impl Engine {
         mono: MonotonicTime,
     ) -> Result<Vec<(EntryKey, DeltaKind)>, StoreError> {
         let mut deltas = Vec::new();
-        for mut c in self.coalescer.ready(mono) {
-            if c.path.is_none() && !c.flags.contains(track::ChangeFlags::DELETED) {
-                c.path = source.resolve(c.key.file_id);
+        for c in self.coalescer.ready(mono) {
+            if let Some(delta) = self.apply_coalesced(source, store, identifier, c, now)? {
+                deltas.push(delta);
             }
-            let existing_path = if c.path.is_none() {
-                store.get(&c.key)?.map(|e| e.path)
-            } else {
-                None
-            };
-            let observed_path = c.path.as_deref().or(existing_path.as_deref());
-            if let Some(p) = observed_path {
-                self.maybe_forward_catalog(p, c.flags);
-                let name = p.rsplit(['\\', '/']).next().unwrap_or(p);
-                if self.scope.candidate(name, true) == Some(Candidate::Installer) {
-                    self.installer_event_seen = true;
-                }
-            }
-            let applied = track::apply(store, &c, now)?;
-            if let Some(d) = applied.delta {
-                deltas.push((c.key, d));
-            }
-            self.follow_up(source, store, identifier, &c, applied.action)?;
         }
         Ok(deltas)
+    }
+
+    fn apply_coalesced(
+        &mut self,
+        source: &mut dyn VolumeSource,
+        store: &mut dyn InventoryStore,
+        identifier: &mut dyn Identifier,
+        mut c: track::Coalesced,
+        now: UtcTime,
+    ) -> Result<Option<(EntryKey, DeltaKind)>, StoreError> {
+        if c.directory {
+            let applied = track::apply(store, &c, now)?;
+            self.follow_up(source, store, identifier, &c, applied.action)?;
+            return Ok(applied.delta.map(|d| (c.key, d)));
+        }
+
+        if c.path.is_none() && !c.flags.contains(track::ChangeFlags::DELETED) {
+            c.path = source.resolve(c.key.file_id);
+        }
+        let existing = store.get(&c.key)?;
+        let observed_path = c
+            .path
+            .as_deref()
+            .or_else(|| existing.as_ref().map(|e| e.path.as_str()));
+        if let Some(p) = observed_path {
+            self.maybe_forward_catalog(p, c.flags);
+            let name = p.rsplit(['\\', '/']).next().unwrap_or(p);
+            if self.scope.candidate(name, true) == Some(Candidate::Installer) {
+                self.installer_event_seen = true;
+            }
+        }
+
+        if c.flags.contains(track::ChangeFlags::DELETED) {
+            let applied = track::apply(store, &c, now)?;
+            self.follow_up(source, store, identifier, &c, applied.action)?;
+            return Ok(applied.delta.map(|d| (c.key, d)));
+        }
+
+        let Some(path) = observed_path.map(str::to_owned) else {
+            return Ok(None);
+        };
+
+        // Enforce scope exclusions: skip new entries and tombstone existing
+        // entries that moved into an excluded path.
+        if self.scope.excludes(&path) {
+            if let Some(mut e) = existing
+                && e.state != EntryState::Deleted
+            {
+                e.state = EntryState::Deleted;
+                e.deleted_at = Some(now);
+                e.stale = true;
+                store.put(e)?;
+                return Ok(Some((c.key, DeltaKind::Deleted)));
+            }
+            return Ok(None);
+        }
+
+        // Enforce candidate prefilter (matching full scans): inert-extension
+        // files are kept only when `ads_scan` discovers an executable ADS.
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        if self.scope.candidate(name, true).is_none() {
+            if self.scope.ads_scan {
+                let streams = identifier.enumerate_streams(c.key, &path);
+                if streams.iter().any(|s| s.executable_content == Some(true)) {
+                    let is_new = existing.is_none();
+                    let mut entry = existing.unwrap_or_else(|| {
+                        InvEntry::new(c.key, path.clone(), now, Discovery::Change)
+                    });
+                    let moved = !is_new && entry.move_to(path);
+                    entry.fixed_volume = entry.fixed_volume.or_else(|| source.is_fixed_volume());
+                    entry.location_class = entry.location_class.or_else(|| source.location_class());
+                    entry.state = EntryState::Present;
+                    entry.deleted_at = None;
+                    entry.aged_out = false;
+                    entry.last_modified = Some(now);
+                    let mut summary = entry.identity.take().unwrap_or_default();
+                    summary.alternate_streams = streams;
+                    entry.identity = Some(summary);
+                    entry.stale = false;
+                    store.put(entry)?;
+                    let delta = if is_new {
+                        DeltaKind::Added
+                    } else if moved {
+                        DeltaKind::Renamed
+                    } else {
+                        DeltaKind::Modified
+                    };
+                    return Ok(Some((c.key, delta)));
+                }
+            }
+            if let Some(mut e) = existing
+                && e.state != EntryState::Deleted
+            {
+                e.state = EntryState::Deleted;
+                e.deleted_at = Some(now);
+                e.stale = true;
+                store.put(e)?;
+                return Ok(Some((c.key, DeltaKind::Deleted)));
+            }
+            return Ok(None);
+        }
+
+        // Identify brand-new candidates before touching the store so
+        // non-executable unknown-extension files (including `inventory.sqlite3-wal`)
+        // never write to SQLite or emit deltas.
+        if existing.is_none() {
+            let mut e = InvEntry::new(c.key, path, now, Discovery::Change);
+            e.last_modified = Some(now);
+            e.fixed_volume = source.is_fixed_volume();
+            e.location_class = source.location_class();
+            identify_into(&mut e, &self.scope, identifier);
+            if e.state == EntryState::Deleted || is_non_executable_entry(&e) {
+                return Ok(None);
+            }
+            let suppressed = e.suppressed_from_upload;
+            store.put(e)?;
+            return Ok((!suppressed).then_some((c.key, DeltaKind::Added)));
+        }
+
+        let was_deleted = existing
+            .as_ref()
+            .is_some_and(|e| e.state == EntryState::Deleted);
+        let applied = track::apply(store, &c, now)?;
+        let dropped = self.follow_up(source, store, identifier, &c, applied.action)?;
+        if dropped {
+            return Ok((!was_deleted).then_some((c.key, DeltaKind::Deleted)));
+        }
+        let suppressed = store.get(&c.key)?.is_some_and(|e| e.suppressed_from_upload);
+        if suppressed {
+            return Ok(None);
+        }
+        Ok(applied.delta.map(|d| (c.key, d)))
     }
 
     fn maybe_forward_catalog(&self, path: &str, flags: track::ChangeFlags) {
@@ -819,7 +933,7 @@ impl Engine {
         identifier: &mut dyn Identifier,
         change: &track::Coalesced,
         action: Action,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         match action {
             Action::Identify | Action::ReassessLocation => {
                 if let Some(mut e) = store.get(&change.key)? {
@@ -830,6 +944,10 @@ impl Engine {
                         e.location_class = source.location_class();
                     }
                     identify_into(&mut e, &self.scope, identifier);
+                    if is_non_executable_entry(&e) {
+                        store.remove(&change.key)?;
+                        return Ok(true);
+                    }
                     store.put(e)?;
                 }
             }
@@ -840,7 +958,7 @@ impl Engine {
             }
             Action::ResolvePath | Action::None => {}
         }
-        Ok(())
+        Ok(false)
     }
 
     fn reconcile(
@@ -860,8 +978,7 @@ impl Engine {
         // Held changes are applied first, so none is lost.
         let (now, _) = clock();
         for c in self.coalescer.drain() {
-            let applied = track::apply(store, &c, now)?;
-            self.follow_up(source, store, identifier, &c, applied.action)?;
+            let _ = self.apply_coalesced(source, store, identifier, c, now)?;
         }
         store.clear_cursor(serial)?;
         let report = self.scan(
@@ -989,6 +1106,14 @@ fn update_by_path(
         updated += 1;
     }
     Ok(updated)
+}
+
+/// Whether `e` has a current classification confirming neither the default
+/// stream nor any alternate data stream contains executable content.
+fn is_non_executable_entry(e: &InvEntry) -> bool {
+    e.identity
+        .as_ref()
+        .is_some_and(|i| !i.has_executable_content() && i.executable_content == Some(false))
 }
 
 /// Identifies `e` and records the result on it.

@@ -204,11 +204,22 @@
     });
   }
 
+  var FORBIDDEN_KEYS = { __proto__: true, prototype: true, constructor: true };
+
   function setPath(target, path, value) {
     var parts = path.split(".");
+    for (var k = 0; k < parts.length; k++) {
+      if (Object.prototype.hasOwnProperty.call(FORBIDDEN_KEYS, parts[k])) {
+        return;
+      }
+    }
     var node = target;
     for (var i = 0; i < parts.length - 1; i++) {
-      if (!node[parts[i]] || typeof node[parts[i]] !== "object") {
+      if (
+        !Object.prototype.hasOwnProperty.call(node, parts[i]) ||
+        !node[parts[i]] ||
+        typeof node[parts[i]] !== "object"
+      ) {
         node[parts[i]] = {};
       }
       node = node[parts[i]];
@@ -274,10 +285,32 @@
     });
   }
 
+  function isSafeSameOriginPath(path) {
+    if (
+      typeof path !== "string" ||
+      path.length === 0 ||
+      path.charAt(0) !== "/" ||
+      path.charAt(1) === "/" ||
+      path.charAt(1) === "\\" ||
+      path.indexOf("\\") !== -1 ||
+      /[\x00-\x1f\x7f]/.test(path)
+    ) {
+      return false;
+    }
+    var pathPart = path.split(/[?#]/)[0];
+    var segments = pathPart.split("/");
+    for (var i = 0; i < segments.length; i++) {
+      if (/^(?:\.|%2e){1,2}$/i.test(segments[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /* Calls the REST endpoint named by an element's data-api-* attributes. */
   function callApi(el, body) {
     var path = el.getAttribute("data-api-path") || "";
-    if (path.charAt(0) !== "/" || path.charAt(1) === "/" || el.getAttribute("aria-busy") === "true") {
+    if (!isSafeSameOriginPath(path) || el.getAttribute("aria-busy") === "true") {
       return;
     }
     var opts = { method: el.getAttribute("data-api-method") || "POST" };
@@ -318,8 +351,13 @@
             } catch (_err) {
               /* Storage may be disabled; the reload still shows the result */
             }
-            if (next) {
-              window.location.assign(next.replace("{id}", encodeURIComponent((data && data.id) || "")));
+            if (next && isSafeSameOriginPath(next)) {
+              var target = next.replace("{id}", encodeURIComponent((data && data.id) || ""));
+              if (isSafeSameOriginPath(target)) {
+                window.location.assign(target);
+              } else {
+                window.location.reload();
+              }
             } else {
               window.location.reload();
             }
@@ -463,15 +501,21 @@
       })
       .then(function (data) {
         if (data) {
-          setText("badge-pending-approvals", data.pending_approvals);
-          setText("nav-badge-approvals", data.pending_approvals);
-          setText("badge-pending-deploys", data.pending_deploys);
-          setText("nav-badge-deploys", data.pending_deploys);
           ["approvals", "deploys"].forEach(function (what) {
+            var count = data["pending_" + what];
+            if (typeof count !== "number") {
+              return;
+            }
             var badge = document.getElementById("badge-pending-" + what);
             if (badge) {
+              badge.textContent = String(count);
               badge.parentElement.className =
-                data["pending_" + what] > 0 ? badge.parentElement.dataset.pendingClass : "badge badge-neutral";
+                count > 0 ? badge.parentElement.dataset.pendingClass : "badge badge-neutral";
+            }
+            var navBadge = document.getElementById("nav-badge-" + what);
+            if (navBadge) {
+              navBadge.textContent = String(count);
+              navBadge.hidden = count <= 0;
             }
           });
         }

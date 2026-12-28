@@ -437,42 +437,193 @@ fn admin_config(args: &cli::Args) -> Result<palisade_agent::config::LoadedConfig
     })
 }
 
+#[cfg(any(windows, test))]
+fn access_tier_from_token(
+    user_sid: &str,
+    elevated: bool,
+    groups: &[palisade_core::platform::GroupMembership],
+) -> palisade_proto::local::AccessTier {
+    use palisade_proto::local::AccessTier;
+    if user_sid == "S-1-5-18" {
+        AccessTier::System
+    } else if elevated
+        && groups
+            .iter()
+            .any(|g| !g.deny_only && g.sid == "S-1-5-32-544")
+    {
+        AccessTier::Admin
+    } else {
+        AccessTier::Interactive
+    }
+}
+
+#[cfg(windows)]
+fn current_process_access_tier() -> palisade_proto::local::AccessTier {
+    use palisade_agent::platform::windows::{WindowsIdentity, WindowsProcesses};
+    use palisade_core::platform::{IdentityProvider as _, ProcessInfo as _};
+    let Ok(proc_record) = WindowsProcesses.by_pid(std::process::id()) else {
+        return palisade_proto::local::AccessTier::Interactive;
+    };
+    let identity = WindowsIdentity::with_directory_cache(None);
+    let Ok(token) = identity.token(proc_record.key) else {
+        return palisade_proto::local::AccessTier::Interactive;
+    };
+    access_tier_from_token(&token.user_sid, token.elevated, &token.groups)
+}
+
+#[cfg(not(windows))]
+const fn current_process_access_tier() -> palisade_proto::local::AccessTier {
+    palisade_proto::local::AccessTier::Admin
+}
+
+fn active_signed_policy_settings(
+    active: &palisade_agent::policy_cache::Active,
+) -> Option<palisade_agent::settings::PolicySettings> {
+    use palisade_proto::policy_bundle::select::Load;
+    matches!(
+        active.load(),
+        Load::Active { signed: true, .. } | Load::Previous(_)
+    )
+    .then(|| {
+        let snapshot = active.policy();
+        palisade_agent::settings::PolicySettings::from_policy(
+            &snapshot.policy().document().policy.settings,
+        )
+    })
+}
+
+fn format_show_config(
+    loaded: &palisade_agent::config::LoadedConfig,
+    policy: Option<&palisade_agent::settings::PolicySettings>,
+    tier: palisade_proto::local::AccessTier,
+    json: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<String, palisade_agent::settings::ConfigReadDenied> {
+    if json {
+        palisade_agent::admin::config_json_checked(loaded, policy, tier, false, var)
+            .map(|j| format!("{j}\n"))
+    } else {
+        palisade_agent::admin::config_text_checked(loaded, policy, tier, false, var)
+    }
+}
+
+#[cfg(windows)]
+fn show_config_primary_data_dir() -> Result<Option<std::path::PathBuf>, String> {
+    // Ignore caller-supplied `PALISADE_DATA_DIR` on Windows so a CLI caller
+    // cannot point `--show-config` at an empty directory to bypass a
+    // policy-raised `tamper.config_read_level`.
+    palisade_agent::comms::data_dir(|k| {
+        if k == "PALISADE_DATA_DIR" {
+            None
+        } else {
+            std::env::var(k).ok()
+        }
+    })
+    .map(Some)
+}
+
+#[cfg(not(windows))]
+fn show_config_primary_data_dir() -> Result<Option<std::path::PathBuf>, String> {
+    Ok(palisade_agent::health::data_dir(|k| std::env::var(k).ok()))
+}
+
+fn show_config_policy_dirs(
+    primary: Option<std::path::PathBuf>,
+    config_source: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = primary {
+        dirs.push(dir);
+    }
+    if let Some(source) = config_source
+        && let Some(parent) = source.parent()
+    {
+        let sibling = if parent.as_os_str().is_empty() {
+            std::path::PathBuf::from("data")
+        } else {
+            parent.join("data")
+        };
+        if !dirs.iter().any(|d| d == &sibling) {
+            dirs.push(sibling);
+        }
+    }
+    dirs
+}
+
+fn merge_stricter_policy_settings(
+    current: Option<palisade_agent::settings::PolicySettings>,
+    candidate: palisade_agent::settings::PolicySettings,
+) -> palisade_agent::settings::PolicySettings {
+    let Some(mut cur) = current else {
+        return candidate;
+    };
+    let cur_level = cur
+        .layer
+        .tamper
+        .as_ref()
+        .and_then(|t| t.config_read_level)
+        .unwrap_or(0);
+    let cand_level = candidate
+        .layer
+        .tamper
+        .as_ref()
+        .and_then(|t| t.config_read_level)
+        .unwrap_or(0);
+    if cand_level > cur_level {
+        let tamper = cur.layer.tamper.get_or_insert_default();
+        tamper.config_read_level = Some(cand_level);
+    }
+    cur
+}
+
 /// `--show-config`: prints the effective configuration, redacted.
 fn show_config(args: &cli::Args) -> ExitCode {
-    match admin_config(args) {
-        Ok(loaded) => {
-            // Respect `tamper.config_read_level` when checking an explicit or
-            // local configuration without an active SYSTEM service context:
-            // explicit `--config` files on dev/admin hosts or SYSTEM callers
-            // are allowed; on Windows installed paths without SYSTEM, level >= 1
-            // requires the live service IPC or maintenance unlock.
-            let tier = if args.config.is_some() || !cfg!(windows) {
-                palisade_proto::local::AccessTier::System
-            } else {
-                palisade_proto::local::AccessTier::Admin
-            };
-            let result = if args.json {
-                palisade_agent::admin::config_json_checked(&loaded, None, tier, false, |k| {
-                    std::env::var(k).ok()
-                })
-                .map(|j| format!("{j}\n"))
-            } else {
-                palisade_agent::admin::config_text_checked(&loaded, None, tier, false, |k| {
-                    std::env::var(k).ok()
-                })
-            };
-            match result {
-                Ok(text) => {
-                    print!("{text}");
-                    ExitCode::SUCCESS
-                }
-                Err(denied) => {
-                    eprintln!("palisade-agent: {denied}");
-                    ExitCode::FAILURE
+    let loaded = match admin_config(args) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    // Always derive the caller's access tier from the actual process token
+    // (never promote via `--config`) and overlay the active signed policy's
+    // settings so policy-raised `tamper.config_read_level` holds.
+    let tier = current_process_access_tier();
+    let now =
+        palisade_proto::events::Timestamp::from_unix_micros(palisade_agent::admin::now_micros())
+            .unwrap_or(palisade_proto::events::Timestamp::MIN);
+    let primary_dir = match show_config_primary_data_dir() {
+        Ok(dir) => dir,
+        Err(e) if tier != palisade_proto::local::AccessTier::System => {
+            eprintln!("palisade-agent: cannot determine installed data directory: {e}");
+            return ExitCode::FAILURE;
+        }
+        Err(_) => None,
+    };
+    let policy_dirs = show_config_policy_dirs(primary_dir, loaded.source.as_deref());
+    let mut policy: Option<palisade_agent::settings::PolicySettings> = None;
+    for dir in &policy_dirs {
+        match palisade_agent::admin::open_configured_policy_cache(Some(dir), now, &loaded.config) {
+            Ok(cache) => {
+                if let Some(signed) = active_signed_policy_settings(&cache.current()) {
+                    policy = Some(merge_stricter_policy_settings(policy, signed));
                 }
             }
+            Err(e) if tier != palisade_proto::local::AccessTier::System => {
+                eprintln!("palisade-agent: cannot open active policy cache: {e}");
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {}
         }
-        Err(code) => code,
+    }
+    match format_show_config(&loaded, policy.as_ref(), tier, args.json, |k| {
+        std::env::var(k).ok()
+    }) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(denied) => {
+            eprintln!("palisade-agent: {denied}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1103,5 +1254,144 @@ mod tests {
         let err = read_bounded_signing_key(&oversized[..], MAX_SELFTEST_SIGNING_KEY_BYTES)
             .expect_err("oversized key must be rejected instead of silently truncated");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn access_tier_from_token_distinguishes_system_admin_and_interactive() {
+        use palisade_core::platform::GroupMembership;
+        use palisade_proto::local::AccessTier;
+
+        let admin_group = vec![GroupMembership {
+            sid: "S-1-5-32-544".to_owned(),
+            deny_only: false,
+        }];
+        let filtered_admin = vec![GroupMembership {
+            sid: "S-1-5-32-544".to_owned(),
+            deny_only: true,
+        }];
+        let user_groups = vec![GroupMembership {
+            sid: "S-1-5-32-545".to_owned(),
+            deny_only: false,
+        }];
+
+        assert_eq!(
+            access_tier_from_token("S-1-5-18", true, &[]),
+            AccessTier::System
+        );
+        assert_eq!(
+            access_tier_from_token("S-1-5-21-1-2-3-500", true, &admin_group),
+            AccessTier::Admin
+        );
+        assert_eq!(
+            access_tier_from_token("S-1-5-21-1-2-3-500", false, &admin_group),
+            AccessTier::Interactive
+        );
+        assert_eq!(
+            access_tier_from_token("S-1-5-21-1-2-3-500", true, &filtered_admin),
+            AccessTier::Interactive
+        );
+        assert_eq!(
+            access_tier_from_token("S-1-5-21-1-2-3-1001", false, &user_groups),
+            AccessTier::Interactive
+        );
+    }
+
+    #[test]
+    fn show_config_enforces_token_tier_and_policy_read_level() {
+        use palisade_agent::config::{AgentConfig, LoadedConfig, TamperLayer};
+        use palisade_agent::settings::PolicySettings;
+        use palisade_proto::local::AccessTier;
+
+        let mut cfg = AgentConfig::default();
+        cfg.tamper.config_read_level = 0;
+        let loaded = LoadedConfig {
+            config: cfg,
+            source: Some(std::path::PathBuf::from("explicit.toml")),
+        };
+
+        // Interactive callers are denied even at config_read_level = 0 and explicit `--config`.
+        assert!(
+            format_show_config(&loaded, None, AccessTier::Interactive, false, |_| None).is_err()
+        );
+        // Elevated Admin is allowed at level 0 with no restrictive policy.
+        assert!(format_show_config(&loaded, None, AccessTier::Admin, false, |_| None).is_ok());
+
+        // Policy raising config_read_level to 1 blocks Admin (text and JSON), allows System.
+        let mut policy = PolicySettings::default();
+        policy.layer.tamper = Some(TamperLayer {
+            level: None,
+            config_read_level: Some(1),
+        });
+        assert!(
+            format_show_config(&loaded, Some(&policy), AccessTier::Admin, false, |_| None).is_err()
+        );
+        assert!(
+            format_show_config(&loaded, Some(&policy), AccessTier::Admin, true, |_| None).is_err()
+        );
+        assert!(
+            format_show_config(&loaded, Some(&policy), AccessTier::System, false, |_| None).is_ok()
+        );
+
+        // Unenrolled cache yields no signed policy settings.
+        let cache = palisade_agent::policy_cache::PolicyCache::unenrolled(
+            Default::default(),
+            std::sync::Arc::new(palisade_agent::policy_cache::BoundedSink::default()),
+        );
+        assert!(active_signed_policy_settings(&cache.current()).is_none());
+    }
+
+    #[test]
+    fn show_config_checks_sibling_data_dir_and_merges_stricter_policy() {
+        use palisade_agent::config::TamperLayer;
+        use palisade_agent::settings::PolicySettings;
+        use std::path::{Path, PathBuf};
+
+        let primary = PathBuf::from("/tmp/overridden/Palisade/data");
+        let cfg_path = Path::new("/ProgramData/Palisade/agent.toml");
+        let dirs = show_config_policy_dirs(Some(primary.clone()), Some(cfg_path));
+        assert_eq!(
+            dirs,
+            vec![primary, PathBuf::from("/ProgramData/Palisade/data")]
+        );
+
+        // Identical primary and sibling directories are deduplicated.
+        let same = PathBuf::from("/ProgramData/Palisade/data");
+        assert_eq!(
+            show_config_policy_dirs(Some(same.clone()), Some(cfg_path)),
+            vec![same]
+        );
+
+        // Merging two signed policies keeps the stricter `config_read_level`.
+        let with_level = |level: u8| {
+            let mut p = PolicySettings::default();
+            p.layer.tamper = Some(TamperLayer {
+                level: None,
+                config_read_level: Some(level),
+            });
+            p
+        };
+        let raised = merge_stricter_policy_settings(Some(with_level(0)), with_level(2));
+        assert_eq!(
+            raised
+                .layer
+                .tamper
+                .as_ref()
+                .and_then(|t| t.config_read_level),
+            Some(2)
+        );
+        let kept = merge_stricter_policy_settings(Some(with_level(2)), with_level(1));
+        assert_eq!(
+            kept.layer.tamper.as_ref().and_then(|t| t.config_read_level),
+            Some(2)
+        );
+        let from_none = merge_stricter_policy_settings(None, with_level(1));
+        assert_eq!(
+            from_none
+                .layer
+                .tamper
+                .as_ref()
+                .and_then(|t| t.config_read_level),
+            Some(1)
+        );
     }
 }

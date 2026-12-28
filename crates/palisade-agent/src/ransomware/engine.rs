@@ -237,6 +237,9 @@ impl RansomwareEngine {
                         None,
                         vec![path],
                     );
+                    if mode == Mode::Restrict {
+                        self.detected.insert(actor.tree_root);
+                    }
                     return Outcome {
                         verdict,
                         detection: Some(detection),

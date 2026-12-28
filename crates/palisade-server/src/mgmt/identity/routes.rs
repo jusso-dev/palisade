@@ -44,6 +44,8 @@ use super::{
 
 /// Browser-binding cookie set when an SSO flow starts.
 const SSO_BINDING_COOKIE: &str = "__Host-palisade_sso";
+/// Most members a SCIM group may hold across `POST`, `PUT`, and `PATCH`.
+const MAX_SCIM_GROUP_MEMBERS: usize = 10_000;
 
 const fn perm(p: &'static str) -> RouteAccess {
     RouteAccess::Permission {
@@ -232,6 +234,14 @@ async fn create_connection(
     if let Err(r) = require_kind_permission(&p, &spec.kind) {
         return *r;
     }
+    if !spec.network_allowlist.is_empty() && !p.is_instance_operator {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Forbidden",
+            "only instance operators may configure network_allowlist",
+        );
+    }
     let id = match next_id_or_500(&state) {
         Ok(i) => i.to_string(),
         Err(r) => return *r,
@@ -343,6 +353,14 @@ async fn update_connection(
     };
     if let Err(r) = require_kind_permission(&p, &existing.kind) {
         return *r;
+    }
+    if spec.network_allowlist != existing.network_allowlist && !p.is_instance_operator {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Forbidden",
+            "only instance operators may modify network_allowlist",
+        );
     }
     let update = match state.identity.update_connection(
         &p.acting_tenant,
@@ -728,12 +746,10 @@ async fn put_rules(State(state): State<MgmtState>, headers: HeaderMap, body: Byt
     // Grant ceiling. Roles resolve exactly as sign-in binds them (one shared
     // resolver), the permission check uses that resolved role, and the
     // rule stores its canonical ID, so the role checked is the role granted.
-    // The requested scope must also be within the caller's own bindings,
-    // as for manual grants.
+    // The requested scope must also be within the caller's own bindings (or
+    // credential bindings for API tokens/clients), as for manual grants.
     let ancestors = state.tenants.ancestors_of(&tenant);
     let now = state.now_secs();
-    let scope_ceiling_caller =
-        (p.on_behalf_of_tenant.is_none() && p.token_id.is_none()).then_some(p.id.as_str());
     let mut rules = req.rules;
     for rule in &mut rules {
         let scope = super::super::rbac::RoleScope {
@@ -743,26 +759,15 @@ async fn put_rules(State(state): State<MgmtState>, headers: HeaderMap, body: Byt
             policy_ids: Vec::new(),
             rule_group_ids: Vec::new(),
         };
-        if let Some(caller) = scope_ceiling_caller
-            && !state
-                .rbac
-                .scope_within_principal_bindings(caller, &scope, &ancestors, now)
-        {
-            return problem_resp(
-                StatusCode::FORBIDDEN,
-                "grant-ceiling",
-                "Forbidden",
-                "a rule's scope is wider than your own role bindings",
-            );
-        }
-        // Only bindings that cover the rule's scope count.
-        let held = scope_ceiling_caller
-            .and_then(|caller| {
-                state
-                    .rbac
-                    .delegable_permissions(caller, &scope, &ancestors, now)
-            })
-            .map_or(p.permissions, |held| held.intersection(p.permissions));
+        let ceiling = match super::super::routes::evaluate_delegation_ceiling(
+            &state, &p, &scope, &ancestors, now,
+        ) {
+            Ok(c) => c,
+            Err(detail) => {
+                return problem_resp(StatusCode::FORBIDDEN, "grant-ceiling", "Forbidden", detail);
+            }
+        };
+        let held = ceiling.max_permissions;
         for role in &mut rule.roles {
             let Some(r) = state.rbac.resolve_enabled_role(role, &tenant, &ancestors) else {
                 return id_err(&IdentityError::Validation(format!("unknown role '{role}'")));
@@ -1372,9 +1377,15 @@ async fn oidc_callback(
             return sso_fail();
         }
     };
-    // An address the provider says is unverified is never used to identify
-    // or provision a console account.
-    let email = if token.claims.get("email_verified") == Some(&Value::Bool(false)) {
+    // An address the provider marks as unverified (boolean false, string "false",
+    // numeric 0, null, or any non-true value when `email_verified` is present)
+    // is never used to identify or provision a console account.
+    let email_unverified = token.claims.get("email_verified").is_some_and(|v| match v {
+        Value::Bool(b) => !*b,
+        Value::String(s) => !s.trim().eq_ignore_ascii_case("true"),
+        _ => true,
+    });
+    let email = if email_unverified {
         String::new()
     } else {
         oidc::claim_strings(&token.claims, &o.email_claim)
@@ -2054,8 +2065,14 @@ fn scim_auth(state: &MgmtState, headers: &HeaderMap) -> Result<Connection, Box<R
         .connection_for_scim_token(&sha256_hex(token))
         .filter(|c| matches!(c.kind, ConnectionKind::Scim(_)))
         .ok_or_else(unauthorized)?;
-    if state.tenants.get(&c.tenant_id).is_none() {
+    let Some(tenant) = state.tenants.get(&c.tenant_id) else {
         return Err(Box::new(unauthorized()));
+    };
+    if !super::super::tenants::check_ip_access(&tenant.settings, &ip) {
+        return Err(Box::new(scim_status(
+            403,
+            "source IP is blocked by tenant policy",
+        )));
     }
     Ok(c)
 }
@@ -2278,8 +2295,12 @@ async fn scim_store_user(
         },
     );
     if !f.active {
-        // Personal access tokens stop working with the account (#187).
-        state.api_auth.revoke_user_pats(&user.id, now);
+        // Personal access tokens in this tenant stop working with the account (#187).
+        for pat in state.api_auth.list_pats(&user.id) {
+            if pat.tenant_id == c.tenant_id {
+                let _ = state.api_auth.revoke_pat(&user.id, &pat.id, now);
+            }
+        }
         let revoked = state
             .auth
             .set_user_active(&user.id, false, now)
@@ -2484,17 +2505,29 @@ async fn scim_delete_user(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    if render_user(&state, &c, &id).is_none() {
+    let Some(user) = state.auth.get_user(&id) else {
+        return scim_status(404, "user not found");
+    };
+    if user.tenant_id != c.tenant_id || render_user(&state, &c, &id).is_none() {
         return scim_status(404, "user not found");
     }
-    let now = state.now_secs();
-    for b in state.rbac.bindings_for_principal(&id) {
-        state.rbac.revoke_binding(&b.id);
+    if user.is_break_glass || user.is_instance_operator {
+        return scim_status(403, "this account cannot be deleted through SCIM");
     }
-    state.identity.remove_scim_user(&id);
-    state.api_auth.revoke_user_pats(&id, now);
+    let now = state.now_secs();
     if !state.auth.delete_user(&id, now) {
         return scim_status(403, "this account cannot be deleted through SCIM");
+    }
+    for b in state.rbac.bindings_for_principal(&id) {
+        if b.scope.tenant_id == c.tenant_id {
+            state.rbac.revoke_binding(&b.id);
+        }
+    }
+    state.identity.remove_scim_user(&id);
+    for pat in state.api_auth.list_pats(&id) {
+        if pat.tenant_id == c.tenant_id {
+            let _ = state.api_auth.revoke_pat(&id, &pat.id, now);
+        }
     }
     if let Err(r) = scim_audit(
         &state,
@@ -2513,10 +2546,27 @@ async fn scim_delete_user(
     StatusCode::NO_CONTENT.into_response()
 }
 
+fn is_scim_managed_member(state: &MgmtState, c: &Connection, user_id: &str) -> bool {
+    let Some(u) = state.auth.get_user(user_id) else {
+        return false;
+    };
+    if u.tenant_id != c.tenant_id || u.is_break_glass || u.is_instance_operator {
+        return false;
+    }
+    state
+        .identity
+        .scim_user_meta(user_id)
+        .is_some_and(|m| m.connection_id == c.id)
+}
+
 fn render_group(state: &MgmtState, c: &Connection, g: &super::ScimGroup) -> Value {
     scim::group_resource(
         g,
-        &|uid: &str| state.auth.get_user(uid).map(|u| u.display_name),
+        &|uid: &str| {
+            is_scim_managed_member(state, c, uid)
+                .then(|| state.auth.get_user(uid).map(|u| u.display_name))
+                .flatten()
+        },
         &scim_base(c),
     )
 }
@@ -2536,7 +2586,7 @@ fn group_from_resource(
         Some(m) => scim::member_ids(m)?,
         None => Vec::new(),
     };
-    if members.len() > 10_000 {
+    if members.len() > MAX_SCIM_GROUP_MEMBERS {
         return Err(scim::ScimError::bad("tooMany", "too many members"));
     }
     Ok((name.to_owned(), ext, members))
@@ -2549,14 +2599,10 @@ fn valid_members(
 ) -> Result<BTreeSet<String>, Box<Response>> {
     let mut out = BTreeSet::new();
     for id in ids {
-        if state
-            .auth
-            .get_user(&id)
-            .is_none_or(|u| u.tenant_id != c.tenant_id)
-        {
+        if !is_scim_managed_member(state, c, &id) {
             return Err(Box::new(scim_err(&scim::ScimError::bad(
                 "invalidValue",
-                "a member is not a user in this tenant",
+                "a member is not a SCIM-managed user in this connection",
             ))));
         }
         out.insert(id);
@@ -2805,6 +2851,12 @@ async fn scim_patch_group(
     let before_name = g.display_name.clone();
     let members_of = |value: &Value| -> Result<BTreeSet<String>, Box<Response>> {
         let ids = scim::member_ids(value).map_err(|e| Box::new(scim_err(&e)))?;
+        if ids.len() > MAX_SCIM_GROUP_MEMBERS {
+            return Err(Box::new(scim_err(&scim::ScimError::bad(
+                "tooMany",
+                "too many members",
+            ))));
+        }
         valid_members(&state, &c, ids)
     };
     for (op, path, value) in ops {
@@ -2813,11 +2865,21 @@ async fn scim_patch_group(
             .map(|p| scim::strip_core_schema(&p.to_ascii_lowercase()).to_owned());
         match (op.as_str(), path_l.as_deref()) {
             ("add", Some("members")) => match members_of(&value) {
-                Ok(m) => g.members.extend(m),
+                Ok(m) => {
+                    g.members.extend(m);
+                    if g.members.len() > MAX_SCIM_GROUP_MEMBERS {
+                        return scim_err(&scim::ScimError::bad("tooMany", "too many members"));
+                    }
+                }
                 Err(r) => return *r,
             },
             ("replace", Some("members")) => match members_of(&value) {
-                Ok(m) => g.members = m,
+                Ok(m) => {
+                    if m.len() > MAX_SCIM_GROUP_MEMBERS {
+                        return scim_err(&scim::ScimError::bad("tooMany", "too many members"));
+                    }
+                    g.members = m;
+                }
                 Err(r) => return *r,
             },
             ("remove", Some("members")) => {

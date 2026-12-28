@@ -16,7 +16,8 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use palisade_policy::dev_mode::{
-    DevModeEndReason, DevModeError, DevModeState, DeveloperProfile, DeviceRiskLevel, RenewalRequest,
+    DevModeEndReason, DevModeError, DevModeState, DeveloperProfile, DeviceContext, DeviceRiskLevel,
+    EntryMethod, RenewalRequest, check_device_guard,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,8 +27,9 @@ use super::store::{
     DevModeStoreError,
 };
 use crate::mgmt::MgmtState;
-use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
-use crate::mgmt::auth::Principal;
+use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity, AuthMethod};
+use crate::mgmt::auth::{DEFAULT_STEP_UP_WINDOW_SECS, Principal};
+use crate::mgmt::groups::ManagedComputer;
 use crate::mgmt::routes::{
     RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
     parse_query_map, problem_resp,
@@ -46,6 +48,109 @@ const fn perm(p: &'static str) -> RouteAccess {
     RouteAccess::Permission {
         perm: p,
         step_up: false,
+    }
+}
+
+const fn perm_step_up(p: &'static str) -> RouteAccess {
+    RouteAccess::Permission {
+        perm: p,
+        step_up: true,
+    }
+}
+
+/// Derives MFA verification strictly server-side from the authenticated
+/// principal's authentication method and recent step-up window, never trusting
+/// client-supplied JSON claims.
+fn principal_mfa_verified(principal: &Principal, now_secs: i64) -> bool {
+    matches!(
+        principal.auth_method,
+        AuthMethod::PasswordTotp | AuthMethod::Passkey
+    ) && principal.has_recent_step_up(now_secs, DEFAULT_STEP_UP_WINDOW_SECS)
+}
+
+fn push_unique_ci(list: &mut Vec<String>, value: &str) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !list
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        list.push(trimmed.to_owned());
+    }
+}
+
+fn lookup_inventory_computer(
+    state: &MgmtState,
+    tenant_id: &str,
+    device_id: &str,
+    hostname: Option<&str>,
+) -> Option<ManagedComputer> {
+    if let Some(comp) = state.groups.get_computer(tenant_id, device_id) {
+        return Some(comp);
+    }
+    let host = hostname.map(str::trim).filter(|h| !h.is_empty())?;
+    state
+        .groups
+        .list_computers(tenant_id)
+        .into_iter()
+        .find(|c| c.hostname.eq_ignore_ascii_case(host))
+}
+
+fn merge_inventory_into_device(
+    comp: &ManagedComputer,
+    device: &mut DeviceContext,
+    device_risk: &mut DeviceRiskLevel,
+) {
+    if !comp.hostname.trim().is_empty() {
+        device.hostname = comp.hostname.clone();
+    }
+    for tag in &comp.tags {
+        push_unique_ci(&mut device.device_tags, tag);
+    }
+    let mtype: String = comp
+        .machine_type
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '-' | ' ' => '_',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect();
+    match mtype.as_str() {
+        "server" | "dc" | "domain_controller" => {
+            push_unique_ci(&mut device.device_tags, "server");
+        }
+        "kiosk" => {
+            push_unique_ci(&mut device.device_tags, "kiosk");
+        }
+        "paw" | "privileged_access_workstation" => {
+            push_unique_ci(&mut device.device_tags, "privileged_access_workstation");
+        }
+        _ => {}
+    }
+    if comp.os_edition.to_ascii_lowercase().contains("server") {
+        push_unique_ci(&mut device.device_tags, "server");
+    }
+    if comp.disabled || comp.device.as_ref().is_some_and(|d| d.quarantined) {
+        *device_risk = (*device_risk).max(DeviceRiskLevel::High);
+    }
+}
+
+/// Cross-checks and populates device attributes from `state.groups` inventory
+/// so omitting forbidden tags (`server`, `dc`, `kiosk`, `paw`) or quarantine
+/// state in the request body cannot bypass hard device guards or risk checks.
+fn enrich_device_from_inventory(
+    state: &MgmtState,
+    tenant_id: &str,
+    device: &mut DeviceContext,
+    device_risk: &mut DeviceRiskLevel,
+) {
+    if let Some(comp) =
+        lookup_inventory_computer(state, tenant_id, &device.device_id, Some(&device.hostname))
+    {
+        merge_inventory_into_device(&comp, device, device_risk);
     }
 }
 
@@ -151,6 +256,12 @@ fn store_error_resp(err: DevModeStoreError) -> Response {
             "Active developer mode session exists",
             err.to_string(),
         ),
+        DevModeStoreError::SelfApprovalNotAllowed => problem_resp(
+            StatusCode::FORBIDDEN,
+            "self-approval-not-allowed",
+            "Self-approval not allowed",
+            err.to_string(),
+        ),
         DevModeStoreError::InvalidField(msg) => problem_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "validation",
@@ -182,11 +293,30 @@ fn store_error_resp(err: DevModeStoreError) -> Response {
                 "Invalid developer mode state transition",
                 policy_err.to_string(),
             ),
+            DevModeError::SessionExpired => problem_resp(
+                StatusCode::CONFLICT,
+                "session-expired",
+                "Developer mode session expired",
+                policy_err.to_string(),
+            ),
+            DevModeError::RenewalLimitExceeded { .. } => problem_resp(
+                StatusCode::CONFLICT,
+                "renewal-limit-exceeded",
+                "Developer mode renewal limit exceeded",
+                policy_err.to_string(),
+            ),
+            DevModeError::ReapprovalRequired => problem_resp(
+                StatusCode::FORBIDDEN,
+                "reapproval-required",
+                "Approver sign-off required",
+                policy_err.to_string(),
+            ),
             DevModeError::EmptyJustification
             | DevModeError::JustificationNotFresh
             | DevModeError::MfaRequired
             | DevModeError::TicketRequired
             | DevModeError::DurationOutOfRange { .. }
+            | DevModeError::CumulativeDurationExceeded { .. }
             | DevModeError::OutsideScheduledWindow => problem_resp(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation",
@@ -206,7 +336,10 @@ struct ApproveBody {
 #[derive(Deserialize)]
 struct RenewBody {
     justification: String,
+    /// Accepted for wire compatibility but ignored; MFA state is always
+    /// derived server-side from the authenticated principal.
     #[serde(default)]
+    #[allow(dead_code)]
     mfa_verified: bool,
     #[serde(default)]
     ticket_ref: Option<String>,
@@ -269,6 +402,9 @@ async fn upsert_profile(
             format!("path id '{id}' does not match body id '{}'", profile.id),
         );
     }
+    let previous = state
+        .dev_mode
+        .get_profile(&principal.acting_tenant, &profile.id);
     let outcome =
         match state
             .dev_mode
@@ -296,6 +432,9 @@ async fn upsert_profile(
     )
     .await
     {
+        state
+            .dev_mode
+            .restore_profile(&principal.acting_tenant, &outcome.profile.id, previous);
         return *r;
     }
     (StatusCode::OK, axum::Json(outcome)).into_response()
@@ -357,19 +496,32 @@ async fn request_dev_mode(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let input: DevModeRequestInput = match decode_json_body(&body) {
+    let mut input: DevModeRequestInput = match decode_json_body(&body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let now = state.now_secs();
+    // Derive MFA state strictly server-side and enrich device tags/type/risk
+    // from authoritative inventory so client JSON cannot bypass guards.
+    input.mfa_verified = principal_mfa_verified(&principal, now);
+    enrich_device_from_inventory(
+        &state,
+        &principal.acting_tenant,
+        &mut input.device,
+        &mut input.device_risk,
+    );
     let session_id = match next_id_or_500(&state) {
         Ok(v) => v.to_string(),
         Err(r) => return *r,
     };
-    let (record, events) = match state.dev_mode.request_session(
+    let actor_person = state.api_auth.person_behind(&principal.id);
+    let (record, events) = match state.dev_mode.request_session_by(
         &principal.acting_tenant,
         session_id,
+        Some(actor_person),
+        Some(principal.username.clone()),
         input,
-        state.now_secs(),
+        now,
     ) {
         Ok(v) => v,
         Err(e) => return store_error_resp(e),
@@ -388,6 +540,9 @@ async fn request_dev_mode(
     )
     .await
     {
+        state
+            .dev_mode
+            .remove_session(&principal.acting_tenant, &record.session_id);
         return *r;
     }
     for ev in &events {
@@ -410,7 +565,15 @@ async fn approve_dev_mode(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match auth(&state, &headers, &Method::POST, ELEVATION_APPROVE).await {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm_step_up(ELEVATION_APPROVE),
+        None,
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -424,9 +587,12 @@ async fn approve_dev_mode(
             Err(r) => return *r,
         }
     };
-    let (record, ev) = match state.dev_mode.approve_session(
+    let previous = state.dev_mode.get_session(&principal.acting_tenant, &id);
+    let actor_person = state.api_auth.person_behind(&principal.id);
+    let (record, ev) = match state.dev_mode.approve_session_with_actor(
         &principal.acting_tenant,
         &id,
+        Some(actor_person.as_str()),
         principal.username.clone(),
         req.duration_secs,
         state.now_secs(),
@@ -448,6 +614,9 @@ async fn approve_dev_mode(
     )
     .await
     {
+        state
+            .dev_mode
+            .restore_session(&principal.acting_tenant, &id, previous);
         return *r;
     }
     state.publish_live_event(
@@ -476,17 +645,66 @@ async fn renew_dev_mode(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let (record, ev) = match state.dev_mode.renew_session(
+    let now = state.now_secs();
+    let previous = state.dev_mode.get_session(&principal.acting_tenant, &id);
+    let requires_approval = previous.as_ref().is_some_and(|rec| {
+        matches!(rec.session.entry_method, EntryMethod::Approval { .. })
+            || state
+                .dev_mode
+                .get_profile(&principal.acting_tenant, &rec.profile_id)
+                .is_some_and(|p| matches!(p.dev_mode.entry, EntryMethod::Approval { .. }))
+    });
+    let principal = if requires_approval {
+        match authorize_request(
+            &state,
+            &headers,
+            &Method::POST,
+            perm_step_up(ELEVATION_APPROVE),
+            None,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        }
+    } else {
+        principal
+    };
+    let mut effective_risk = req.device_risk;
+    if let Some(prev_rec) = previous.as_ref()
+        && let Some(comp) = lookup_inventory_computer(
+            &state,
+            &principal.acting_tenant,
+            &prev_rec.device_id,
+            Some(&prev_rec.hostname),
+        )
+    {
+        let mut dev_ctx = DeviceContext {
+            device_id: prev_rec.device_id.clone(),
+            hostname: prev_rec.hostname.clone(),
+            device_groups: Vec::new(),
+            device_tags: Vec::new(),
+        };
+        merge_inventory_into_device(&comp, &mut dev_ctx, &mut effective_risk);
+        if let Err(err) = check_device_guard(&dev_ctx.device_tags) {
+            return store_error_resp(DevModeStoreError::Policy(err));
+        }
+    }
+    let actor_person = requires_approval.then(|| state.api_auth.person_behind(&principal.id));
+    let actor_username = requires_approval.then_some(principal.username.as_str());
+    let (record, ev) = match state.dev_mode.renew_session_with_actor(
         &principal.acting_tenant,
         &id,
-        req.device_risk,
+        actor_person.as_deref(),
+        actor_username,
+        effective_risk,
         RenewalRequest {
             justification: req.justification,
-            mfa_verified: req.mfa_verified,
+            mfa_verified: principal_mfa_verified(&principal, now),
             ticket_ref: req.ticket_ref,
             requested_duration_secs: req.duration_secs,
         },
-        state.now_secs(),
+        now,
     ) {
         Ok(v) => v,
         Err(e) => return store_error_resp(e),
@@ -505,6 +723,9 @@ async fn renew_dev_mode(
     )
     .await
     {
+        state
+            .dev_mode
+            .restore_session(&principal.acting_tenant, &id, previous);
         return *r;
     }
     state.publish_live_event(
@@ -538,6 +759,7 @@ async fn end_dev_mode(
         }
     };
     let reason = req.reason.unwrap_or(DevModeEndReason::AdminEnded);
+    let previous = state.dev_mode.get_session(&principal.acting_tenant, &id);
     let (record, ev) = match state.dev_mode.end_session(
         &principal.acting_tenant,
         &id,
@@ -562,6 +784,9 @@ async fn end_dev_mode(
     )
     .await
     {
+        state
+            .dev_mode
+            .restore_session(&principal.acting_tenant, &id, previous);
         return *r;
     }
     state.publish_live_event(
@@ -596,6 +821,7 @@ async fn suspend_dev_mode(
             Err(r) => return *r,
         }
     };
+    let previous = state.dev_mode.get_session(&principal.acting_tenant, &id);
     let (record, ev) = match state.dev_mode.suspend_session(
         &principal.acting_tenant,
         &id,
@@ -619,6 +845,9 @@ async fn suspend_dev_mode(
     )
     .await
     {
+        state
+            .dev_mode
+            .restore_session(&principal.acting_tenant, &id, previous);
         return *r;
     }
     state.publish_live_event(

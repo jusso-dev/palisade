@@ -37,8 +37,8 @@ use serde_json::{Value, json};
 use super::MgmtState;
 use super::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use super::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
-    parse_query_map, problem_resp,
+    RouteAccess, audit_action_required, authorize_request, decode_json_body,
+    forbidden_missing_perm, next_id_or_500, parse_query_map, problem_resp,
 };
 
 /// Maximum length for purpose/justification strings.
@@ -468,6 +468,29 @@ impl M2ControlsStore {
         acceptor: &str,
         now: i64,
     ) -> Result<PolicyExceptionRecord, &'static str> {
+        self.accept_risk_resolved(tenant_id, id, acceptor, now, |principal_id| {
+            principal_id.to_owned()
+        })
+        .map(|(_, updated)| updated)
+    }
+
+    /// Records risk acceptance on a pending exception, resolving owner and
+    /// acceptor identities via `resolve_person` so a user cannot bypass the
+    /// `#125` four-eyes check using their own PAT, and returning `(previous, updated)`
+    /// so the caller can roll back if mandatory audit logging fails (#211).
+    ///
+    /// # Errors
+    ///
+    /// A message when the exception is missing, not awaiting acceptance,
+    /// expired, or violates the `#125` distinct-approver check.
+    pub fn accept_risk_resolved(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        acceptor: &str,
+        now: i64,
+        resolve_person: impl Fn(&str) -> String,
+    ) -> Result<(PolicyExceptionRecord, PolicyExceptionRecord), &'static str> {
         let mut guard = self.exceptions.lock().unwrap_or_else(|e| e.into_inner());
         let rec = guard
             .get_mut(id)
@@ -479,11 +502,17 @@ impl M2ControlsStore {
         if rec.expires_at_unix_secs.is_some_and(|at| at <= now) {
             return Err("policy exception has already expired");
         }
+        if matches!(rec.kind, ExceptionKind::BlocklistExemption)
+            && resolve_person(&rec.owner_id) == resolve_person(acceptor)
+        {
+            return Err("blocklist exemptions require a distinct second approver (#125)");
+        }
+        let prev = rec.clone();
         rec.accepted_by = Some(acceptor.to_owned());
         rec.accepted_at_unix_secs = Some(now);
         rec.approved_by = Some(acceptor.to_owned());
         rec.status = ExceptionStatus::Active;
-        Ok(rec.clone())
+        Ok((prev, rec.clone()))
     }
 
     /// Sets the next review of an exception (campaign renewal, #211).
@@ -784,6 +813,7 @@ async fn issue_override_code(
     );
     (
         StatusCode::CREATED,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
         axum::Json(json!({
             "code": code.format_grouped(),
             "code_id": grant.id,
@@ -1106,7 +1136,7 @@ async fn update_window(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let updated = {
+    let (prev, updated) = {
         let mut guard = state
             .m2_controls
             .windows
@@ -1123,6 +1153,7 @@ async fn update_window(
                 "maintenance window not found",
             );
         };
+        let prev = rec.clone();
         let mut candidate = rec.clone();
         if let Some(name) = input.name {
             candidate.name = name;
@@ -1145,8 +1176,42 @@ async fn update_window(
             );
         }
         *rec = candidate.clone();
-        candidate
+        (prev, candidate)
     };
+    if let Err(r) = audit_action_required(
+        &state,
+        &principal,
+        &headers,
+        "window.updated",
+        AuditCategory::Approval,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "maintenance_window",
+        &id,
+        &updated.name,
+        Some(json!({
+            "name": prev.name,
+            "duration_minutes": prev.window.duration_minutes,
+            "ticket_ref": prev.window.ticket_ref,
+        })),
+        Some(json!({
+            "name": updated.name,
+            "duration_minutes": updated.window.duration_minutes,
+            "ticket_ref": updated.window.ticket_ref,
+        })),
+        updated.window.notes.clone(),
+        updated.window.ticket_ref.clone(),
+    )
+    .await
+    {
+        state
+            .m2_controls
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, prev);
+        return *r;
+    }
     (StatusCode::OK, axum::Json(updated)).into_response()
 }
 
@@ -1361,25 +1426,14 @@ fn violates_blocklist_invariant(input: &CreateExceptionInput) -> Option<&'static
             "kill-switches cannot disable blocklists, tamper protection, or decision telemetry (#124, #125)",
         );
     }
-    if matches!(input.kind, ExceptionKind::BlocklistExemption) {
-        let has_second = input
-            .definition
-            .get("second_approver")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_second {
-            return Some(
-                "blocklist exemptions require narrow scope and two-person approval (#125)",
-            );
-        }
-        if input
+    if matches!(input.kind, ExceptionKind::BlocklistExemption)
+        && input
             .scope
             .get("tenant_wide")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-        {
-            return Some("tenant-wide blocklist exemptions are forbidden (#125)");
-        }
+    {
+        return Some("tenant-wide blocklist exemptions are forbidden (#125)");
     }
     if input
         .definition
@@ -1477,22 +1531,31 @@ async fn create_exception(
         );
     }
     // Residual risk at or above the tenant's high-risk threshold needs an
-    // explicit acceptance by a role holding `risk.accept` (#211). Without it
-    // the exception is recorded but does not apply until accepted.
+    // explicit acceptance by a role holding `risk.accept` (#211). Blocklist
+    // exemptions always require approval by a distinct second authenticated
+    // principal (#125) and never start Active on creation.
     let settings = state.governance.settings(&principal.acting_tenant);
     let can_accept = principal.permissions.contains("risk.accept");
     let needs_acceptance = settings.is_high_risk(input.risk_after);
-    let (status, accepted_by, accepted_at) = if needs_acceptance && !can_accept {
-        (ExceptionStatus::PendingApproval, None, None)
-    } else if needs_acceptance || can_accept {
-        (
-            ExceptionStatus::Active,
-            Some(principal.id.clone()),
-            Some(now_secs),
-        )
-    } else {
-        (ExceptionStatus::Active, None, None)
-    };
+    let needs_second_approver = matches!(input.kind, ExceptionKind::BlocklistExemption);
+    let (status, approved_by, accepted_by, accepted_at) =
+        if needs_second_approver || (needs_acceptance && !can_accept) {
+            (ExceptionStatus::PendingApproval, None, None, None)
+        } else if needs_acceptance || can_accept {
+            (
+                ExceptionStatus::Active,
+                Some(principal.id.clone()),
+                Some(principal.id.clone()),
+                Some(now_secs),
+            )
+        } else {
+            (
+                ExceptionStatus::Active,
+                Some(principal.id.clone()),
+                None,
+                None,
+            )
+        };
     let id = match next_id_or_500(&state) {
         Ok(v) => v.to_string(),
         Err(r) => return *r,
@@ -1509,7 +1572,7 @@ async fn create_exception(
         risk_after: input.risk_after,
         caveats: input.caveats,
         owner_id: principal.id.clone(),
-        approved_by: Some(principal.id.clone()),
+        approved_by,
         ticket_ref: input.ticket_ref.clone(),
         created_at_unix_secs: now_secs,
         expires_at_unix_secs: input.expires_at_unix_secs,
@@ -1550,6 +1613,12 @@ async fn create_exception(
     )
     .await
     {
+        state
+            .m2_controls
+            .exceptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         return *r;
     }
     state.publish_live_event(
@@ -1619,6 +1688,16 @@ async fn update_exception(
         Err(r) => return *r,
     };
     let now_secs = state.now_secs();
+    if let Some(ref j) = input.justification
+        && (j.trim().is_empty() || j.len() > MAX_TEXT_LEN)
+    {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "justification is required (1..=1024 characters)",
+        );
+    }
     if let Some(review_at) = input.next_review_at_unix_secs
         && (review_at <= now_secs || review_at > now_secs.saturating_add(MAX_REVIEW_HORIZON_SECS))
     {
@@ -1629,7 +1708,9 @@ async fn update_exception(
             "next_review_at_unix_secs must be within 365 days (#124)",
         );
     }
-    let updated = {
+    let settings = state.governance.settings(&principal.acting_tenant);
+    let can_accept = principal.permissions.contains("risk.accept");
+    let (prev, updated) = {
         let mut guard = state
             .m2_controls
             .exceptions
@@ -1646,20 +1727,117 @@ async fn update_exception(
                 "policy exception not found",
             );
         };
+        let prev = rec.clone();
+        let mut candidate = rec.clone();
+        if let Some(st) = input.status {
+            let effective = candidate.effective_status(now_secs);
+            match (effective, st) {
+                (cur, next) if cur == next => {}
+                (ExceptionStatus::Revoked | ExceptionStatus::Expired, _) => {
+                    return problem_resp(
+                        StatusCode::CONFLICT,
+                        "conflict",
+                        "Invalid status transition",
+                        "revoked or expired policy exceptions cannot be reactivated",
+                    );
+                }
+                (
+                    ExceptionStatus::Active | ExceptionStatus::PendingApproval,
+                    ExceptionStatus::Revoked,
+                ) => {
+                    candidate.status = ExceptionStatus::Revoked;
+                }
+                (ExceptionStatus::PendingApproval, ExceptionStatus::Active) => {
+                    if candidate
+                        .expires_at_unix_secs
+                        .is_some_and(|at| at <= now_secs)
+                    {
+                        return problem_resp(
+                            StatusCode::CONFLICT,
+                            "conflict",
+                            "Invalid status transition",
+                            "policy exception has already expired",
+                        );
+                    }
+                    if matches!(candidate.kind, ExceptionKind::BlocklistExemption)
+                        && state.api_auth.person_behind(&candidate.owner_id)
+                            == state.api_auth.person_behind(&principal.id)
+                    {
+                        return problem_resp(
+                            StatusCode::FORBIDDEN,
+                            "forbidden",
+                            "Two-person approval required",
+                            "blocklist exemptions require approval by a distinct second principal (#125)",
+                        );
+                    }
+                    if settings.is_high_risk(candidate.risk_after) {
+                        if !can_accept {
+                            return forbidden_missing_perm("risk.accept");
+                        }
+                        candidate.accepted_by = Some(principal.id.clone());
+                        candidate.accepted_at_unix_secs = Some(now_secs);
+                    }
+                    candidate.approved_by = Some(principal.id.clone());
+                    candidate.status = ExceptionStatus::Active;
+                }
+                _ => {
+                    return problem_resp(
+                        StatusCode::CONFLICT,
+                        "conflict",
+                        "Invalid status transition",
+                        "unsupported policy exception status transition",
+                    );
+                }
+            }
+        }
         if let Some(j) = input.justification {
-            rec.justification = j;
+            candidate.justification = j;
         }
         if let Some(cc) = input.compensating_controls {
-            rec.compensating_controls = cc;
+            candidate.compensating_controls = cc;
         }
         if let Some(nr) = input.next_review_at_unix_secs {
-            rec.next_review_at_unix_secs = nr;
+            candidate.next_review_at_unix_secs = nr;
         }
-        if let Some(st) = input.status {
-            rec.status = st;
-        }
-        rec.clone()
+        *rec = candidate.clone();
+        (prev, candidate)
     };
+    if let Err(r) = audit_action_required(
+        &state,
+        &principal,
+        &headers,
+        "exception.updated",
+        AuditCategory::Approval,
+        AuditOutcome::Success,
+        AuditSeverity::Warning,
+        "policy_exception",
+        &id,
+        &updated.object_ref,
+        Some(json!({
+            "status": prev.status,
+            "approved_by": prev.approved_by,
+            "accepted_by": prev.accepted_by,
+            "next_review_at_unix_secs": prev.next_review_at_unix_secs,
+        })),
+        Some(json!({
+            "status": updated.status,
+            "approved_by": updated.approved_by,
+            "accepted_by": updated.accepted_by,
+            "next_review_at_unix_secs": updated.next_review_at_unix_secs,
+        })),
+        Some(updated.justification.clone()),
+        updated.ticket_ref.clone(),
+    )
+    .await
+    {
+        state
+            .m2_controls
+            .exceptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, prev);
+        return *r;
+    }
     (StatusCode::OK, axum::Json(updated)).into_response()
 }
 
@@ -1939,7 +2117,7 @@ async fn update_updater(
             msg,
         );
     }
-    let updated = {
+    let (prev, updated) = {
         let mut guard = state
             .m2_controls
             .updaters
@@ -1956,6 +2134,7 @@ async fn update_updater(
                 "updater catalogue entry not found",
             );
         };
+        let prev = rec.clone();
         rec.slug = input.slug;
         rec.display_name = input.display_name;
         rec.vendor_display = input.vendor_display;
@@ -1966,8 +2145,36 @@ async fn update_updater(
         rec.signer_anchor = input.signer_anchor;
         rec.risk_note = input.risk_note;
         rec.components = input.components;
-        rec.clone()
+        (prev, rec.clone())
     };
+    if let Err(r) = audit_action_required(
+        &state,
+        &principal,
+        &headers,
+        "updater.updated",
+        AuditCategory::Policy,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "updater_catalogue",
+        &id,
+        &updated.slug,
+        Some(json!({ "slug": prev.slug, "enabled": prev.enabled, "version": prev.version })),
+        Some(
+            json!({ "slug": updated.slug, "enabled": updated.enabled, "version": updated.version }),
+        ),
+        None,
+        None,
+    )
+    .await
+    {
+        state
+            .m2_controls
+            .updaters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, prev);
+        return *r;
+    }
     (StatusCode::OK, axum::Json(updated)).into_response()
 }
 
@@ -2011,6 +2218,32 @@ async fn delete_updater(
             "updater catalogue entry not found",
         );
     };
+    if let Err(r) = audit_action_required(
+        &state,
+        &principal,
+        &headers,
+        "updater.deleted",
+        AuditCategory::Policy,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "updater_catalogue",
+        &rec.id,
+        &rec.slug,
+        Some(json!({ "slug": rec.slug, "enabled": rec.enabled })),
+        None,
+        None,
+        None,
+    )
+    .await
+    {
+        state
+            .m2_controls
+            .updaters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rec.id.clone(), rec);
+        return *r;
+    }
     (StatusCode::OK, axum::Json(json!({ "deleted": rec.id }))).into_response()
 }
 
@@ -2278,7 +2511,7 @@ async fn update_message(
             errors.join("; "),
         );
     }
-    let updated = {
+    let (prev, updated) = {
         let mut guard = state
             .m2_controls
             .messages
@@ -2295,11 +2528,40 @@ async fn update_message(
                 "message template not found",
             );
         };
+        let prev = rec.clone();
         rec.template = tpl;
         rec.updated_by = principal.id.clone();
         rec.updated_at_unix_secs = state.now_secs();
-        rec.clone()
+        (prev, rec.clone())
     };
+    if let Err(r) = audit_action_required(
+        &state,
+        &principal,
+        &headers,
+        "message.updated",
+        AuditCategory::Policy,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "message_template",
+        &id,
+        &updated.template.name,
+        Some(json!({ "name": prev.template.name, "message_type": prev.template.message_type })),
+        Some(
+            json!({ "name": updated.template.name, "message_type": updated.template.message_type }),
+        ),
+        None,
+        None,
+    )
+    .await
+    {
+        state
+            .m2_controls
+            .messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, prev);
+        return *r;
+    }
     (
         StatusCode::OK,
         axum::Json(json!({ "record": updated, "diagnostics": diags })),
@@ -2347,9 +2609,480 @@ async fn delete_message(
             "message template not found",
         );
     };
+    if let Err(r) = audit_action_required(
+        &state,
+        &principal,
+        &headers,
+        "message.deleted",
+        AuditCategory::Policy,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "message_template",
+        &rec.template.id,
+        &rec.template.name,
+        Some(json!({ "name": rec.template.name, "message_type": rec.template.message_type })),
+        None,
+        None,
+        None,
+    )
+    .await
+    {
+        state
+            .m2_controls
+            .messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rec.template.id.clone(), rec);
+        return *r;
+    }
     (
         StatusCode::OK,
         axum::Json(json!({ "deleted": rec.template.id })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use palisade_proto::events::TenantId;
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    fn token_for(state: &MgmtState, scopes: &[&str], desc: &str) -> String {
+        let issued = state
+            .api_tokens
+            .issue(
+                crate::token::CreateTokenRequest {
+                    tenant: TenantId(state.root_tenant_id),
+                    env: "test".to_owned(),
+                    scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                    description: desc.to_owned(),
+                    created_by: desc.to_owned(),
+                    expires_at: None,
+                },
+                state.clock.now(),
+            )
+            .unwrap();
+        format!("Bearer {}", issued.token.expose())
+    }
+
+    fn test_app(state: &MgmtState) -> axum::Router {
+        use crate::config::{BindTarget, ListenerKind, ListenerSettings};
+        let settings = ListenerSettings {
+            kind: ListenerKind::Admin,
+            bind: BindTarget::Ip([127, 0, 0, 1].into()),
+            port: 8443,
+            public_url: None,
+            body_limit: 16 * 1024 * 1024,
+            request_timeout: Duration::from_secs(30),
+            max_connections: 16,
+            client_ca_file: None,
+        };
+        let health = Arc::new(crate::health::Health::new([ListenerKind::Admin]));
+        let base = crate::http::routes(crate::http::AppState {
+            health,
+            detailed_health: false,
+        });
+        crate::http::apply_stack(
+            base.merge(crate::mgmt::routes::router(state.clone())),
+            &settings,
+        )
+    }
+
+    async fn call(
+        router: &axum::Router,
+        method: &str,
+        uri: &str,
+        auth: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, auth);
+        let req = match body {
+            Some(v) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let res = router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), 16 << 20)
+            .await
+            .unwrap();
+        let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, parsed)
+    }
+
+    #[tokio::test]
+    async fn exception_patch_enforces_risk_accept_transitions_justification_and_audit() {
+        let state = MgmtState::for_tests();
+        let router = test_app(&state);
+        let now = state.now_secs();
+        let manager = token_for(&state, &["exception.manage", "exception.view"], "manager");
+        let acceptor = token_for(
+            &state,
+            &["exception.manage", "exception.view", "risk.accept"],
+            "acceptor",
+        );
+
+        // High-risk exception created without risk.accept starts PendingApproval with approved_by=None.
+        let (st, _, ex) = call(
+            &router,
+            "POST",
+            "/api/v1/exceptions",
+            &manager,
+            Some(json!({
+                "kind": "path_exclusion",
+                "object_ref": "C:\\Tools\\legacy.exe",
+                "justification": "Needed for legacy batch job",
+                "risk_before": "high",
+                "risk_after": "high",
+                "next_review_at_unix_secs": now + 86_400,
+                "expires_at_unix_secs": now + 10 * 86_400
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{ex}");
+        assert_eq!(ex["status"], "pending_approval");
+        assert!(ex["approved_by"].is_null());
+        let id = ex["id"].as_str().unwrap().to_owned();
+
+        // Blank justification is rejected on PATCH.
+        let (st, _, _) = call(
+            &router,
+            "PATCH",
+            &format!("/api/v1/exceptions/{id}"),
+            &manager,
+            Some(json!({ "justification": "   " })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Manager without risk.accept cannot activate PendingApproval via PATCH.
+        let (st, _, body) = call(
+            &router,
+            "PATCH",
+            &format!("/api/v1/exceptions/{id}"),
+            &manager,
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["missing_permission"], "risk.accept");
+
+        // Holder of risk.accept activates it, setting accepted_by/accepted_at and writing an audit record.
+        let (st, _, active) = call(
+            &router,
+            "PATCH",
+            &format!("/api/v1/exceptions/{id}"),
+            &acceptor,
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{active}");
+        assert_eq!(active["status"], "active");
+        assert!(active["accepted_by"].is_string());
+        assert!(active["accepted_at_unix_secs"].is_i64());
+        assert!(
+            state
+                .audit
+                .all_for_tenant(&state.root_tenant_id.to_string())
+                .iter()
+                .any(|e| e.action == "exception.updated" && e.target_id == id)
+        );
+
+        // Revoking and attempting to resurrect via PATCH is refused with 409 Conflict.
+        let (st, _, _) = call(
+            &router,
+            "DELETE",
+            &format!("/api/v1/exceptions/{id}"),
+            &manager,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call(
+            &router,
+            "PATCH",
+            &format!("/api/v1/exceptions/{id}"),
+            &acceptor,
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // An expired exception likewise cannot be reactivated via PATCH.
+        {
+            let mut guard = state.m2_controls.exceptions.lock().unwrap();
+            let rec = guard.get_mut(&id).unwrap();
+            rec.status = ExceptionStatus::Active;
+            rec.expires_at_unix_secs = Some(now - 60);
+        }
+        let (st, _, _) = call(
+            &router,
+            "PATCH",
+            &format!("/api/v1/exceptions/{id}"),
+            &acceptor,
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn blocklist_exemption_requires_distinct_authenticated_second_approver() {
+        let state = MgmtState::for_tests();
+        let router = test_app(&state);
+        let now = state.now_secs();
+        let alice = token_for(&state, &["exception.manage", "risk.accept"], "alice");
+        let bob = token_for(&state, &["exception.manage", "risk.accept"], "bob");
+
+        // Even with definition.second_approver and risk.accept, blocklist_exemption
+        // starts PendingApproval with approved_by = None.
+        let (st, _, ex) = call(
+            &router,
+            "POST",
+            "/api/v1/exceptions",
+            &alice,
+            Some(json!({
+                "kind": "blocklist_exemption",
+                "object_ref": "sha256:abcd",
+                "scope": { "host_id": "ws-01" },
+                "justification": "Scoped forensic tooling",
+                "risk_before": "critical",
+                "risk_after": "high",
+                "next_review_at_unix_secs": now + 86_400,
+                "definition": { "second_approver": "self-attested-bob" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{ex}");
+        assert_eq!(ex["status"], "pending_approval");
+        assert!(ex["approved_by"].is_null());
+        let id = ex["id"].as_str().unwrap().to_owned();
+
+        // Same principal (Alice) cannot self-approve via PATCH or accept_risk.
+        let (st, _, _) = call(
+            &router,
+            "PATCH",
+            &format!("/api/v1/exceptions/{id}"),
+            &alice,
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let owner_id = ex["owner_id"].as_str().unwrap();
+        assert!(
+            state
+                .m2_controls
+                .accept_risk(&state.root_tenant_id.to_string(), &id, owner_id, now)
+                .is_err()
+        );
+        // Distinct principal IDs resolving to the same person (e.g. session + PAT) are blocked.
+        assert!(
+            state
+                .m2_controls
+                .accept_risk_resolved(
+                    &state.root_tenant_id.to_string(),
+                    &id,
+                    "pat-owned-by-alice",
+                    now,
+                    |pid| if pid == "pat-owned-by-alice" {
+                        owner_id.to_owned()
+                    } else {
+                        pid.to_owned()
+                    },
+                )
+                .is_err()
+        );
+
+        // Distinct authenticated second principal (Bob) can approve and activate.
+        let (st, _, approved) = call(
+            &router,
+            "PATCH",
+            &format!("/api/v1/exceptions/{id}"),
+            &bob,
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "active");
+        assert_ne!(approved["approved_by"].as_str(), Some(owner_id));
+    }
+
+    #[tokio::test]
+    async fn override_code_sets_no_store_and_all_m2_mutations_are_audited() {
+        let state = MgmtState::for_tests();
+        let router = test_app(&state);
+        let now = state.now_secs();
+        let admin = token_for(
+            &state,
+            &[
+                "override.generate",
+                "maintenance.start_end",
+                "catalogue.manage",
+                "message.manage",
+            ],
+            "admin",
+        );
+
+        // Override code response includes Cache-Control: no-store.
+        let (st, hdrs, otp_body) = call(
+            &router,
+            "POST",
+            "/api/v1/override-codes",
+            &admin,
+            Some(json!({
+                "endpoint_id": "ep-01",
+                "mode": "audit",
+                "duration_minutes": 60,
+                "purpose": "Emergency diagnostics"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{otp_body}");
+        assert_eq!(
+            hdrs.get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        // Create + PATCH maintenance window -> audits window.updated.
+        let (st, _, win) = call(
+            &router,
+            "POST",
+            "/api/v1/windows",
+            &admin,
+            Some(json!({
+                "name": "Patching",
+                "kind": "monitor",
+                "targets": ["group:workstations"],
+                "schedule": WindowSchedule::ScheduledAt {
+                    start_at: Timestamp(now + 60),
+                },
+                "duration_minutes": 60
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{win}");
+        let win_id = win["window"]["id"].as_str().unwrap();
+        let (st, _, win_upd) = call(
+            &router,
+            "PATCH",
+            &format!("/api/v1/windows/{win_id}"),
+            &admin,
+            Some(json!({ "name": "Patching Updated" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{win_upd}");
+
+        // Create + PUT + DELETE updater -> audits updater.updated and updater.deleted.
+        let (st, _, upd) = call(
+            &router,
+            "POST",
+            "/api/v1/updaters",
+            &admin,
+            Some(json!({
+                "slug": "test-updater",
+                "display_name": "Test Updater",
+                "vendor_display": "Test Publisher",
+                "category": "runtime",
+                "version": "1.0",
+                "enabled": true,
+                "signer_anchor": "sha256:1234"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{upd}");
+        let upd_id = upd["id"].as_str().unwrap();
+        let (st, _, _) = call(
+            &router,
+            "PUT",
+            &format!("/api/v1/updaters/{upd_id}"),
+            &admin,
+            Some(json!({
+                "slug": "test-updater",
+                "display_name": "Test Updater v2",
+                "vendor_display": "Test Publisher",
+                "category": "runtime",
+                "version": "2.0",
+                "enabled": true,
+                "signer_anchor": "sha256:1234"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call(
+            &router,
+            "DELETE",
+            &format!("/api/v1/updaters/{upd_id}"),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Create + PUT + DELETE message template -> audits message.updated and message.deleted.
+        let mut tpl = MessageTemplate::builtin_default(MessageType::Block);
+        tpl.name = "Custom Block".to_owned();
+        let (st, _, msg) = call(
+            &router,
+            "POST",
+            "/api/v1/messages",
+            &admin,
+            Some(serde_json::to_value(&tpl).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{msg}");
+        let msg_id = msg["record"]["template"]["id"].as_str().unwrap();
+        tpl.name = "Custom Block v2".to_owned();
+        let (st, _, _) = call(
+            &router,
+            "PUT",
+            &format!("/api/v1/messages/{msg_id}"),
+            &admin,
+            Some(serde_json::to_value(&tpl).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call(
+            &router,
+            "DELETE",
+            &format!("/api/v1/messages/{msg_id}"),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let actions: Vec<String> = state
+            .audit
+            .all_for_tenant(&state.root_tenant_id.to_string())
+            .into_iter()
+            .map(|e| e.action)
+            .collect();
+        for expected in [
+            "window.updated",
+            "updater.updated",
+            "updater.deleted",
+            "message.updated",
+            "message.deleted",
+        ] {
+            assert!(
+                actions.iter().any(|a| a == expected),
+                "missing audit action {expected} in {actions:?}"
+            );
+        }
+    }
 }

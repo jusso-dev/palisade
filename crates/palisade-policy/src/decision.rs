@@ -311,6 +311,8 @@ pub struct Decision {
     trace_id: TraceId,
     #[serde(skip)]
     withheld: Option<Box<Directives>>,
+    #[serde(skip)]
+    mandatory_overridden: RuleRefs,
 }
 
 impl Decision {
@@ -338,6 +340,7 @@ impl Decision {
             unknown: None,
             trace_id,
             withheld: None,
+            mandatory_overridden: RuleRefs::new(),
         }
     }
 
@@ -444,6 +447,13 @@ impl Decision {
         &self.overridden
     }
 
+    /// Additional matching mandatory blocklist rules that lost to
+    /// [`matched_rule`](Self::matched_rule), sorted by rule ID (#125).
+    #[must_use]
+    pub(crate) fn mandatory_overridden(&self) -> &[RuleRef] {
+        &self.mandatory_overridden
+    }
+
     /// Matching `audit` rules, sorted by rule ID.
     #[must_use]
     pub fn annotations(&self) -> &[RuleRef] {
@@ -516,6 +526,12 @@ impl Decision {
         self.overridden = overridden;
         self.annotations = annotations;
         self.directives.trust_sources = trust_sources;
+        self
+    }
+
+    pub(crate) fn with_mandatory_overridden(mut self, mut mandatory: RuleRefs) -> Self {
+        mandatory.sort_by_key(|r| r.rule_id);
+        self.mandatory_overridden = mandatory;
         self
     }
 

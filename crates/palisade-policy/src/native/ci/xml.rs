@@ -30,6 +30,8 @@ use crate::native::{hex_decode, hex_encode_upper};
 pub const MAX_XML_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum XML nesting depth accepted by [`parse_xml`].
 pub const MAX_XML_DEPTH: usize = 32;
+/// Maximum number of `<AppSettings>` entries accepted by [`parse_xml`].
+const MAX_XML_APP_SETTINGS: usize = 250_000;
 
 /// Character encoding for [`emit_xml`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -198,6 +200,12 @@ pub fn validate_xml_ir(policy: &CiPolicy) -> Vec<XmlValidationIssue> {
             issues.push(XmlValidationIssue::error(
                 "duplicate_id",
                 format!("duplicate Macro ID `{}`", m.id),
+            ));
+        }
+        if m.value.contains("$(") {
+            issues.push(XmlValidationIssue::error(
+                "nested_macro",
+                format!("Macro `{}` value must not reference other macros", m.id),
             ));
         }
     }
@@ -1116,6 +1124,7 @@ pub fn parse_xml(input: &[u8]) -> Result<CiPolicy, XmlError> {
     let mut cur_setting: Option<(String, String, String)> = None;
     let mut cur_app_manifest: Option<String> = None;
     let mut cur_app_setting: Option<AppSetting> = None;
+    let mut app_setting_bytes: usize = 0;
 
     let mut buf = Vec::new();
     loop {
@@ -1161,6 +1170,7 @@ pub fn parse_xml(input: &[u8]) -> Result<CiPolicy, XmlError> {
                         &mut cur_setting,
                         &mut cur_app_manifest,
                         &mut cur_app_setting,
+                        &mut app_setting_bytes,
                         false,
                     )?;
                 }
@@ -1186,6 +1196,7 @@ pub fn parse_xml(input: &[u8]) -> Result<CiPolicy, XmlError> {
                     &mut cur_setting,
                     &mut cur_app_manifest,
                     &mut cur_app_setting,
+                    &mut app_setting_bytes,
                     true,
                 )?;
             }
@@ -1308,6 +1319,10 @@ pub fn parse_xml(input: &[u8]) -> Result<CiPolicy, XmlError> {
                     }
                     ("Setting", "Value") if cur_app_setting.is_some() => {
                         if let Some(app_s) = cur_app_setting.as_mut() {
+                            app_setting_bytes = app_setting_bytes
+                                .checked_add(txt.len())
+                                .filter(|&n| n <= MAX_XML_BYTES)
+                                .ok_or(XmlError::LimitExceeded("AppSettings"))?;
                             app_s.values.push(txt);
                         }
                     }
@@ -1419,6 +1434,7 @@ fn handle_open_element(
     cur_setting: &mut Option<(String, String, String)>,
     cur_app_manifest: &mut Option<String>,
     cur_app_setting: &mut Option<AppSetting>,
+    app_setting_bytes: &mut usize,
     is_empty: bool,
 ) -> Result<(), XmlError> {
     let parent = stack.last().map(String::as_str).unwrap_or("");
@@ -1699,10 +1715,19 @@ fn handle_open_element(
             }
         }
         ("App", "Setting") => {
-            if let Some(manifest) = cur_app_manifest.clone() {
+            if let Some(manifest) = cur_app_manifest.as_ref() {
+                if policy.app_settings.len() >= MAX_XML_APP_SETTINGS {
+                    return Err(XmlError::LimitExceeded("AppSettings"));
+                }
+                let setting_name = req_attr(attrs, "Name", "App/Setting")?;
+                *app_setting_bytes = app_setting_bytes
+                    .checked_add(manifest.len())
+                    .and_then(|n| n.checked_add(setting_name.len()))
+                    .filter(|&n| n <= MAX_XML_BYTES)
+                    .ok_or(XmlError::LimitExceeded("AppSettings"))?;
                 let app_s = AppSetting {
-                    app_manifest: manifest,
-                    name: req_attr(attrs, "Name", "App/Setting")?,
+                    app_manifest: manifest.clone(),
+                    name: setting_name,
                     values: Vec::new(),
                 };
                 if is_empty {
@@ -1713,13 +1738,25 @@ fn handle_open_element(
             }
         }
         ("AppSettings", "AppSetting") => {
+            if policy.app_settings.len() >= MAX_XML_APP_SETTINGS {
+                return Err(XmlError::LimitExceeded("AppSettings"));
+            }
+            let manifest = req_attr(attrs, "AppManifest", "AppSetting")?;
+            let setting_name = req_attr(attrs, "Name", "AppSetting")?;
+            let val_len = attrs.get("Value").map_or(0, String::len);
+            *app_setting_bytes = app_setting_bytes
+                .checked_add(manifest.len())
+                .and_then(|n| n.checked_add(setting_name.len()))
+                .and_then(|n| n.checked_add(val_len))
+                .filter(|&n| n <= MAX_XML_BYTES)
+                .ok_or(XmlError::LimitExceeded("AppSettings"))?;
             let mut values = Vec::new();
             if let Some(v) = attrs.get("Value") {
                 values.push(v.clone());
             }
             policy.app_settings.push(AppSetting {
-                app_manifest: req_attr(attrs, "AppManifest", "AppSetting")?,
-                name: req_attr(attrs, "Name", "AppSetting")?,
+                app_manifest: manifest,
+                name: setting_name,
                 values,
             });
         }
@@ -2784,5 +2821,65 @@ mod tests {
             prop_assert_eq!(parsed.policy_id, p.policy_id);
             prop_assert_eq!(parsed.base_policy_id, p.base_policy_id);
         }
+    }
+
+    #[test]
+    fn parse_xml_rejects_app_settings_manifest_amplification() {
+        // 1 MiB Manifest attribute repeated across 40 <Setting/> children would
+        // allocate 40 MiB (> MAX_XML_BYTES = 32 MiB) from a ~1 MiB XML file.
+        let manifest = "M".repeat(1024 * 1024);
+        let mut xml = format!(
+            "<SiPolicy xmlns=\"{SIPOLICY_XML_NS}\"><VersionEx>1.0.0.0</VersionEx>\
+             <PolicyID>{{11111111-1111-1111-1111-111111111111}}</PolicyID>\
+             <BasePolicyID>{{11111111-1111-1111-1111-111111111111}}</BasePolicyID>\
+             <PlatformID>{{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}}</PlatformID>\
+             <AppSettings><App Manifest=\"{manifest}\">"
+        );
+        for i in 0..40 {
+            xml.push_str(&format!("<Setting Name=\"s{i}\"/>"));
+        }
+        xml.push_str("</App></AppSettings></SiPolicy>");
+        assert!(xml.len() < 2 * 1024 * 1024);
+        assert_eq!(
+            parse_xml(xml.as_bytes()),
+            Err(XmlError::LimitExceeded("AppSettings"))
+        );
+    }
+
+    #[test]
+    fn validate_xml_ir_rejects_nested_macro_references() {
+        let mut p = sample_policy("nested-macro");
+        p.macros.push(Macro {
+            id: "A".to_owned(),
+            value: "$(B)$(B)".to_owned(),
+        });
+        let issues = validate_xml_ir(&p);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.severity == ValidationSeverity::Error && i.code == "nested_macro"),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn parse_xml_parses_flat_app_setting_elements() {
+        let xml = format!(
+            "<SiPolicy xmlns=\"{SIPOLICY_XML_NS}\"><VersionEx>1.0.0.0</VersionEx>\
+             <PolicyID>{{11111111-1111-1111-1111-111111111111}}</PolicyID>\
+             <BasePolicyID>{{11111111-1111-1111-1111-111111111111}}</BasePolicyID>\
+             <PlatformID>{{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}}</PlatformID>\
+             <AppSettings>\
+               <AppSetting AppManifest=\"Contoso.App\" Name=\"Mode\" Value=\"Strict\"/>\
+               <AppSetting AppManifest=\"Contoso.App\" Name=\"Flag\"/>\
+             </AppSettings></SiPolicy>"
+        );
+        let parsed = parse_xml(xml.as_bytes()).unwrap();
+        assert_eq!(parsed.app_settings.len(), 2);
+        assert_eq!(parsed.app_settings[0].app_manifest, "Contoso.App");
+        assert_eq!(parsed.app_settings[0].name, "Mode");
+        assert_eq!(parsed.app_settings[0].values, vec!["Strict"]);
+        assert_eq!(parsed.app_settings[1].name, "Flag");
+        assert!(parsed.app_settings[1].values.is_empty());
     }
 }

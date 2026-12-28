@@ -169,10 +169,16 @@ pub mod access {
     pub const PROCESS_VM_WRITE: u32 = 0x0020;
     /// `PROCESS_DUP_HANDLE`.
     pub const PROCESS_DUP_HANDLE: u32 = 0x0040;
+    /// `PROCESS_CREATE_PROCESS`.
+    pub const PROCESS_CREATE_PROCESS: u32 = 0x0080;
+    /// `PROCESS_SET_QUOTA`.
+    pub const PROCESS_SET_QUOTA: u32 = 0x0100;
     /// `PROCESS_SET_INFORMATION`.
     pub const PROCESS_SET_INFORMATION: u32 = 0x0200;
     /// `PROCESS_QUERY_LIMITED_INFORMATION`.
     pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    /// `PROCESS_SET_LIMITED_INFORMATION`.
+    pub const PROCESS_SET_LIMITED_INFORMATION: u32 = 0x2000;
     /// `PROCESS_SUSPEND_RESUME`.
     pub const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
     /// `THREAD_TERMINATE`.
@@ -181,19 +187,47 @@ pub mod access {
     pub const THREAD_SUSPEND_RESUME: u32 = 0x0002;
     /// `THREAD_SET_CONTEXT`.
     pub const THREAD_SET_CONTEXT: u32 = 0x0010;
+    /// `THREAD_SET_INFORMATION`.
+    pub const THREAD_SET_INFORMATION: u32 = 0x0020;
+    /// `THREAD_SET_THREAD_TOKEN`.
+    pub const THREAD_SET_THREAD_TOKEN: u32 = 0x0080;
+    /// `THREAD_IMPERSONATE`.
+    pub const THREAD_IMPERSONATE: u32 = 0x0100;
+    /// `THREAD_DIRECT_IMPERSONATION`.
+    pub const THREAD_DIRECT_IMPERSONATION: u32 = 0x0200;
+    /// `THREAD_SET_LIMITED_INFORMATION`.
+    pub const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
+    /// Standard `WRITE_DAC` right.
+    pub const WRITE_DAC: u32 = 0x0004_0000;
+    /// Standard `WRITE_OWNER` right.
+    pub const WRITE_OWNER: u32 = 0x0008_0000;
 
     /// Rights stripped from handles to a protected process by an untrusted caller.
     pub const PROTECTED_PROCESS_STRIP_MASK: u32 = PROCESS_TERMINATE
+        | PROCESS_VM_READ
         | PROCESS_VM_WRITE
         | PROCESS_VM_OPERATION
         | PROCESS_CREATE_THREAD
+        | PROCESS_CREATE_PROCESS
+        | PROCESS_SET_QUOTA
         | PROCESS_SUSPEND_RESUME
         | PROCESS_DUP_HANDLE
-        | PROCESS_SET_INFORMATION;
+        | PROCESS_SET_INFORMATION
+        | PROCESS_SET_LIMITED_INFORMATION
+        | WRITE_DAC
+        | WRITE_OWNER;
 
     /// Rights stripped from handles to a protected process's threads by an untrusted caller.
-    pub const PROTECTED_THREAD_STRIP_MASK: u32 =
-        THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_TERMINATE;
+    pub const PROTECTED_THREAD_STRIP_MASK: u32 = THREAD_SET_CONTEXT
+        | THREAD_SUSPEND_RESUME
+        | THREAD_TERMINATE
+        | THREAD_SET_INFORMATION
+        | THREAD_SET_THREAD_TOKEN
+        | THREAD_IMPERSONATE
+        | THREAD_DIRECT_IMPERSONATION
+        | THREAD_SET_LIMITED_INFORMATION
+        | WRITE_DAC
+        | WRITE_OWNER;
 }
 
 /// Extracts `(major, minor)` from a packed [`ABI_VERSION`] value.

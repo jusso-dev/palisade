@@ -36,6 +36,8 @@ pub const MAX_CIP_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SECTION_ITEMS: usize = 250_000;
 /// Maximum byte length of a single string or blob in `.cip` (4 MiB).
 pub const MAX_FIELD_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum cumulative decoded string bytes across `AppSettings` in `.cip` (64 MiB).
+pub const MAX_APP_SETTINGS_BYTES: usize = 64 * 1024 * 1024;
 
 /// Windows FILETIME epoch offset relative to Unix epoch (1601-01-01 to 1970-01-01),
 /// in 100-nanosecond ticks.
@@ -449,7 +451,7 @@ pub fn compile_cip_with_version(
         w.write_u32(3);
         for fr in &file_rules {
             w.write_version_ex(fr.maximum_file_version.unwrap_or(VersionEx::ZERO));
-            let expanded_ids = expand_app_ids(fr.app_ids.as_deref(), &macros_map);
+            let expanded_ids = expand_app_ids(fr.app_ids.as_deref(), &macros_map)?;
             w.write_u32(to_u32_len(expanded_ids.len())?);
             for app_id in expanded_ids {
                 w.write_string_utf16_padded(&app_id)?;
@@ -947,15 +949,31 @@ fn decompile_with_fingerprint(bytes: &[u8]) -> Result<(CiPolicy, PolicyFingerpri
             });
         }
         let region_count = r.read_count("AppSettingRegions")?;
+        let mut total_app_settings = 0_usize;
+        let mut total_app_setting_bytes = 0_usize;
         for _ in 0..region_count {
             let manifest = r.read_string_utf16_padded()?;
             let s_count = r.read_count("AppSettings")?;
             for _ in 0..s_count {
+                total_app_settings = total_app_settings
+                    .checked_add(1)
+                    .filter(|&n| n <= MAX_SECTION_ITEMS)
+                    .ok_or(BinaryError::LimitExceeded("AppSettings"))?;
                 let name = r.read_string_utf16_padded()?;
                 let v_count = r.read_count("AppSettingValues")?;
+                total_app_setting_bytes = total_app_setting_bytes
+                    .checked_add(manifest.len())
+                    .and_then(|n| n.checked_add(name.len()))
+                    .filter(|&n| n <= MAX_APP_SETTINGS_BYTES)
+                    .ok_or(BinaryError::LimitExceeded("AppSettings"))?;
                 let mut values = Vec::with_capacity(v_count.min(64));
                 for _ in 0..v_count {
-                    values.push(r.read_string_utf16_padded()?);
+                    let val = r.read_string_utf16_padded()?;
+                    total_app_setting_bytes = total_app_setting_bytes
+                        .checked_add(val.len())
+                        .filter(|&n| n <= MAX_APP_SETTINGS_BYTES)
+                        .ok_or(BinaryError::LimitExceeded("AppSettings"))?;
+                    values.push(val);
                 }
                 app_settings.push(AppSetting {
                     app_manifest: manifest.clone(),
@@ -1425,19 +1443,68 @@ fn read_signer_set_bin(
     })
 }
 
-fn expand_app_ids(app_ids: Option<&str>, macros: &BTreeMap<&str, &str>) -> Vec<String> {
+/// Expands `$(MacroId)` references in a single left-to-right pass and caps
+/// each expanded AppID at [`MAX_FIELD_BYTES`].
+///
+/// A macro whose value refers to another macro is an error: expanding it again
+/// allows exponential growth, and leaving it would write an AppID that matches
+/// nothing into a policy that looks valid.
+fn expand_app_ids(
+    app_ids: Option<&str>,
+    macros: &BTreeMap<&str, &str>,
+) -> Result<Vec<String>, BinaryError> {
     let Some(raw) = app_ids else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let mut expanded = part.to_owned();
-        for (k, v) in macros {
-            expanded = expanded.replace(&format!("$({k})"), v);
+        let mut expanded = String::with_capacity(part.len().min(4096));
+        let mut rest = part;
+        while let Some(open) = rest.find("$(") {
+            let prefix = &rest[..open];
+            if expanded.len().saturating_add(prefix.len()) > MAX_FIELD_BYTES {
+                return Err(BinaryError::LimitExceeded("AppIDs"));
+            }
+            expanded.push_str(prefix);
+            let after_open = &rest[open + 2..];
+            if let Some(close) = after_open.find(')') {
+                let key = &after_open[..close];
+                if let Some(&val) = macros.get(key) {
+                    if val.contains("$(") {
+                        return Err(BinaryError::InvalidValue(format!(
+                            "macro `{key}` refers to another macro"
+                        )));
+                    }
+                    if expanded.len().saturating_add(val.len()) > MAX_FIELD_BYTES {
+                        return Err(BinaryError::LimitExceeded("AppIDs"));
+                    }
+                    expanded.push_str(val);
+                } else {
+                    let literal = &rest[open..open + 2 + close + 1];
+                    if expanded.len().saturating_add(literal.len()) > MAX_FIELD_BYTES {
+                        return Err(BinaryError::LimitExceeded("AppIDs"));
+                    }
+                    expanded.push_str(literal);
+                }
+                rest = &after_open[close + 1..];
+            } else {
+                if expanded.len().saturating_add(rest[open..].len()) > MAX_FIELD_BYTES {
+                    return Err(BinaryError::LimitExceeded("AppIDs"));
+                }
+                expanded.push_str(&rest[open..]);
+                rest = "";
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            if expanded.len().saturating_add(rest.len()) > MAX_FIELD_BYTES {
+                return Err(BinaryError::LimitExceeded("AppIDs"));
+            }
+            expanded.push_str(rest);
         }
         out.push(expanded);
     }
-    out
+    Ok(out)
 }
 
 fn parse_rfc3339_to_filetime(s: &str) -> Option<u64> {
@@ -2054,5 +2121,94 @@ mod tests {
         fn proptest_decompile_arbitrary_bytes_never_panics(data in proptest::collection::vec(any::<u8>(), 0..512)) {
             let _ = decompile_cip(&data);
         }
+    }
+
+    #[test]
+    fn cip_v8_app_settings_manifest_amplification_is_bounded() {
+        // Start from a valid V8 policy, strip its empty V8 body, and append a
+        // single 1 MiB manifest followed by 100 empty settings (~100 MiB if
+        // cloned unconditionally, exceeding MAX_APP_SETTINGS_BYTES = 64 MiB).
+        let mut p = rich_policy("v8-bomb");
+        p.app_settings.clear();
+        let mut bytes = compile_cip_with_version(&p, FormatVersion::V8).unwrap();
+        // Truncate trailing V8 section (tag 8 + region_count 0 + terminator tag 9 = 12 bytes).
+        assert_eq!(
+            &bytes[bytes.len() - 12..],
+            &[8, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0],
+            "expected empty V8 section at end"
+        );
+        bytes.truncate(bytes.len() - 12);
+        // Tag 8, 1 region, 1 MiB UTF-16 manifest ("A" * 1_048_576 = 2 MiB UTF-16LE), 100 settings.
+        let manifest_chars = 1024 * 1024_usize;
+        bytes.extend_from_slice(&8_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u32.to_le_bytes()); // region_count = 1
+        let byte_len = u32::try_from(manifest_chars * 2).unwrap();
+        bytes.extend_from_slice(&byte_len.to_le_bytes());
+        for _ in 0..manifest_chars {
+            bytes.extend_from_slice(&(u16::from(b'A')).to_le_bytes());
+        }
+        bytes.extend_from_slice(&0_u32.to_le_bytes()); // NUL + padding
+        bytes.extend_from_slice(&100_u32.to_le_bytes()); // 100 settings
+        for _ in 0..100 {
+            bytes.extend_from_slice(&0_u32.to_le_bytes()); // empty name
+            bytes.extend_from_slice(&0_u32.to_le_bytes()); // terminator
+            bytes.extend_from_slice(&0_u32.to_le_bytes()); // 0 values
+        }
+        bytes.extend_from_slice(&9_u32.to_le_bytes()); // V8 terminator tag
+        assert_eq!(
+            decompile_cip(&bytes),
+            Err(BinaryError::LimitExceeded("AppSettings"))
+        );
+    }
+
+    #[test]
+    fn expand_app_ids_rejects_nested_macros_and_oversized_values() {
+        let mut macros = BTreeMap::new();
+        macros.insert("A", "$(B)$(B)");
+        macros.insert("B", "$(C)$(C)");
+        macros.insert("C", "$(D)$(D)");
+        macros.insert("D", "XXXX");
+        assert_eq!(
+            expand_app_ids(Some("$(A)"), &macros),
+            Err(BinaryError::InvalidValue(
+                "macro `A` refers to another macro".to_owned()
+            ))
+        );
+        // One level expands, next to literal text and an undefined macro.
+        assert_eq!(
+            expand_app_ids(Some("x$(D)y, $(NOPE)z, $(open"), &macros).unwrap(),
+            vec!["xXXXXy", "$(NOPE)z", "$(open"]
+        );
+
+        // An oversized single-pass expansion is also rejected cleanly.
+        let huge = "X".repeat(MAX_FIELD_BYTES / 2 + 10);
+        let mut big = BTreeMap::new();
+        big.insert("H", huge.as_str());
+        assert_eq!(
+            expand_app_ids(Some("$(H)$(H)"), &big),
+            Err(BinaryError::LimitExceeded("AppIDs"))
+        );
+
+        // Oversized prefix, undefined macro literal, unclosed macro, and trailing text.
+        let over_prefix = format!("{}$(D)", "P".repeat(MAX_FIELD_BYTES + 1));
+        assert_eq!(
+            expand_app_ids(Some(&over_prefix), &macros),
+            Err(BinaryError::LimitExceeded("AppIDs"))
+        );
+        let over_unknown = format!("$({})", "U".repeat(MAX_FIELD_BYTES));
+        assert_eq!(
+            expand_app_ids(Some(&over_unknown), &macros),
+            Err(BinaryError::LimitExceeded("AppIDs"))
+        );
+        let over_unclosed = format!("$({}", "O".repeat(MAX_FIELD_BYTES));
+        assert_eq!(
+            expand_app_ids(Some(&over_unclosed), &macros),
+            Err(BinaryError::LimitExceeded("AppIDs"))
+        );
+        let over_tail = format!("$(D){}", "Z".repeat(MAX_FIELD_BYTES));
+        assert_eq!(
+            expand_app_ids(Some(&over_tail), &macros),
+            Err(BinaryError::LimitExceeded("AppIDs"))
+        );
     }
 }

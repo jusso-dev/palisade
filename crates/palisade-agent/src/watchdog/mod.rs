@@ -18,11 +18,13 @@
 pub mod windows;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use palisade_proto::events::Timestamp;
 
 use crate::health;
+use crate::tamper::State;
+use crate::tamper::state::{OpenSession, Redeemed};
 
 /// The watchdog service name registered with the Windows SCM (owner decision
 /// on #56 and #220).
@@ -329,6 +331,79 @@ impl WatchdogEngine {
     }
 }
 
+/// A stop or uninstall session the watchdog has seen open.
+///
+/// The agent closes its session in `tamper.state` as it stops, so a closed
+/// session alone does not mean that the stop was not allowed. This remembers
+/// the session until it ends, so that the watchdog leaves the agent stopped.
+#[derive(Clone, Copy, Debug)]
+pub struct CachedUnlock {
+    token: Redeemed,
+    /// Whether the state listed the token as redeemed. Local codes and
+    /// reusable tokens are not listed.
+    listed: bool,
+    /// The highest floor seen in the state. It never falls in one file.
+    floor: i64,
+    /// When the session ends on the watchdog's monotonic clock.
+    deadline: Instant,
+}
+
+impl CachedUnlock {
+    /// Remembers `open`, found in `state`, until `deadline`.
+    #[must_use]
+    pub fn new(open: &OpenSession, state: &State, deadline: Instant) -> Self {
+        Self {
+            token: open.token,
+            listed: state.was_redeemed(&open.token.nonce),
+            floor: state.floor,
+            deadline,
+        }
+    }
+
+    /// Whether the session still authorises a stop. Once it does not, drop it.
+    ///
+    /// - `state`: the state as it is now, or `None` if it cannot be read.
+    /// - `agent`: the agent's service state, queried **after** `state` was
+    ///   read, or `None` if the query failed. The agent reports itself
+    ///   stopping before it closes the session, so in this order a session
+    ///   closed by a stop is never seen with a running agent.
+    /// - `now_micros`, `now`: the wall and monotonic clocks.
+    #[must_use]
+    pub fn still_authorises(
+        &mut self,
+        state: Option<&State>,
+        agent: Option<PeerState>,
+        now_micros: i64,
+        now: Instant,
+    ) -> bool {
+        let Some(state) = state else {
+            return false;
+        };
+        if now >= self.deadline
+            || now_micros.max(state.floor) >= self.token.expires
+            // A lower floor is an older or recreated file, which may have
+            // lost a revocation.
+            || state.floor < self.floor
+            || state.was_revoked(&self.token.nonce)
+        {
+            return false;
+        }
+        self.floor = state.floor;
+        if let Some(open) = state.session {
+            return open.token == self.token;
+        }
+        // Under a running agent the session ended for another reason (it
+        // expired, was revoked, or the machine resumed from sleep).
+        let agent_down = matches!(
+            agent,
+            Some(PeerState::Stopping | PeerState::Stopped | PeerState::NotInstalled)
+        );
+        // A missing file reads as an empty state: no floor and no tokens.
+        let same_file = state.floor > 0 && (!self.listed || state.was_redeemed(&self.token.nonce));
+        agent_down && same_file
+    }
+}
+
 /// Checks whether the agent's persisted health snapshot in `data_dir` was
 /// written within [`HEALTH_STALE_AFTER`] of `now`.
 ///
@@ -397,6 +472,144 @@ mod tests {
             self.starts.lock().unwrap().push(service_name.to_owned());
             self.start_result.lock().unwrap().clone()
         }
+    }
+
+    const FLOOR: i64 = 1_000;
+    const EXPIRES: i64 = 9_000;
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    /// A state with an open session, and the watchdog's record of it.
+    fn unlocked(now: Instant) -> (State, CachedUnlock) {
+        let open = OpenSession {
+            token: Redeemed {
+                nonce: [7; 16],
+                expires: EXPIRES,
+            },
+            ops: 1,
+            max_micros: 8_000,
+        };
+        let mut state = State {
+            floor: FLOOR,
+            ..State::default()
+        };
+        state.redeem(open).unwrap();
+        let cached = CachedUnlock::new(&open, &state, now + WINDOW);
+        (state, cached)
+    }
+
+    #[test]
+    fn an_authorised_stop_stays_authorised_after_the_agent_closes_its_session() {
+        let now = Instant::now();
+        let (mut state, mut cached) = unlocked(now);
+        assert!(cached.still_authorises(Some(&state), Some(PeerState::Running), FLOOR, now));
+
+        // The agent closes the session and raises the floor as it stops.
+        state.session = None;
+        state.floor += 500;
+        for agent in [
+            PeerState::Stopping,
+            PeerState::Stopped,
+            PeerState::NotInstalled,
+        ] {
+            assert!(
+                cached.still_authorises(Some(&state), Some(agent), FLOOR, now),
+                "{agent:?}"
+            );
+        }
+        let ctl = FakeController::new(PeerState::Stopped);
+        let mut engine = WatchdogEngine::new(AGENT_SERVICE_NAME);
+        let mut poll = |state: &State, wall, mono| {
+            let allowed =
+                cached.still_authorises(Some(state), Some(PeerState::Stopped), wall, mono);
+            engine.tick(&ctl, allowed, None)
+        };
+        assert_eq!(
+            poll(&state, EXPIRES - 1, now + WINDOW - Duration::from_nanos(1)),
+            WatchdogAction::StoppedAuthorized
+        );
+
+        // Only until it ends, by either clock or by the floor.
+        let restarted = |total_restarts| WatchdogAction::Restarted {
+            attempt: 1,
+            total_restarts,
+        };
+        assert_eq!(poll(&state, FLOOR, now + WINDOW), restarted(1));
+        assert_eq!(poll(&state, EXPIRES, now), restarted(2));
+        state.floor = EXPIRES;
+        assert_eq!(poll(&state, FLOOR, now), restarted(3));
+    }
+
+    #[test]
+    fn a_closed_session_authorises_nothing_when_its_end_is_not_a_stop() {
+        let now = Instant::now();
+        let (open, cached) = unlocked(now);
+        let holds = |state: Option<&State>, agent| {
+            let mut cached = cached;
+            cached.still_authorises(state, agent, FLOOR, now)
+        };
+        let stopped = Some(PeerState::Stopped);
+        let mut closed = open.clone();
+        closed.session = None;
+        assert!(holds(Some(&closed), stopped));
+
+        // The agent is up, or its state is unknown.
+        for agent in [Some(PeerState::Running), Some(PeerState::Starting), None] {
+            assert!(!holds(Some(&closed), agent), "{agent:?}");
+        }
+
+        // Revoked, whether or not the session is still there.
+        for mut state in [open.clone(), closed.clone()] {
+            state.revoke_nonce([7; 16], EXPIRES).unwrap();
+            assert!(!holds(Some(&state), stopped));
+        }
+
+        // Replaced by another session.
+        let mut replaced = open.clone();
+        if let Some(session) = &mut replaced.session {
+            session.token.nonce = [8; 16];
+        }
+        assert!(!holds(Some(&replaced), stopped));
+    }
+
+    #[test]
+    fn a_lost_or_older_state_file_ends_the_authorisation() {
+        let now = Instant::now();
+        let (mut state, cached) = unlocked(now);
+        state.session = None;
+        let holds = |mut cached: CachedUnlock, state: Option<&State>| {
+            cached.still_authorises(state, Some(PeerState::Stopped), FLOOR, now)
+        };
+        assert!(holds(cached, Some(&state)));
+
+        // Truncated at any length: it does not decode, so it is not read.
+        let bytes = state.encode();
+        for len in 0..bytes.len() {
+            let read = State::decode(&bytes[..len]).ok();
+            assert!(!holds(cached, read.as_ref()), "{len} bytes");
+        }
+
+        // Deleted: reads as the default, even if no floor was ever seen.
+        let no_floor = CachedUnlock { floor: 0, ..cached };
+        assert!(!holds(cached, Some(&State::default())));
+        let unlisted = CachedUnlock {
+            listed: false,
+            ..no_floor
+        };
+        assert!(!holds(unlisted, Some(&State::default())));
+
+        // Deleted, then written again by an agent that has counted the time.
+        let recreated = State {
+            floor: FLOOR + 1,
+            ..State::default()
+        };
+        assert!(!holds(cached, Some(&recreated)));
+
+        // Put back from a copy older than the last one read.
+        let mut later = state.clone();
+        later.floor += 1;
+        let mut seen = cached;
+        assert!(seen.still_authorises(Some(&later), Some(PeerState::Stopped), FLOOR, now));
+        assert!(!holds(seen, Some(&state)));
     }
 
     #[test]

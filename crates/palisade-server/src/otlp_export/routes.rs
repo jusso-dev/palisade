@@ -57,6 +57,12 @@ fn export_error_response(err: &OtlpExportError) -> Response {
             "Validation failed",
             e.to_string(),
         ),
+        OtlpExportError::InvalidEndpoint(msg) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            msg.clone(),
+        ),
         OtlpExportError::NotConfigured => problem_resp(
             StatusCode::NOT_FOUND,
             "not-found",
@@ -68,6 +74,12 @@ fn export_error_response(err: &OtlpExportError) -> Response {
             "conflict",
             "Conflict",
             "OTLP exporter is configured for agent_direct mode only",
+        ),
+        OtlpExportError::FlushInProgress => problem_resp(
+            StatusCode::CONFLICT,
+            "conflict",
+            "Conflict",
+            "an OTLP flush is already in progress for this tenant",
         ),
         OtlpExportError::Encode(msg) => problem_resp(
             StatusCode::INTERNAL_SERVER_ERROR,

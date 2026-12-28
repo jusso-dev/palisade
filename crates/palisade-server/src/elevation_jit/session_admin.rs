@@ -47,6 +47,9 @@ pub const MAX_EPHEMERAL_DURATION_SECS: u64 = 24 * 3_600;
 pub const DEFAULT_EPHEMERAL_DURATION_SECS: u64 = 3_600;
 /// Account name prefix matching `palisade-agent::privilege::EPHEMERAL_ACCOUNT_PREFIX`.
 pub const EPHEMERAL_ACCOUNT_PREFIX: &str = "palisade-elev-";
+/// Maximum number of compatibility-mode audit events retained per tenant in
+/// persisted state.
+pub const MAX_COMPAT_EVENTS_HISTORY: usize = 10_000;
 
 /// Per-tenant opt-in policy for Compatibility Mode A (session-wide temporary
 /// admin). Off by default (`enabled: false`).
@@ -407,6 +410,8 @@ pub enum CompatError {
     ExtensionLimitReached,
     /// User self-end is disabled on this session-admin grant.
     SelfEndNotAllowed,
+    /// Requester attempted to approve their own pending session-admin grant.
+    SelfApprovalNotAllowed,
     /// Ephemeral admin accounts are limited to per-file targets only.
     PerFileTargetRequired,
 }
@@ -431,6 +436,9 @@ impl fmt::Display for CompatError {
                     f,
                     "user self-end is not enabled for this session-admin grant"
                 )
+            }
+            Self::SelfApprovalNotAllowed => {
+                write!(f, "requesters cannot approve their own session-admin grant")
             }
             Self::PerFileTargetRequired => {
                 write!(
@@ -635,7 +643,10 @@ impl SessionAdminStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CompatError::NotFound`] or [`CompatError::InvalidState`].
+    /// Returns [`CompatError::ModeDisabled`] if `session_admin.enabled` is
+    /// `false`, [`CompatError::SelfApprovalNotAllowed`] if `approver_id`
+    /// matches the requester, [`CompatError::NotFound`],
+    /// [`CompatError::InvalidRequest`], or [`CompatError::InvalidState`].
     pub fn approve_session_admin(
         &mut self,
         tenant_id: &str,
@@ -645,6 +656,15 @@ impl SessionAdminStore {
         now_secs: i64,
     ) -> Result<SessionAdminGrant, CompatError> {
         let policy = self.policies(tenant_id).session_admin;
+        if !policy.enabled {
+            return Err(CompatError::ModeDisabled("session_admin"));
+        }
+        let approver = approver_id.trim();
+        if approver.is_empty() {
+            return Err(CompatError::InvalidRequest(
+                "approver_id is required".to_owned(),
+            ));
+        }
         let Some(grant) = self
             .sessions
             .get_mut(id)
@@ -658,21 +678,23 @@ impl SessionAdminStore {
                 grant.status
             )));
         }
-        if let Some(dur) = override_duration_secs {
-            if dur < policy.min_duration_secs || dur > policy.max_duration_secs {
-                return Err(CompatError::InvalidRequest(format!(
-                    "duration_secs must be between {}s and {}s",
-                    policy.min_duration_secs, policy.max_duration_secs
-                )));
-            }
-            grant.duration_secs = dur;
+        if grant.requester_id.trim().eq_ignore_ascii_case(approver) {
+            return Err(CompatError::SelfApprovalNotAllowed);
         }
+        let effective_dur = override_duration_secs.unwrap_or(grant.duration_secs);
+        if effective_dur < policy.min_duration_secs || effective_dur > policy.max_duration_secs {
+            return Err(CompatError::InvalidRequest(format!(
+                "duration_secs must be between {}s and {}s",
+                policy.min_duration_secs, policy.max_duration_secs
+            )));
+        }
+        grant.duration_secs = effective_dur;
         let dur_i64 = i64::try_from(grant.duration_secs)
             .map_err(|_| CompatError::InvalidRequest("duration_secs overflow".to_owned()))?;
         grant.status = SessionAdminStatus::Active;
         grant.started_at = Some(now_secs);
         grant.expires_at = Some(now_secs.saturating_add(dur_i64));
-        grant.approver_id = Some(approver_id.to_owned());
+        grant.approver_id = Some(approver.to_owned());
         grant.e8_compliant = false;
         let out = grant.clone();
 
@@ -685,7 +707,7 @@ impl SessionAdminStore {
             ephemeral_account: None,
             e8_compliant: false,
             occurred_at: now_secs,
-            detail: format!("approved by {approver_id} for {}s", out.duration_secs),
+            detail: format!("approved by {approver} for {}s", out.duration_secs),
         });
         Ok(out)
     }
@@ -695,7 +717,8 @@ impl SessionAdminStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CompatError::ExtensionLimitReached`],
+    /// Returns [`CompatError::ModeDisabled`] if `session_admin.enabled` is
+    /// `false`, [`CompatError::ExtensionLimitReached`],
     /// [`CompatError::InvalidRequest`], or [`CompatError::InvalidState`].
     pub fn extend_session_admin(
         &mut self,
@@ -705,6 +728,9 @@ impl SessionAdminStore {
         additional_secs: u64,
         now_secs: i64,
     ) -> Result<SessionAdminGrant, CompatError> {
+        if !self.policies(tenant_id).session_admin.enabled {
+            return Err(CompatError::ModeDisabled("session_admin"));
+        }
         let Some(grant) = self
             .sessions
             .get_mut(id)
@@ -1107,6 +1133,23 @@ impl SessionAdminStore {
     fn push_event(&mut self, mut ev: CompatEvent) {
         // Hard-stamp non-compliance regardless of caller input.
         ev.e8_compliant = false;
+        let tenant_id = ev.tenant_id.clone();
         self.events.push(ev);
+        let tenant_count = self
+            .events
+            .iter()
+            .filter(|e| e.tenant_id == tenant_id)
+            .count();
+        if tenant_count > MAX_COMPAT_EVENTS_HISTORY {
+            let mut to_drop = tenant_count - MAX_COMPAT_EVENTS_HISTORY;
+            self.events.retain(|e| {
+                if e.tenant_id == tenant_id && to_drop > 0 {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 }

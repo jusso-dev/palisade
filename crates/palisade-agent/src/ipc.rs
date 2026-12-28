@@ -42,6 +42,356 @@ pub(crate) struct AdminAuditRecord {
     pub outcome: Outcome,
 }
 
+/// Maximum concurrent local IPC client handlers across all privilege tiers.
+#[cfg(any(windows, test))]
+pub(crate) const MAX_CONCURRENT_IPC: usize = 8;
+
+/// Maximum concurrent local IPC handlers that unprivileged `Interactive`
+/// callers may occupy simultaneously (leaving 6 slots reserved for `Admin`
+/// and `System` callers such as `pal agent unlock` and `palisade-updater`).
+#[cfg(any(windows, test))]
+pub(crate) const MAX_INTERACTIVE_IPC_SLOTS: usize = 2;
+
+/// Maximum combined `Interactive + Admin` concurrent handlers (leaving at
+/// least 2 slots strictly reserved for `System` callers).
+#[cfg(any(windows, test))]
+pub(crate) const MAX_NON_SYSTEM_IPC_SLOTS: usize = 6;
+
+/// Maximum time to wait for a client to consume the reply frame and close the
+/// pipe after the reply has been written.
+#[cfg(windows)]
+pub(crate) const IPC_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Maximum in-memory buffer size for IPC `Request::Identity` file inspection
+/// (16 MiB instead of the 512 MiB default, streaming larger files safely).
+pub(crate) const IPC_IDENTITY_MAX_IN_MEMORY: u64 = 16 * 1024 * 1024;
+
+/// Maximum concurrent blocking `Request::Identity` jobs executing at once.
+pub(crate) const MAX_CONCURRENT_IDENTITY_JOBS: usize = 2;
+
+static ACTIVE_IDENTITY_JOBS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct IdentityJobPermit;
+
+impl IdentityJobPermit {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut cur = ACTIVE_IDENTITY_JOBS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_IDENTITY_JOBS {
+                return None;
+            }
+            match ACTIVE_IDENTITY_JOBS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for IdentityJobPermit {
+    fn drop(&mut self) {
+        ACTIVE_IDENTITY_JOBS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct SlotCounts {
+    interactive: usize,
+    admin: usize,
+    system: usize,
+}
+
+#[cfg(any(windows, test))]
+impl SlotCounts {
+    const fn total(&self) -> usize {
+        self.interactive + self.admin + self.system
+    }
+}
+
+/// Tiered concurrent slot pool for local IPC connections.
+///
+/// Guarantees that unprivileged `Interactive` users cannot occupy all handler
+/// slots and starve elevated `Admin` (`pal agent unlock`) or `System`
+/// (`palisade-updater`) callers.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct IpcSlotPool(std::sync::Mutex<SlotCounts>);
+
+/// RAII lease releasing a slot from [`IpcSlotPool`] when dropped (including on
+/// handler timeout cancellation).
+#[cfg(any(windows, test))]
+pub(crate) struct IpcSlotGuard {
+    pool: std::sync::Arc<IpcSlotPool>,
+    tier: AccessTier,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for IpcSlotGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .pool
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.tier {
+            AccessTier::Interactive => counts.interactive = counts.interactive.saturating_sub(1),
+            AccessTier::Admin => counts.admin = counts.admin.saturating_sub(1),
+            AccessTier::System => counts.system = counts.system.saturating_sub(1),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl IpcSlotPool {
+    pub(crate) fn try_acquire(
+        self: &std::sync::Arc<Self>,
+        tier: AccessTier,
+    ) -> Option<IpcSlotGuard> {
+        let mut counts = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if counts.total() >= MAX_CONCURRENT_IPC {
+            return None;
+        }
+        match tier {
+            AccessTier::Interactive => {
+                if counts.interactive >= MAX_INTERACTIVE_IPC_SLOTS {
+                    return None;
+                }
+                counts.interactive += 1;
+            }
+            AccessTier::Admin => {
+                if counts.interactive + counts.admin >= MAX_NON_SYSTEM_IPC_SLOTS {
+                    return None;
+                }
+                counts.admin += 1;
+            }
+            AccessTier::System => {
+                counts.system += 1;
+            }
+        }
+        Some(IpcSlotGuard {
+            pool: std::sync::Arc::clone(self),
+            tier,
+        })
+    }
+}
+
+/// Per-SID rate limiter (two requests per 500 ms per SID) with separate tables
+/// for unprivileged `Interactive` callers vs privileged `Admin`/`System`
+/// callers so interactive floods cannot fill the table and lock out admins.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct IpcRateLimit {
+    interactive: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u8)>>,
+    privileged: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u8)>>,
+}
+
+#[cfg(any(windows, test))]
+impl IpcRateLimit {
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+    const MAX_TABLE_ENTRIES: usize = 128;
+    const MAX_REQUESTS_PER_WINDOW: u8 = 2;
+
+    pub(crate) fn admit(&self, tier: AccessTier, sid: &str) -> bool {
+        self.admit_at(tier, sid, std::time::Instant::now())
+    }
+
+    pub(crate) fn admit_at(&self, tier: AccessTier, sid: &str, now: std::time::Instant) -> bool {
+        let table = match tier {
+            AccessTier::Interactive => &self.interactive,
+            AccessTier::Admin | AccessTier::System => &self.privileged,
+        };
+        let Ok(mut entries) = table.lock() else {
+            return false;
+        };
+        entries.retain(|_, (seen, _)| now.saturating_duration_since(*seen) < Self::WINDOW);
+        if entries.len() >= Self::MAX_TABLE_ENTRIES && !entries.contains_key(sid) {
+            return false;
+        }
+        let (_, count) = entries.entry(sid.to_owned()).or_insert((now, 0));
+        if *count >= Self::MAX_REQUESTS_PER_WINDOW {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+fn is_windows_dos_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validates a client-supplied filesystem path before any filesystem metadata
+/// or file-open call under the service account (`LocalSystem`), blocking UNC
+/// coercion (`\\server\share`), Win32/NT device namespaces (`\\?\`, `\\.\`,
+/// `\??\`), DOS device names, alternate data streams, path traversal (`..`),
+/// and relative paths.
+pub(crate) fn validate_identity_path_syntax(path: &str) -> Result<(), Outcome> {
+    if path.is_empty()
+        || path.len() > 4096
+        || path.trim() != path
+        || path.chars().any(char::is_control)
+    {
+        return Err(Outcome::InvalidRequest);
+    }
+    if path.starts_with(r"\\")
+        || path.starts_with("//")
+        || path.starts_with(r"\/")
+        || path.starts_with(r"/\")
+        || path.starts_with(r"\??\")
+        || path.starts_with("/??/")
+    {
+        return Err(Outcome::InvalidRequest);
+    }
+    let bytes = path.as_bytes();
+    let has_drive_prefix = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+
+    #[cfg(windows)]
+    if !has_drive_prefix {
+        return Err(Outcome::InvalidRequest);
+    }
+    #[cfg(not(windows))]
+    if !has_drive_prefix && !std::path::Path::new(path).is_absolute() {
+        return Err(Outcome::InvalidRequest);
+    }
+
+    // Reject colons outside an initial Windows drive prefix (`C:\...`), which
+    // prevents NTFS alternate data streams (`foo.exe:stream`) and malformed
+    // drive-relative paths (`C:foo.exe`).
+    let rest = if has_drive_prefix { &path[2..] } else { path };
+    if rest.contains(':') {
+        return Err(Outcome::InvalidRequest);
+    }
+
+    for seg in rest.split(['\\', '/']) {
+        if seg == ".." || is_windows_dos_device_name(seg) {
+            return Err(Outcome::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
+/// Opens a validated local regular file for `Request::Identity` without
+/// following symlinks or Windows reparse points (including ancestor junctions
+/// on Windows, closing NTFS-junction UNC coercion and TOCTOU races).
+fn open_safe_identity_file(path: &str) -> Result<std::fs::File, Outcome> {
+    validate_identity_path_syntax(path)?;
+    let target = std::path::Path::new(path);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const SHARE_ALL: u32 = 0x0000_0007;
+
+        // Walk ancestor directories from the drive root downward before
+        // touching the leaf so a user-created NTFS junction pointing to
+        // `\\attacker\share` is caught before Windows traverses it.
+        let mut prefix = std::path::PathBuf::new();
+        let mut leaf_is_file = false;
+        for comp in target.components() {
+            prefix.push(comp.as_os_str());
+            if matches!(
+                comp,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            ) {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&prefix).map_err(|_| Outcome::Unavailable)?;
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(Outcome::InvalidRequest);
+            }
+            leaf_is_file = meta.is_file();
+        }
+        if !leaf_is_file {
+            return Err(Outcome::InvalidRequest);
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(target)
+            .map_err(|_| Outcome::Unavailable)?;
+        let meta = file.metadata().map_err(|_| Outcome::Unavailable)?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
+            return Err(Outcome::InvalidRequest);
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let meta = std::fs::symlink_metadata(target).map_err(|_| Outcome::Unavailable)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(Outcome::InvalidRequest);
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(target).map_err(|_e| {
+            #[cfg(unix)]
+            if _e.raw_os_error() == Some(libc::ELOOP) {
+                return Outcome::InvalidRequest;
+            }
+            Outcome::Unavailable
+        })?;
+        let opened_meta = file.metadata().map_err(|_| Outcome::Unavailable)?;
+        if !opened_meta.is_file() {
+            return Err(Outcome::InvalidRequest);
+        }
+        Ok(file)
+    }
+}
+
 /// Platform-independent callbacks for dispatching local IPC verbs.
 pub(crate) struct DispatchHooks<'a> {
     pub report: ReportHandler<'a>,
@@ -526,13 +876,19 @@ pub(crate) fn handle_admin_action_with_runtime(
             ))
         }
         Request::Identity { path } => {
+            let Some(_permit) = IdentityJobPermit::try_acquire() else {
+                return Err(Outcome::Unavailable);
+            };
+            let mut file = open_safe_identity_file(path)?;
             let clock = crate::platform::SystemClock;
             let now = crate::policy_cache::clamp_now(&clock);
-            let ctx = palisade_fileid::identity::IdentityContext::untrusted(
+            let mut ctx = palisade_fileid::identity::IdentityContext::untrusted(
                 now.unix_micros() / 1_000_000,
             );
-            let id = palisade_fileid::identity::identify(
+            ctx.max_in_memory = IPC_IDENTITY_MAX_IN_MEMORY;
+            let id = palisade_fileid::identity::identify_open(
                 std::path::Path::new(path),
+                &mut file,
                 palisade_fileid::identity::Tiers::ALL,
                 &ctx,
             )
@@ -1843,5 +2199,179 @@ pub(crate) mod tests {
         let reply = tail(&dir.0, "blocked", 2);
         assert_eq!(reply["count"], 1);
         assert_eq!(reply["events"][0]["event_id"], "event-0");
+    }
+
+    #[test]
+    fn tiered_slot_pool_reserves_capacity_for_admin_and_system() {
+        let pool = Arc::new(IpcSlotPool::default());
+
+        // Interactive callers can hold at most MAX_INTERACTIVE_IPC_SLOTS (2).
+        let i1 = pool.try_acquire(AccessTier::Interactive).unwrap();
+        let i2 = pool.try_acquire(AccessTier::Interactive).unwrap();
+        assert!(pool.try_acquire(AccessTier::Interactive).is_none());
+
+        // Even with Interactive full, Admin can acquire up to MAX_NON_SYSTEM_IPC_SLOTS (6 total).
+        let mut admins = Vec::new();
+        for _ in 0..(MAX_NON_SYSTEM_IPC_SLOTS - MAX_INTERACTIVE_IPC_SLOTS) {
+            admins.push(pool.try_acquire(AccessTier::Admin).unwrap());
+        }
+        assert!(pool.try_acquire(AccessTier::Admin).is_none());
+
+        // Even with Interactive + Admin full, System still has reserved slots up to MAX_CONCURRENT_IPC (8).
+        let s1 = pool.try_acquire(AccessTier::System).unwrap();
+        let s2 = pool.try_acquire(AccessTier::System).unwrap();
+        assert!(pool.try_acquire(AccessTier::System).is_none());
+
+        // Dropping an Interactive lease frees an Interactive slot (and total slot).
+        drop(i1);
+        let i3 = pool.try_acquire(AccessTier::Interactive).unwrap();
+        assert!(pool.try_acquire(AccessTier::Interactive).is_none());
+
+        drop((i2, i3, admins, s1, s2));
+        assert!(pool.try_acquire(AccessTier::Interactive).is_some());
+    }
+
+    #[test]
+    fn ipc_rate_limit_isolates_interactive_floods_from_privileged_callers() {
+        let limits = IpcRateLimit::default();
+        let now = std::time::Instant::now();
+
+        // Fill the entire 128-entry Interactive rate-limit table.
+        for i in 0..128 {
+            let sid = format!("S-1-5-21-1-2-3-{i}");
+            assert!(limits.admit_at(AccessTier::Interactive, &sid, now));
+            assert!(limits.admit_at(AccessTier::Interactive, &sid, now));
+            // 3rd request within 500 ms for the same SID is rejected.
+            assert!(!limits.admit_at(AccessTier::Interactive, &sid, now));
+        }
+        // 129th distinct Interactive SID is refused while table is full.
+        assert!(!limits.admit_at(AccessTier::Interactive, "S-1-5-21-1-2-3-999", now));
+
+        // Admin and System callers use the isolated privileged table and are never starved.
+        assert!(limits.admit_at(AccessTier::Admin, "S-1-5-21-1-2-3-500", now));
+        assert!(limits.admit_at(AccessTier::System, "S-1-5-18", now));
+
+        // After 500 ms window expires, Interactive table resets cleanly.
+        let later = now + std::time::Duration::from_millis(600);
+        assert!(limits.admit_at(AccessTier::Interactive, "S-1-5-21-1-2-3-999", later));
+
+        // Live-clock `admit` helper enforces the same per-SID 2-request cap.
+        let live = IpcRateLimit::default();
+        assert!(live.admit(AccessTier::Interactive, "S-1-5-21-9-9-9-1001"));
+        assert!(live.admit(AccessTier::Interactive, "S-1-5-21-9-9-9-1001"));
+        assert!(!live.admit(AccessTier::Interactive, "S-1-5-21-9-9-9-1001"));
+        assert!(live.admit(AccessTier::System, "S-1-5-18"));
+    }
+
+    #[test]
+    fn identity_request_rejects_unc_device_traversal_symlinks_and_caps_concurrency() {
+        // UNC, device namespace, NT prefix, DOS devices, ADS, traversal, and relative paths
+        // are all refused with InvalidRequest before touching the filesystem.
+        let rejected = [
+            "",
+            "   ",
+            "relative\\tool.exe",
+            "relative/tool.exe",
+            r"\\attacker.example\share\payload.exe",
+            "//attacker.example/share/payload.exe",
+            r"\/attacker.example\share\payload.exe",
+            r"/\attacker.example/share/payload.exe",
+            r"\\?\C:\Windows\System32\cmd.exe",
+            r"\\?\UNC\attacker\share\a.exe",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\Windows\System32\cmd.exe",
+            "/??/tmp/tool",
+            r"C:\Windows\System32\..\evil.exe",
+            "/tmp/../etc/passwd",
+            r"C:\Temp\CON",
+            r"C:\Temp\NUL.txt",
+            r"C:\Temp\COM1.exe",
+            r"C:\Temp\LPT9 ",
+            r"C:\Temp\tool.exe:ads",
+            "C:\\Temp\\bad\0.exe",
+            "C:\\Temp\\bad\n.exe",
+        ];
+        let rt = AdminRuntime::default();
+        for bad in rejected {
+            assert_eq!(
+                validate_identity_path_syntax(bad),
+                Err(Outcome::InvalidRequest),
+                "expected syntax rejection for {bad:?}"
+            );
+            assert_eq!(
+                handle_admin_action_with_runtime(
+                    &Request::Identity {
+                        path: bad.to_owned(),
+                    },
+                    &rt,
+                ),
+                Err(Outcome::InvalidRequest),
+                "expected IPC InvalidRequest for {bad:?}"
+            );
+        }
+
+        // Real regular local file succeeds; directory and symlink are refused.
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-ipc-id-test-{}-{}",
+            std::process::id(),
+            palisade_core::platform::Clock::now_utc(&crate::platform::SystemClock).0,
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = crate::pipeline::testing::TrialDir(dir);
+        let file = tmp.0.join("sample.bin");
+        std::fs::write(&file, b"palisade-identity-sample").unwrap();
+
+        // Directory is rejected.
+        assert_eq!(
+            handle_admin_action_with_runtime(
+                &Request::Identity {
+                    path: tmp.0.to_str().unwrap().to_owned(),
+                },
+                &rt,
+            ),
+            Err(Outcome::InvalidRequest)
+        );
+
+        // Symlink is rejected without following it.
+        #[cfg(unix)]
+        {
+            let link = tmp.0.join("link.bin");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(
+                handle_admin_action_with_runtime(
+                    &Request::Identity {
+                        path: link.to_str().unwrap().to_owned(),
+                    },
+                    &rt,
+                ),
+                Err(Outcome::InvalidRequest)
+            );
+        }
+
+        // Valid local regular file succeeds.
+        let ok_json = handle_admin_action_with_runtime(
+            &Request::Identity {
+                path: file.to_str().unwrap().to_owned(),
+            },
+            &rt,
+        )
+        .unwrap();
+        assert!(ok_json.contains("sample.bin"));
+
+        // Concurrency cap refuses excess blocking identity jobs cleanly.
+        let p1 = IdentityJobPermit::try_acquire().unwrap();
+        let p2 = IdentityJobPermit::try_acquire().unwrap();
+        assert!(IdentityJobPermit::try_acquire().is_none());
+        assert_eq!(
+            handle_admin_action_with_runtime(
+                &Request::Identity {
+                    path: file.to_str().unwrap().to_owned(),
+                },
+                &rt,
+            ),
+            Err(Outcome::Unavailable)
+        );
+        drop((p1, p2));
+        assert!(IdentityJobPermit::try_acquire().is_some());
     }
 }

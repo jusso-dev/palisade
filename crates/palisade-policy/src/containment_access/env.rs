@@ -64,13 +64,30 @@ pub struct TableResolver(pub Vec<(String, String)>);
 
 impl PathResolver for TableResolver {
     fn resolve(&self, path: &str) -> Option<String> {
-        let folded = super::glob::fold(path);
         self.0.iter().find_map(|(from, to)| {
-            let key = super::glob::fold(from);
-            let rest = folded.strip_prefix(key.as_str())?;
-            (rest.is_empty() || rest.starts_with('\\'))
-                .then(|| format!("{to}{}", &path[path.len() - rest.len()..]))
+            let suffix = strip_folded_component_prefix(path, from)?;
+            Some(format!("{to}{suffix}"))
         })
+    }
+}
+
+/// Strips `prefix` from `path` at a whole-component boundary using NTFS
+/// `$UpCase` character folding, returning the exact original UTF-8 suffix of
+/// `path` without assuming equal UTF-8 byte lengths before and after folding.
+fn strip_folded_component_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut path_chars = path.char_indices();
+    for expected in prefix.chars() {
+        let (_, actual) = path_chars.next()?;
+        if palisade_core::upcase::upcase_char(actual)
+            != palisade_core::upcase::upcase_char(expected)
+        {
+            return None;
+        }
+    }
+    match path_chars.next() {
+        None => Some(""),
+        Some((idx, '\\')) => Some(&path[idx..]),
+        Some(_) => None,
     }
 }
 
@@ -277,4 +294,47 @@ pub fn expand(pattern: &str, env: Option<&Environment>) -> Result<String, Expand
     }
     out.push_str(rest);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_resolver_handles_upcase_byte_length_changes() {
+        let r = TableResolver(vec![
+            (r"C:\a".to_owned(), r"C:\LongDir".to_owned()),
+            ("C:\\\u{2C6F}".to_owned(), r"C:\MappedAlpha".to_owned()),
+            ("C:\\\u{023A}".to_owned(), r"C:\MappedStrokeA".to_owned()),
+        ]);
+
+        // U+0250 (2B) -> U+2C6F (3B) in suffix: folded rest is longer than original path.
+        let expanding_suffix = "C:\\a\\\u{0250}\u{0250}\u{0250}\u{0250}\u{0250}";
+        assert_eq!(
+            r.resolve(expanding_suffix).as_deref(),
+            Some("C:\\LongDir\\\u{0250}\u{0250}\u{0250}\u{0250}\u{0250}")
+        );
+
+        // U+2C65 (3B) -> U+023A (2B) in suffix: folded rest is shorter than original suffix.
+        let shrinking_suffix = "C:\\a\\\u{2C65}\u{2C65}\u{2C65}";
+        assert_eq!(
+            r.resolve(shrinking_suffix).as_deref(),
+            Some("C:\\LongDir\\\u{2C65}\u{2C65}\u{2C65}")
+        );
+
+        // Byte-length-changing characters inside the matched prefix itself.
+        assert_eq!(
+            r.resolve("C:\\\u{0250}\\file.txt").as_deref(),
+            Some(r"C:\MappedAlpha\file.txt")
+        );
+        assert_eq!(
+            r.resolve("C:\\\u{2C65}\\file.txt").as_deref(),
+            Some(r"C:\MappedStrokeA\file.txt")
+        );
+
+        // Exact match, non-boundary prefix, and shorter path.
+        assert_eq!(r.resolve(r"c:\A").as_deref(), Some(r"C:\LongDir"));
+        assert_eq!(r.resolve(r"C:\ab\file.txt"), None);
+        assert_eq!(r.resolve("C:"), None);
+    }
 }

@@ -596,6 +596,94 @@ async fn adding_a_rule_edits_the_draft_only() {
 }
 
 #[tokio::test]
+async fn custom_folder_allow_rule_surfaces_pal2001_warning_and_header() {
+    let state = MgmtState::for_tests();
+    let tid = state.root_tenant_id.to_string();
+    let admin = seed_user_with_role(&state, &tid, "admin", PASSWORD, "builtin:super_admin");
+    let policy = seed_policy(&state, &tid, &admin);
+    let app = full_admin_router(state.clone());
+    let (cookie, csrf) = login_cookie_header(&app, "admin", PASSWORD).await;
+
+    let add_allow = |name: &str, path: &str| {
+        let body = json!({
+            "name": name,
+            "rule_type": "path",
+            "action": "allow",
+            "match_value": path,
+            "owner": "secops",
+            "justification": "custom folder rule test"
+        });
+        app.clone().oneshot(
+            Request::post(format!("/policies/{policy}/rules"))
+                .header(header::COOKIE, &cookie)
+                .header(CSRF_HEADER_NAME, &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+
+    // Protected OS root emits no warning header.
+    let safe_res = add_allow("Safe vendor", r"C:\Program Files\Vendor\*")
+        .await
+        .unwrap();
+    assert_eq!(safe_res.status(), StatusCode::OK);
+    assert!(
+        safe_res
+            .headers()
+            .get("x-palisade-policy-warning")
+            .is_none(),
+        "protected OS root should not emit PAL2001 warning header"
+    );
+
+    // Custom non-protected root emits warning header and PAL2001 warning on GET /policies/{id}.
+    let custom_res = add_allow("Allow Apps", r"C:\Apps\*").await.unwrap();
+    assert_eq!(custom_res.status(), StatusCode::OK);
+    let custom_hdr = custom_res
+        .headers()
+        .get("x-palisade-policy-warning")
+        .expect("custom non-protected folder allow rule must emit warning header")
+        .to_str()
+        .unwrap();
+    assert!(
+        custom_hdr.contains("PAL2001") && custom_hdr.contains("custom_non_protected_root"),
+        "{custom_hdr}"
+    );
+
+    let (status, html, _) = get(&app, &format!("/policies/{policy}"), &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("PAL2001"), "expected PAL2001 in policy page");
+    assert!(
+        html.contains("badge badge-warn\">warning</span>"),
+        "expected warning badge for PAL2001 custom folder rule"
+    );
+    assert!(
+        html.contains("badge badge-warn\">Path Rule Warning</span>"),
+        "expected Path Rule Warning notice card with warn tone"
+    );
+    assert!(
+        html.contains(r"C:\Apps"),
+        "expected custom folder path in PAL2001 finding"
+    );
+
+    // Traversal escaping a protected root into Users emits user_writable warning header.
+    let trav_res = add_allow("Traversal", r"C:\Program Files\..\Users\alex\*")
+        .await
+        .unwrap();
+    assert_eq!(trav_res.status(), StatusCode::OK);
+    let trav_hdr = trav_res
+        .headers()
+        .get("x-palisade-policy-warning")
+        .expect("user-writable traversal path must emit warning header")
+        .to_str()
+        .unwrap();
+    assert!(
+        trav_hdr.contains("PAL2001") && trav_hdr.contains("user_writable"),
+        "{trav_hdr}"
+    );
+}
+
+#[tokio::test]
 async fn the_tenant_switcher_is_checked_and_scopes_every_page() {
     let state = MgmtState::for_tests();
     let root = state.root_tenant_id.to_string();
@@ -641,11 +729,112 @@ async fn the_tenant_switcher_is_checked_and_scopes_every_page() {
     assert!(html.contains("Child Org"), "the banner names the tenant");
 
     // Planting the cookie by hand gains nothing without access.
-    let (viewer, _) = login_cookie_header(&app, "viewer", PASSWORD).await;
+    let (viewer, viewer_csrf) = login_cookie_header(&app, "viewer", PASSWORD).await;
     let planted = format!("{viewer}; {TENANT_COOKIE}={}", state.next_id());
     let (status, html, _) = get(&app, "/computers", &planted).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(html.contains("/tenant/reset"), "there is a way out");
+
+    // GET /tenant/reset must NEVER mutate the tenant cookie; it renders a CSRF form.
+    let reset_get = app
+        .clone()
+        .oneshot(
+            Request::get("/tenant/reset")
+                .header(header::COOKIE, &planted)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset_get.status(), StatusCode::OK);
+    assert!(
+        reset_get.headers().get(header::SET_COOKIE).is_none(),
+        "GET /tenant/reset must not clear or mutate cookies"
+    );
+    let reset_html = String::from_utf8(
+        to_bytes(reset_get.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(reset_html.contains(r#"method="post""#));
+    assert!(reset_html.contains(r#"action="/tenant/reset""#));
+    assert!(reset_html.contains(&viewer_csrf));
+
+    // POST /tenant/reset with wrong CSRF token is rejected (403) without clearing cookie.
+    let bad_reset = app
+        .clone()
+        .oneshot(
+            Request::post("/tenant/reset")
+                .header(header::COOKIE, &planted)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf_token=wrong"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_reset.status(), StatusCode::FORBIDDEN);
+    assert!(bad_reset.headers().get(header::SET_COOKIE).is_none());
+
+    // POST /tenant/reset with valid CSRF token clears the tenant cookie.
+    let good_form = form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf_token", &viewer_csrf)
+        .finish();
+    let good_reset = app
+        .clone()
+        .oneshot(
+            Request::post("/tenant/reset")
+                .header(header::COOKIE, &planted)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(good_form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(good_reset.status(), StatusCode::SEE_OTHER);
+    let cleared = good_reset.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(cleared.starts_with(&format!("{TENANT_COOKIE}=;")));
+}
+
+#[tokio::test]
+async fn console_settings_gates_user_listing_on_user_view_permission() {
+    let state = MgmtState::for_tests();
+    let root = state.root_tenant_id.to_string();
+    seed_user_with_role(&state, &root, "admin", PASSWORD, "builtin:super_admin");
+    let role = state
+        .rbac
+        .create_role(
+            state.next_id(),
+            root.clone(),
+            "TenantViewerOnly".to_owned(),
+            String::new(),
+            vec!["tenant.view".to_owned()],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    seed_user_with_role(&state, &root, "tenant-only", PASSWORD, &role.id);
+    let app = full_admin_router(state);
+
+    // Caller with tenant.view but NOT user.view must not enumerate tenant users.
+    let (viewer_cookie, _) = login_cookie_header(&app, "tenant-only", PASSWORD).await;
+    let (status, html, _) = get(&app, "/settings", &viewer_cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !html.contains("TOTP Enrolled") && !html.contains("Not enrolled"),
+        "user MFA status must not be rendered without user.view"
+    );
+
+    // Caller with user.view (Super Admin) sees the user list.
+    let (admin_cookie, _) = login_cookie_header(&app, "admin", PASSWORD).await;
+    let (status, admin_html, _) = get(&app, "/settings", &admin_cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(admin_html.contains("tenant-only"));
 }
 
 #[tokio::test]

@@ -499,6 +499,7 @@ fn verify_signature(archive: &Archive<'_>, id: &PackageIdentity) -> Option<Packa
         Ok(m) => m,
         Err(e) => return fail(report, PackageSignatureIssue::BlockMap(e)),
     };
+    let mut self_signed = false;
     for sig in report.signatures.iter().filter(|s| s.status.is_valid()) {
         let cert = sig
             .signer
@@ -519,8 +520,16 @@ fn verify_signature(archive: &Archive<'_>, id: &PackageIdentity) -> Option<Packa
                 },
             );
         }
+        if cert.is_self_signed {
+            self_signed = true;
+        }
     }
     if report.primary.is_some() {
+        let budget = if self_signed {
+            blockmap::VerifyBudget::SELF_SIGNED
+        } else {
+            blockmap::VerifyBudget::DEFAULT
+        };
         let checked = if id.is_bundle {
             let payloads: Vec<blockmap::Payload<'_>> = id
                 .members
@@ -531,9 +540,9 @@ fn verify_signature(archive: &Archive<'_>, id: &PackageIdentity) -> Option<Packa
                     size: m.size,
                 })
                 .collect();
-            blockmap::verify_bundle(&map, archive, &payloads)
+            blockmap::verify_with_budget(&map, archive, Some(&payloads), budget)
         } else {
-            blockmap::verify(&map, archive)
+            blockmap::verify_with_budget(&map, archive, None, budget)
         };
         if let Err(e) = checked {
             return fail(report, PackageSignatureIssue::BlockMap(e));

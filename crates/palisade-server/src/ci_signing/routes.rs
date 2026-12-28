@@ -22,16 +22,20 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use palisade_policy::build_trust::{BuildSigningCert, TrustedBuildSource};
 use serde_json::{Value, json};
 
-use super::ci_identity::{CiIdentityError, ClaimMappingRule, OidcProviderConfig};
+use super::ci_identity::{
+    CiIdentityError, ClaimMappingRule, FallbackTokenSpec, OidcProviderConfig,
+    REQUIRED_FALLBACK_SCOPE,
+};
 use super::provenance::{ProvenanceError, VerifyArtefactRequest};
 use super::releases::{
-    CiSigningError, PromoteReleaseRequest, RevokeReleaseRequest, SubmitBuildRequest,
+    CiSigningError, PromoteReleaseRequest, RevokeReleaseRequest, SubmitBuildAuth,
+    SubmitBuildRequest,
 };
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
@@ -512,6 +516,163 @@ async fn delete_source(
     }
 }
 
+fn verify_fallback_bearer(
+    state: &MgmtState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    spec: &mut FallbackTokenSpec,
+    now_secs: i64,
+) -> Result<(), CiSigningError> {
+    let auth_hdr = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .ok_or_else(|| {
+            CiIdentityError::FallbackTokenRejected(
+                "fallback CI token submission requires a verified short-lived bearer API token"
+                    .to_owned(),
+            )
+        })?;
+    let (scheme, raw) = auth_hdr.split_once(' ').ok_or_else(|| {
+        CiIdentityError::FallbackTokenRejected(
+            "fallback CI token submission requires a Bearer Authorization header".to_owned(),
+        )
+    })?;
+    if !scheme.eq_ignore_ascii_case("bearer") || raw.trim().is_empty() {
+        return Err(CiSigningError::Identity(
+            CiIdentityError::FallbackTokenRejected(
+                "fallback CI token submission requires a Bearer Authorization header".to_owned(),
+            ),
+        ));
+    }
+    let raw = raw.trim();
+
+    if crate::api_auth::is_api_credential(raw) {
+        if !principal.permissions.contains(PERM_DEPLOY_EXECUTE) {
+            return Err(CiSigningError::Identity(
+                CiIdentityError::FallbackTokenRejected(format!(
+                    "fallback CI API credential requires `{PERM_DEPLOY_EXECUTE}` permission"
+                )),
+            ));
+        }
+        if crate::api_auth::oauth::looks_like_jwt(raw) {
+            let claims = state.api_auth.signer.verify(raw, now_secs).map_err(|_| {
+                CiIdentityError::FallbackTokenRejected(
+                    "OAuth access token verification failed".to_owned(),
+                )
+            })?;
+            if state.api_auth.is_jti_revoked(&claims.jti) {
+                return Err(CiSigningError::Identity(
+                    CiIdentityError::FallbackTokenRejected(
+                        "OAuth access token has been revoked".to_owned(),
+                    ),
+                ));
+            }
+            if claims.tenant != principal.acting_tenant {
+                return Err(CiSigningError::Identity(
+                    CiIdentityError::FallbackTokenRejected(
+                        "OAuth access token tenant does not match acting tenant".to_owned(),
+                    ),
+                ));
+            }
+            spec.token_id = claims.jti;
+            spec.scopes = vec![REQUIRED_FALLBACK_SCOPE.to_owned()];
+            spec.issued_at_secs = claims.iat;
+            spec.expires_at_secs = claims.exp;
+            spec.actor = Some(principal.username.clone());
+            return Ok(());
+        }
+
+        let matched = state.api_auth.lookup(raw, now_secs).map_err(|e| {
+            CiIdentityError::FallbackTokenRejected(format!("API credential rejected: {e}"))
+        })?;
+        match matched {
+            crate::api_auth::CredentialMatch::Pat(pat) => {
+                if pat.tenant_id != principal.acting_tenant {
+                    return Err(CiSigningError::Identity(
+                        CiIdentityError::FallbackTokenRejected(
+                            "personal access token tenant does not match acting tenant".to_owned(),
+                        ),
+                    ));
+                }
+                spec.token_id = pat.id;
+                spec.scopes = vec![REQUIRED_FALLBACK_SCOPE.to_owned()];
+                spec.issued_at_secs = pat.created_at;
+                spec.expires_at_secs = pat.expires_at;
+                // Bind actor to the user's server-stored username (never `principal.username`,
+                // which embeds user-chosen `pat.name` and could spoof `allowed_actors` globs).
+                spec.actor = Some(
+                    state
+                        .auth
+                        .get_user(&pat.user_id)
+                        .map(|u| u.username)
+                        .unwrap_or(pat.user_id),
+                );
+            }
+            crate::api_auth::CredentialMatch::Client { client, secret_id } => {
+                let secret = client.secrets.iter().find(|s| s.id == secret_id);
+                let issued_at = secret.map_or(client.created_at, |s| s.created_at);
+                // Effective expiry is the tighter of secret rotation expiry and client expiry.
+                let expires_at = [secret.and_then(|s| s.expires_at), client.expires_at]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .ok_or_else(|| {
+                        CiIdentityError::FallbackTokenRejected(
+                            "fallback CI API client secret must have an explicit expiry (<= 24h)"
+                                .to_owned(),
+                        )
+                    })?;
+                spec.token_id = secret_id;
+                spec.scopes = vec![REQUIRED_FALLBACK_SCOPE.to_owned()];
+                spec.issued_at_secs = issued_at;
+                spec.expires_at_secs = expires_at;
+                spec.actor = Some(client.name);
+            }
+        }
+        return Ok(());
+    }
+
+    let verified = state
+        .api_tokens
+        .verify_authorization_header(auth_hdr, Some(REQUIRED_FALLBACK_SCOPE), state.clock.now())
+        .map_err(|e| {
+            CiIdentityError::FallbackTokenRejected(format!(
+                "bearer token failed `{REQUIRED_FALLBACK_SCOPE}` verification: {e}"
+            ))
+        })?;
+    if verified.tenant.0.to_string() != principal.acting_tenant {
+        return Err(CiSigningError::Identity(
+            CiIdentityError::FallbackTokenRejected(
+                "fallback CI API token tenant does not match acting tenant".to_owned(),
+            ),
+        ));
+    }
+    let summary = state
+        .api_tokens
+        .list(verified.tenant)
+        .into_iter()
+        .find(|s| s.id == verified.id)
+        .ok_or_else(|| {
+            CiIdentityError::FallbackTokenRejected(
+                "verified fallback API token record not found".to_owned(),
+            )
+        })?;
+    let Some(exp) = summary.expires_at else {
+        return Err(CiSigningError::Identity(
+            CiIdentityError::FallbackTokenRejected(
+                "fallback CI API token must have an explicit expiry (<= 24h)".to_owned(),
+            ),
+        ));
+    };
+    spec.token_id = verified.id;
+    spec.scopes = verified.scopes;
+    spec.issued_at_secs = summary.created_at.unix_micros() / 1_000_000;
+    spec.expires_at_secs = exp.unix_micros() / 1_000_000;
+    spec.actor = Some(verified.created_by);
+    Ok(())
+}
+
 async fn submit_build(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -522,14 +683,20 @@ async fn submit_build(
         Ok(p) => p,
         Err(resp) => return *resp,
     };
-    let req: SubmitBuildRequest = match decode_json_body(&body) {
+    let mut req: SubmitBuildRequest = match decode_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
     let now_secs = state.now_secs();
+    if let SubmitBuildAuth::FallbackToken(ref mut spec) = req.auth
+        && let Err(e) = verify_fallback_bearer(&state, &principal, &headers, spec, now_secs)
+    {
+        return map_ci_error(e);
+    }
     match state
         .ci_signing
-        .submit_build_signature(&principal.acting_tenant, req, now_secs)
+        .submit_build_signature_async(&principal.acting_tenant, req, now_secs)
+        .await
     {
         Ok(result) => {
             if let Err(resp) = audit_change(

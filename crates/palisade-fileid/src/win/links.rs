@@ -282,26 +282,63 @@ fn folder_mounted_final_path(file: &File) -> io::Result<String> {
 }
 
 /// The mark of the web of the open `file`: its `Zone.Identifier` stream,
-/// opened by the handle's own final path and kept only if it belongs to
-/// the same file (same volume and file ID), so a path replaced after the
-/// file was opened cannot lend it another file's mark. `Ok(None)` when
-/// the file has no such stream.
+/// opened by the handle's own final path and kept only if the open stream
+/// handle belongs to the same file (same volume and non-zero 128-bit file ID),
+/// so a path replaced after the file was opened cannot lend it another file's
+/// mark or suppress an existing one. `Ok(None)` when the file has no such
+/// stream.
 pub fn read_motw_of(file: &File) -> io::Result<Option<crate::fsctx::Motw>> {
+    let list = list_streams(file)?;
+    if !list.truncated
+        && !list
+            .alternate()
+            .any(|s| s.name.eq_ignore_ascii_case("Zone.Identifier"))
+    {
+        return Ok(None);
+    }
     let id = sys::file_id_info(file)?;
-    let final_path = sys::final_path_by_handle(file, VOLUME_NAME_DOS)?;
-    let path = Path::new(&final_path);
-    let mark = super::fsctx::read_motw(path)?;
-    // The stream was opened by name: check the file is still the one the
-    // handle has open.
-    let again = open_link_itself(path).and_then(|f| sys::file_id_info(&f))?;
-    if again.VolumeSerialNumber != id.VolumeSerialNumber
-        || again.FileId.Identifier != id.FileId.Identifier
+    if id.FileId.Identifier == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the file system reports no file ID, so Zone.Identifier cannot be bound to the file",
+        ));
+    }
+    let final_path = sys::final_path_by_handle(file, VOLUME_NAME_DOS)
+        .or_else(|_| sys::final_path_by_handle(file, VOLUME_NAME_GUID))?;
+    let last = final_path.rsplit('\\').next().unwrap_or("");
+    if final_path.is_empty() || final_path.ends_with('\\') || last.contains(':') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file final path must name a file or directory, not a stream",
+        ));
+    }
+    let stream_path = format!("{final_path}:Zone.Identifier:$DATA");
+    let stream_handle = match open_for_hashing(Path::new(&stream_path)) {
+        Ok(handle) => handle,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let still = list_streams(file)?;
+            if still.truncated
+                || still
+                    .alternate()
+                    .any(|s| s.name.eq_ignore_ascii_case("Zone.Identifier"))
+            {
+                return Err(io::Error::other(
+                    "the file moved or changed while its mark of the web was read",
+                ));
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let stream_id = sys::file_id_info(&stream_handle)?;
+    if stream_id.VolumeSerialNumber != id.VolumeSerialNumber
+        || stream_id.FileId.Identifier != id.FileId.Identifier
     {
         return Err(io::Error::other(
             "the file at its final path changed while its mark of the web was read",
         ));
     }
-    Ok(mark)
+    super::fsctx::read_motw_handle(stream_handle).map(Some)
 }
 
 #[cfg(test)]
@@ -600,5 +637,41 @@ mod tests {
         std::fs::write(&bare, b"x").unwrap();
         let none = read_streams(&File::open(&bare).unwrap()).unwrap();
         assert!(none.streams.is_empty() && !none.may_hide_executable());
+    }
+
+    #[test]
+    fn motw_of_open_handle_survives_path_swap() {
+        let dir = scratch("motw-of");
+        let marked = dir.0.join("download.exe");
+        std::fs::write(&marked, b"MZ").unwrap();
+        std::fs::write(
+            format!("{}:Zone.Identifier", marked.to_str().unwrap()),
+            b"[ZoneTransfer]\r\nZoneId=3\r\n",
+        )
+        .unwrap();
+        {
+            let open_marked = File::open(&marked).unwrap();
+            let motw = read_motw_of(&open_marked).unwrap().unwrap();
+            assert_eq!(motw.zone, Some(crate::fsctx::motw::Zone::Internet));
+        }
+
+        let bare = dir.0.join("clean.exe");
+        std::fs::write(&bare, b"MZ").unwrap();
+        let open_bare = File::open(&bare).unwrap();
+        assert_eq!(read_motw_of(&open_bare).unwrap(), None);
+
+        // Moving the marked file away and putting an unmarked decoy at its name
+        // still reads the opened handle's own Zone.Identifier, never the decoy's.
+        let moved = dir.0.join("moved.exe");
+        let open_share = OpenOptions::new()
+            .read(true)
+            .share_mode(0x7)
+            .open(&marked)
+            .unwrap();
+        std::fs::rename(&marked, &moved).unwrap();
+        std::fs::write(&marked, b"MZ").unwrap();
+        let after_swap = read_motw_of(&open_share).unwrap().unwrap();
+        assert_eq!(after_swap.zone, Some(crate::fsctx::motw::Zone::Internet));
+        drop(open_share);
     }
 }

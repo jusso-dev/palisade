@@ -121,8 +121,10 @@ impl Validator {
                         format!("{d} is outside 1..=3650"),
                     );
                 }
-                for (code, suffix, message) in governance_problems(doc, set, rule) {
-                    self.push(code, &format!("{path}{suffix}"), message);
+                if !self.stripped_metadata {
+                    for (code, suffix, message) in governance_problems(doc, set, rule) {
+                        self.push(code, &format!("{path}{suffix}"), message);
+                    }
                 }
             }
         }

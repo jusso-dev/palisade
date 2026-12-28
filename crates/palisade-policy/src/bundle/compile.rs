@@ -117,7 +117,13 @@ pub fn compile(
     limits: &BundleLimits,
 ) -> Result<Compiled, CompileError> {
     check_policy(source.policy)?;
-    let gate = analyse(source.policy, &source.facts, source.admin.as_ref(), &header)?;
+    let gate = analyse(
+        source.policy,
+        &source.facts,
+        source.admin.as_ref(),
+        &header,
+        false,
+    )?;
     let mut doc = source.policy.document().clone();
     check_document(&doc, &header)?;
 
@@ -237,7 +243,7 @@ pub fn compile_enforce_draft(
     }
     sources.policies = vec![(proposed.id, proposed.revision)];
     let header = next_header(base.header, generated_at)?;
-    let gate = analyse(draft, &Facts::default(), None, &header)?;
+    let gate = analyse(draft, &Facts::default(), None, &header, false)?;
     let body = Body::new(draft.document().clone(), libraries.to_vec(), sources)
         .map_err(CompileError::Encode)?;
     finish(header, body, limits, gate)
@@ -277,12 +283,12 @@ pub fn compile_learning_end(
         .ok_or_else(|| CompileError::Invalid("policy revision exhausted".into()))?;
     sources.policies[0].1 = doc.policy.revision;
     let draft = doc
-        .validate()
+        .validate_bundle()
         .map_err(|errors| CompileError::Invalid(format!("invalid restored policy: {errors:?}")))?;
     let header = next_header(base.header, generated_at)?;
     check_policy(&draft)?;
     check_document(draft.document(), &header)?;
-    let gate = analyse(&draft, &Facts::default(), None, &header)?;
+    let gate = analyse(&draft, &Facts::default(), None, &header, true)?;
     let body = Body::with_digest(
         draft.into_document(),
         base.body.libraries().to_vec(),
@@ -394,6 +400,7 @@ fn analyse(
     facts: &Facts,
     admin: Option<&Override>,
     header: &Header,
+    stripped_metadata: bool,
 ) -> Result<Gate, CompileError> {
     let now = Timestamp::checked(header.generated_at.div_euclid(1_000_000)).ok_or_else(|| {
         CompileError::Invalid(format!(
@@ -401,7 +408,16 @@ fn analyse(
             header.generated_at
         ))
     })?;
-    let findings = analysis::analyse(policy.document(), facts, now);
+    let mut findings = analysis::analyse(policy.document(), facts, now);
+    if stripped_metadata {
+        findings.retain(|f| {
+            !matches!(
+                f.code,
+                analysis::FindingCode::MissingJustification
+                    | analysis::FindingCode::ExceptionWithoutExpiry
+            )
+        });
+    }
     match analysis::publish_gate(&findings, admin) {
         Gate::Blocked(errors) => Err(CompileError::Blocked(errors)),
         gate => Ok(gate),

@@ -639,9 +639,228 @@ fn ephemeral_and_well_known_accounts_are_never_removed() {
         mode: AdminRemovalMode::Enforce,
         ..AdminRemovalSettings::default()
     };
-    let p = plan(&m, &s, &preserver(&m, &s), false);
+    let pr = preserver(&m, &s).with_active_ephemeral_accounts(["palisade-elev-7"]);
+    let p = plan(&m, &s, &pr, false);
     let removed: Vec<&str> = p.removals().map(|(_, r)| r.member.sid.as_str()).collect();
     assert_eq!(removed, [ALICE]);
+}
+
+#[test]
+fn ephemeral_preservation_requires_active_set_and_machine_local_sid() {
+    let m = device();
+    let local_active_sid = "S-1-5-21-100-200-300-1500";
+    let local_attacker_sid = "S-1-5-21-100-200-300-1501";
+    let domain_spoof_sid = "S-1-5-21-7-8-9-1500";
+
+    m.name(
+        local_active_sid,
+        "WS-042\\palisade-elev-7",
+        AccountKind::User,
+    );
+    m.name(
+        local_attacker_sid,
+        "WS-042\\palisade-elev-rogue",
+        AccountKind::User,
+    );
+    m.name(domain_spoof_sid, "CORP\\palisade-elev-7", AccountKind::User);
+    m.set_group(
+        ADMINISTRATORS_SID,
+        &[
+            RID500,
+            local_active_sid,
+            local_attacker_sid,
+            domain_spoof_sid,
+        ],
+    );
+    let s = AdminRemovalSettings {
+        mode: AdminRemovalMode::Enforce,
+        ..AdminRemovalSettings::default()
+    };
+
+    // Disabled (empty active set): NONE of the palisade-elev-* accounts are preserved.
+    let disabled_pr = preserver(&m, &s);
+    let p_disabled = plan(&m, &s, &disabled_pr, false);
+    let mut removed_disabled: Vec<&str> = p_disabled
+        .removals()
+        .map(|(_, r)| r.member.sid.as_str())
+        .collect();
+    removed_disabled.sort_unstable();
+    let mut expected_all = vec![local_active_sid, local_attacker_sid, domain_spoof_sid];
+    expected_all.sort_unstable();
+    assert_eq!(removed_disabled, expected_all);
+
+    // Enabled with only "palisade-elev-7": ONLY the machine-local active account
+    // is preserved; both DOMAIN\palisade-elev-7 and local attacker account are removed.
+    let active_pr = preserver(&m, &s).with_active_ephemeral_accounts(["palisade-elev-7"]);
+    let p_active = plan(&m, &s, &active_pr, false);
+    let mut removed_active: Vec<&str> = p_active
+        .removals()
+        .map(|(_, r)| r.member.sid.as_str())
+        .collect();
+    removed_active.sort_unstable();
+    let mut expected_spoofs = vec![local_attacker_sid, domain_spoof_sid];
+    expected_spoofs.sort_unstable();
+    assert_eq!(removed_active, expected_spoofs);
+}
+
+#[test]
+fn guard_reverts_attacker_ephemeral_accounts_and_retries_failed_disables() {
+    let m = device();
+    let s = settings(AdminRemovalMode::Off);
+    let prot = PrivilegedGroupProtection {
+        mode: ProtectionMode::EveryoneExceptPreserved,
+        protect_local_account_creation: true,
+        ..PrivilegedGroupProtection::default()
+    };
+    let j = Journal::in_memory([5; 32]);
+    let sink = Sink::default();
+    let mut g = Guard::new();
+
+    let active_pr = preserver(&m, &s).with_active_ephemeral_accounts(["palisade-elev-good"]);
+    // Baseline poll.
+    assert!(
+        g.poll(&m, &j, &prot, &s, &active_pr, &NoElevation, &sink, NOW)
+            .is_empty()
+    );
+
+    let good_sid = "S-1-5-21-100-200-300-1600";
+    let rogue_sid = "S-1-5-21-100-200-300-1601";
+    let domain_sid = "S-1-5-21-7-8-9-1600";
+    m.name(good_sid, "WS-042\\palisade-elev-good", AccountKind::User);
+    m.name(rogue_sid, "WS-042\\palisade-elev-rogue", AccountKind::User);
+    m.name(domain_sid, "CORP\\palisade-elev-good", AccountKind::User);
+    m.add_member(ADMINISTRATORS_SID, good_sid).unwrap();
+    m.add_member(ADMINISTRATORS_SID, rogue_sid).unwrap();
+    m.add_member(ADMINISTRATORS_SID, domain_sid).unwrap();
+    m.add_user(user(good_sid, "palisade-elev-good", None));
+    m.add_user(user(rogue_sid, "palisade-elev-rogue", None));
+
+    let verdicts = g.poll(&m, &j, &prot, &s, &active_pr, &NoElevation, &sink, NOW + 30);
+    assert!(verdicts.contains(&(
+        ADMINISTRATORS_SID.into(),
+        good_sid.into(),
+        Verdict::Accepted
+    )));
+    assert!(verdicts.contains(&(
+        ADMINISTRATORS_SID.into(),
+        rogue_sid.into(),
+        Verdict::Reverted
+    )));
+    assert!(verdicts.contains(&(
+        ADMINISTRATORS_SID.into(),
+        domain_sid.into(),
+        Verdict::Reverted
+    )));
+    // Legitimate active local ephemeral stays enabled; rogue local ephemeral is disabled.
+    assert_eq!(m.enabled(good_sid), Some(true));
+    assert_eq!(m.enabled(rogue_sid), Some(false));
+
+    // Transient failure in set_enabled omits the new user from self.users so
+    // the next poll retries and disables it once the failure clears.
+    let retry_sid = "S-1-5-21-100-200-300-1602";
+    m.add_user(user(retry_sid, "palisade-elev-retry", None));
+    m.crash_after(0);
+    let disabled_first = g.poll_users(&m, &prot, &active_pr, &NoElevation, &sink, None, NOW + 60);
+    assert!(disabled_first.is_empty());
+    assert_eq!(m.enabled(retry_sid), Some(true));
+
+    m.recover();
+    let disabled_second = g.poll_users(&m, &prot, &active_pr, &NoElevation, &sink, None, NOW + 90);
+    assert_eq!(disabled_second.len(), 1);
+    assert_eq!(disabled_second[0].sid, retry_sid);
+    assert_eq!(m.enabled(retry_sid), Some(false));
+}
+
+#[test]
+fn is_machine_local_sid_handles_malformed_non_ascii_without_panic() {
+    let m = device();
+    let s = AdminRemovalSettings::default();
+    let pr = preserver(&m, &s).with_active_ephemeral_accounts(["palisade-elev-7"]);
+    // Byte index 9 falls inside the multi-byte UTF-8 character 'é'.
+    assert!(!pr.is_machine_local_sid("S-1-5-21\u{00e9}-1-1001"));
+    assert!(!pr.is_active_ephemeral("S-1-5-21\u{00e9}-1-1001", Some("palisade-elev-7")));
+}
+
+struct EphemeralOracle(Vec<String>);
+
+impl ActorOracle for EphemeralOracle {
+    fn palisade_elevated(&self, _: &Actor) -> bool {
+        false
+    }
+    fn support_token_active(&self) -> bool {
+        false
+    }
+    fn active_ephemeral_accounts(&self) -> Vec<String> {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn guard_poll_and_poll_users_honor_oracle_ephemeral_accounts_consistently() {
+    let m = device();
+    let s = settings(AdminRemovalMode::Off);
+    let prot = PrivilegedGroupProtection {
+        mode: ProtectionMode::EveryoneExceptPreserved,
+        protect_local_account_creation: true,
+        ..PrivilegedGroupProtection::default()
+    };
+    let j = Journal::in_memory([6; 32]);
+    let sink = Sink::default();
+    let mut g = Guard::new();
+
+    // Preserver has NO active ephemeral accounts configured (like Controller::tick),
+    // while the ActorOracle advertises one active ephemeral account.
+    let pr = preserver(&m, &s);
+    let oracle = EphemeralOracle(vec!["palisade-elev-oracle".to_owned()]);
+    assert!(
+        g.poll(&m, &j, &prot, &s, &pr, &oracle, &sink, NOW)
+            .is_empty()
+    );
+
+    let oracle_local_sid = "S-1-5-21-100-200-300-1700";
+    let rogue_local_sid = "S-1-5-21-100-200-300-1701";
+    let domain_spoof_sid = "S-1-5-21-7-8-9-1700";
+    m.name(
+        oracle_local_sid,
+        "WS-042\\palisade-elev-oracle",
+        AccountKind::User,
+    );
+    m.name(
+        rogue_local_sid,
+        "WS-042\\palisade-elev-rogue",
+        AccountKind::User,
+    );
+    m.name(
+        domain_spoof_sid,
+        "CORP\\palisade-elev-oracle",
+        AccountKind::User,
+    );
+    m.add_member(ADMINISTRATORS_SID, oracle_local_sid).unwrap();
+    m.add_member(ADMINISTRATORS_SID, rogue_local_sid).unwrap();
+    m.add_member(ADMINISTRATORS_SID, domain_spoof_sid).unwrap();
+    m.add_user(user(oracle_local_sid, "WS-042\\palisade-elev-oracle", None));
+    m.add_user(user(rogue_local_sid, "palisade-elev-rogue", None));
+
+    let verdicts = g.poll(&m, &j, &prot, &s, &pr, &oracle, &sink, NOW + 30);
+    assert!(verdicts.contains(&(
+        ADMINISTRATORS_SID.into(),
+        oracle_local_sid.into(),
+        Verdict::Accepted
+    )));
+    assert!(verdicts.contains(&(
+        ADMINISTRATORS_SID.into(),
+        rogue_local_sid.into(),
+        Verdict::Reverted
+    )));
+    assert!(verdicts.contains(&(
+        ADMINISTRATORS_SID.into(),
+        domain_spoof_sid.into(),
+        Verdict::Reverted
+    )));
+    // Oracle-registered machine-local account stays enabled even with HOST\name,
+    // while unregistered rogue account is disabled.
+    assert_eq!(m.enabled(oracle_local_sid), Some(true));
+    assert_eq!(m.enabled(rogue_local_sid), Some(false));
 }
 
 #[test]

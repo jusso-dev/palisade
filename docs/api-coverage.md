@@ -8,7 +8,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 
 | Metric | Value |
 | --- | ---: |
-| Live REST endpoints | 467 |
+| Live REST endpoints | 469 |
 | Covered resource families | 12 / 12 |
 | Mapped console actions | 46 / 46 (100.0%) |
 | RBAC permission catalogue validation | 100% valid |
@@ -19,7 +19,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 | # | Family | Slug | Live Endpoints | Mapped Console Actions |
 | ---: | --- | --- | ---: | ---: |
 | 1 | Tenants | `tenants` | 9 | 1 |
-| 2 | Computers | `computers` | 29 | 3 |
+| 2 | Computers | `computers` | 31 | 3 |
 | 3 | Groups | `groups` | 9 | 2 |
 | 4 | Policies, Deployments & Promotions | `policies-deployments-promotions` | 50 | 4 |
 | 5 | Rules, Rule Groups & Categories | `rules-rule-groups-categories` | 21 | 3 |
@@ -115,7 +115,7 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/tenants/{id}/clone-from-template` | `post_tenants_by_id_clone_from_template` | `tenant.create` | - | Clone groups and settings from a template tenant |
 | `PUT` | `/api/v1/tenants/{id}/support-access` | `put_tenants_by_id_support_access` | `tenant.support_access_manage` (step-up) | - | Configure hosting operator support access dial |
 
-### 2. Computers (29 endpoints)
+### 2. Computers (31 endpoints)
 
 | Method | Path | OpenAPI `operationId` | Permission / Access | Confirm | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -130,6 +130,8 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `GET` | `/api/v1/osquery/nodes` | `get_osquery_nodes` | `osquery.view` | - | List enrolled osquery companion nodes and their mapped computers |
 | `POST` | `/api/v1/osquery/nodes/{id}/revoke` | `post_osquery_nodes_by_id_revoke` | `osquery.manage` | - | Revoke an osquery node key |
 | `POST` | `/api/v1/osquery/enroll-secrets` | `post_osquery_enroll_secrets` | `osquery.manage` | - | Register a tenant osquery enrolment secret |
+| `DELETE` | `/api/v1/osquery/enroll-secrets` | `delete_osquery_enroll_secrets` | `osquery.manage` | - | Revoke a tenant osquery enrolment secret by plaintext value |
+| `DELETE` | `/api/v1/osquery/enroll-secrets/{id}` | `delete_osquery_enroll_secrets_by_id` | `osquery.manage` | - | Revoke a tenant osquery enrolment secret by hash ID |
 | `GET` | `/api/v1/osquery/saved-queries` | `get_osquery_saved_queries` | `osquery.view` | - | List built-in and saved osquery queries |
 | `POST` | `/api/v1/osquery/saved-queries` | `post_osquery_saved_queries` | `osquery.manage` | - | Save a read-only osquery query |
 | `DELETE` | `/api/v1/osquery/saved-queries/{id}` | `delete_osquery_saved_queries_by_id` | `osquery.manage` | - | Delete a saved osquery query |

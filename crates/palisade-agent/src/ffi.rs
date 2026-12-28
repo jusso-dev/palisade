@@ -1403,8 +1403,11 @@ fn blob_in(data: &[u8]) -> Option<CRYPT_INTEGER_BLOB> {
     })
 }
 
-/// Copies an output blob the OS allocated into a `Vec`, then frees it.
+/// Copies an output blob the OS allocated into a `Vec`, wipes the OS buffer
+/// before freeing it so unprotected key material does not linger in the heap,
+/// then frees it.
 fn take_blob(out: CRYPT_INTEGER_BLOB) -> io::Result<Vec<u8>> {
+    use zeroize::Zeroize as _;
     if out.pbData.is_null() {
         return Err(io::Error::other("DPAPI returned no data"));
     }
@@ -1412,12 +1415,15 @@ fn take_blob(out: CRYPT_INTEGER_BLOB) -> io::Result<Vec<u8>> {
     let copy = if len > MAX_DPAPI_BYTES {
         Err(io::Error::other("DPAPI returned an oversized blob"))
     } else {
-        // SAFETY: on success DPAPI returns `cbData` readable bytes at
+        // SAFETY: on success DPAPI returns `cbData` readable/writable bytes at
         // `pbData`, which stay valid until `LocalFree` below.
-        Ok(unsafe { std::slice::from_raw_parts(out.pbData, len) }.to_vec())
+        let slice = unsafe { std::slice::from_raw_parts_mut(out.pbData, len) };
+        let vec = slice.to_vec();
+        slice.zeroize();
+        Ok(vec)
     };
     // SAFETY: `pbData` was allocated by DPAPI with `LocalAlloc` and is
-    // freed exactly once, here, after the copy.
+    // freed exactly once, here, after the copy and wipe.
     let _ = unsafe { LocalFree(out.pbData.cast::<core::ffi::c_void>() as HLOCAL) };
     copy
 }

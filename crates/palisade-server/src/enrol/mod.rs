@@ -1031,7 +1031,10 @@ async fn escrow_key(
             .unwrap_or_else(PoisonError::into_inner);
         guard.retain(|_, entry| entry.expires_at > now);
         if guard.len() >= MAX_ESCROW_SESSIONS
-            && let Some(&oldest) = guard.keys().next()
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key_id, _)| *key_id)
         {
             guard.remove(&oldest);
         }
@@ -1442,14 +1445,37 @@ async fn reenrol(
         );
         return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
     }
-    if let Some(exp) = existing.cert_expires_at
-        && now.unix_micros() > exp.unix_micros().saturating_add(grace_micros)
+    if existing.key_protection == comms::KeyProtection::Hardware
+        && payload.key_protection != comms::KeyProtection::Hardware
     {
         tracing::warn!(
-            event = "reenrol.rejected.grace_expired",
+            event = "reenrol.rejected.hardware_downgrade",
             device = %payload.device_id.0,
             %source,
-            "re-enrolment refused: grace period exceeded"
+            "re-enrolment refused: cannot downgrade hardware-backed key to software"
+        );
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::HardwareKeyRequired);
+    }
+    let Some(exp) = existing.cert_expires_at else {
+        tracing::warn!(
+            event = "reenrol.rejected.no_expiry",
+            device = %payload.device_id.0,
+            %source,
+            "re-enrolment refused: device certificate has no recorded expiry"
+        );
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
+    };
+    let past_expiry = now.unix_micros().saturating_sub(exp.unix_micros());
+    if past_expiry < 0 || past_expiry > grace_micros {
+        tracing::warn!(
+            event = if past_expiry < 0 {
+                "reenrol.rejected.not_expired"
+            } else {
+                "reenrol.rejected.grace_expired"
+            },
+            device = %payload.device_id.0,
+            %source,
+            "re-enrolment refused: certificate not within expired grace period"
         );
         return refuse(StatusCode::FORBIDDEN, ErrorCode::DeviceRejected);
     }
@@ -1609,6 +1635,16 @@ async fn renew(
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
+    if device.key_protection == comms::KeyProtection::Hardware
+        && payload.key_protection != comms::KeyProtection::Hardware
+    {
+        tracing::warn!(
+            event = "renew.rejected.hardware_downgrade",
+            device = %device.device.0,
+            "certificate renewal refused: cannot downgrade hardware-backed key to software"
+        );
+        return refuse(StatusCode::FORBIDDEN, ErrorCode::HardwareKeyRequired);
+    }
     let cert = match svc.authority.issue_device(
         &key,
         device.device,

@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -20,17 +20,18 @@ use super::confirm::{SensitiveEndpointKind, emit_sensitive_audit, require_destru
 use super::inventory::{build_coverage_report, render_coverage_markdown};
 use super::{
     CatalogueError, CategoryRecord, DEFAULT_INVENTORY_LIMIT, HashListEntry, HashListKind,
-    ImportFidelityReport, ImportFormat, ImportMode, ImportRecord, ImportStatus,
-    MAX_INVENTORY_LIMIT, SETTINGS_SECTIONS, ScheduledTaskKind, ScheduledTaskStatus, TrustState,
-    normalize_sha256, sha256_hex_bytes,
+    ImportFidelityReport, ImportFormat, ImportMode, ImportRecord, ImportStatus, MAX_HASH_BATCH,
+    MAX_IMPORT_CATEGORIES, MAX_INVENTORY_LIMIT, SETTINGS_SECTIONS, ScheduledTaskKind,
+    ScheduledTaskStatus, TrustState, normalize_sha256, scrub_proxy_url, sha256_hex_bytes,
+    validate_category_fields,
 };
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::auth::{AccountStatus, Principal};
 use crate::mgmt::identity::scim;
 use crate::mgmt::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
-    parse_query_map, problem_resp,
+    RouteAccess, audit_action_required, authorize_request, decode_json_body,
+    forbidden_missing_perm, next_id_or_500, parse_query_map, problem_resp,
 };
 
 const fn perm(p: &'static str) -> RouteAccess {
@@ -118,6 +119,12 @@ fn map_error(err: CatalogueError) -> Response {
         CatalogueError::Conflict(msg) => {
             problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", msg)
         }
+        CatalogueError::Internal(msg) => problem_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service-unavailable",
+            "Service unavailable",
+            msg,
+        ),
     }
 }
 
@@ -297,14 +304,10 @@ async fn post_hashes_batch(
         .collect();
 
     let now = state.now_rfc3339();
-    let (applied, unchanged, total_in_list) = match state.api_catalogue.batch_mutate_hashes(
-        &principal.acting_tenant,
-        req.list,
-        is_remove,
-        &entries,
-        &principal.id,
-        &now,
-    ) {
+    let (preview_applied, preview_unchanged, preview_total) = match state
+        .api_catalogue
+        .preview_batch_mutate_hashes(&principal.acting_tenant, req.list, is_remove, &entries)
+    {
         Ok(res) => res,
         Err(e) => return map_error(e),
     };
@@ -326,9 +329,9 @@ async fn post_hashes_batch(
         None,
         Some(json!({
             "list": req.list.as_str(),
-            "applied": applied,
-            "unchanged": unchanged,
-            "total_in_list": total_in_list,
+            "applied": preview_applied,
+            "unchanged": preview_unchanged,
+            "total_in_list": preview_total,
         })),
         confirmed_via,
         req.reason,
@@ -337,6 +340,18 @@ async fn post_hashes_batch(
     {
         return *r;
     }
+
+    let (applied, unchanged, total_in_list) = match state.api_catalogue.batch_mutate_hashes(
+        &principal.acting_tenant,
+        req.list,
+        is_remove,
+        &entries,
+        &principal.id,
+        &now,
+    ) {
+        Ok(res) => res,
+        Err(e) => return map_error(e),
+    };
 
     ok(json!({
         "action": if is_remove { "remove" } else { "add" },
@@ -467,18 +482,18 @@ async fn patch_certificate(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
-    let (before, after) = match state.api_catalogue.patch_certificate(
+    let (before, preview_after) = match state.api_catalogue.preview_patch_certificate(
         &principal.acting_tenant,
         &id,
         req.trust_state,
-        req.reason,
+        req.reason.clone(),
         &principal.id,
         &now,
     ) {
         Ok(pair) => pair,
         Err(e) => return map_error(e),
     };
-    let severity = if after.trust_state == TrustState::Blocked {
+    let severity = if preview_after.trust_state == TrustState::Blocked {
         AuditSeverity::Warning
     } else {
         AuditSeverity::Notice
@@ -493,12 +508,23 @@ async fn patch_certificate(
         "certificate",
         &id,
         Some(to_json(&before)),
-        Some(to_json(&after)),
+        Some(to_json(&preview_after)),
     )
     .await
     {
         return *r;
     }
+    let (_, after) = match state.api_catalogue.patch_certificate(
+        &principal.acting_tenant,
+        &id,
+        req.trust_state,
+        req.reason,
+        &principal.id,
+        &now,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return map_error(e),
+    };
     ok(to_json(&after))
 }
 
@@ -549,18 +575,18 @@ async fn patch_publisher(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
-    let (before, after) = match state.api_catalogue.patch_publisher(
+    let (before, preview_after) = match state.api_catalogue.preview_patch_publisher(
         &principal.acting_tenant,
         &id,
         req.trust_state,
-        req.reason,
+        req.reason.clone(),
         &principal.id,
         &now,
     ) {
         Ok(pair) => pair,
         Err(e) => return map_error(e),
     };
-    let severity = if after.trust_state == TrustState::Blocked {
+    let severity = if preview_after.trust_state == TrustState::Blocked {
         AuditSeverity::Warning
     } else {
         AuditSeverity::Notice
@@ -575,12 +601,23 @@ async fn patch_publisher(
         "publisher",
         &id,
         Some(to_json(&before)),
-        Some(to_json(&after)),
+        Some(to_json(&preview_after)),
     )
     .await
     {
         return *r;
     }
+    let (_, after) = match state.api_catalogue.patch_publisher(
+        &principal.acting_tenant,
+        &id,
+        req.trust_state,
+        req.reason,
+        &principal.id,
+        &now,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return map_error(e),
+    };
     ok(to_json(&after))
 }
 
@@ -651,14 +688,14 @@ async fn post_categories(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
-    let rec = match state.api_catalogue.create_category(
-        id,
+    let preview = match state.api_catalogue.preview_create_category(
+        id.clone(),
         &principal.acting_tenant,
-        req.name,
-        req.slug,
-        req.description,
-        req.colour,
-        req.parent_id,
+        &req.name,
+        req.slug.as_deref(),
+        &req.description,
+        req.colour.clone(),
+        req.parent_id.clone(),
         &principal.id,
         &now,
     ) {
@@ -673,14 +710,28 @@ async fn post_categories(
         AuditSeverity::Notice,
         "category.created",
         "category",
-        &rec.id,
+        &preview.id,
         None,
-        Some(to_json(&rec)),
+        Some(to_json(&preview)),
     )
     .await
     {
         return *r;
     }
+    let rec = match state.api_catalogue.create_category(
+        id,
+        &principal.acting_tenant,
+        req.name,
+        req.slug,
+        req.description,
+        req.colour,
+        req.parent_id,
+        &principal.id,
+        &now,
+    ) {
+        Ok(c) => c,
+        Err(e) => return map_error(e),
+    };
     created(to_json(&rec))
 }
 
@@ -699,13 +750,13 @@ async fn patch_category(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
-    let (before, after) = match state.api_catalogue.patch_category(
+    let (before, preview_after) = match state.api_catalogue.preview_patch_category(
         &principal.acting_tenant,
         &id,
-        req.name,
-        req.description,
-        req.colour,
-        req.parent_id,
+        req.name.as_deref(),
+        req.description.as_deref(),
+        req.colour.clone(),
+        req.parent_id.clone(),
         &now,
     ) {
         Ok(pair) => pair,
@@ -721,12 +772,24 @@ async fn patch_category(
         "category",
         &id,
         Some(to_json(&before)),
-        Some(to_json(&after)),
+        Some(to_json(&preview_after)),
     )
     .await
     {
         return *r;
     }
+    let (_, after) = match state.api_catalogue.patch_category(
+        &principal.acting_tenant,
+        &id,
+        req.name,
+        req.description,
+        req.colour,
+        req.parent_id,
+        &now,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return map_error(e),
+    };
     ok(to_json(&after))
 }
 
@@ -745,9 +808,9 @@ async fn delete_category(
             Ok(src) => src,
             Err(r) => return *r,
         };
-    let removed = match state
+    let preview_removed = match state
         .api_catalogue
-        .delete_category(&principal.acting_tenant, &id)
+        .preview_delete_category(&principal.acting_tenant, &id)
     {
         Ok(c) => c,
         Err(e) => return map_error(e),
@@ -760,8 +823,8 @@ async fn delete_category(
         "category.deleted",
         "category",
         &id,
-        &removed.name,
-        Some(to_json(&removed)),
+        &preview_removed.name,
+        Some(to_json(&preview_removed)),
         None,
         Some(confirmed_via),
         None,
@@ -769,6 +832,12 @@ async fn delete_category(
     .await
     {
         return *r;
+    }
+    if let Err(e) = state
+        .api_catalogue
+        .delete_category(&principal.acting_tenant, &id)
+    {
+        return map_error(e);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -866,13 +935,13 @@ async fn post_scheduled_tasks(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
-    let task = match state.api_catalogue.create_scheduled_task(
-        id,
+    let preview = match state.api_catalogue.preview_create_scheduled_task(
+        id.clone(),
         &principal.acting_tenant,
-        req.name,
+        &req.name,
         req.task_type,
-        req.schedule_cron,
-        req.target_group_ids,
+        &req.schedule_cron,
+        req.target_group_ids.clone(),
         req.enabled,
         &principal.id,
         &now,
@@ -888,14 +957,28 @@ async fn post_scheduled_tasks(
         AuditSeverity::Notice,
         "scheduled_task.created",
         "scheduled_task",
-        &task.id,
+        &preview.id,
         None,
-        Some(to_json(&task)),
+        Some(to_json(&preview)),
     )
     .await
     {
         return *r;
     }
+    let task = match state.api_catalogue.create_scheduled_task(
+        id,
+        &principal.acting_tenant,
+        req.name,
+        req.task_type,
+        req.schedule_cron,
+        req.target_group_ids,
+        req.enabled,
+        &principal.id,
+        &now,
+    ) {
+        Ok(t) => t,
+        Err(e) => return map_error(e),
+    };
     created(to_json(&task))
 }
 
@@ -913,15 +996,12 @@ async fn post_scheduled_task_run_now(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
-    let task = match state.api_catalogue.run_scheduled_task_now(
-        &principal.acting_tenant,
-        &id,
-        run_id.clone(),
-        &now,
-    ) {
-        Ok(t) => t,
-        Err(e) => return map_error(e),
-    };
+    if let Err(e) = state
+        .api_catalogue
+        .preview_run_scheduled_task_now(&principal.acting_tenant, &id)
+    {
+        return map_error(e);
+    }
     if let Err(r) = audit(
         &state,
         &principal,
@@ -938,6 +1018,15 @@ async fn post_scheduled_task_run_now(
     {
         return *r;
     }
+    let task = match state.api_catalogue.run_scheduled_task_now(
+        &principal.acting_tenant,
+        &id,
+        run_id.clone(),
+        &now,
+    ) {
+        Ok(t) => t,
+        Err(e) => return map_error(e),
+    };
     ok(json!({ "task": to_json(&task), "run_id": run_id }))
 }
 
@@ -960,10 +1049,10 @@ async fn post_scheduled_task_abort(
         }
     };
     let now = state.now_rfc3339();
-    let task = match state.api_catalogue.abort_scheduled_task(
+    let preview = match state.api_catalogue.preview_abort_scheduled_task(
         &principal.acting_tenant,
         &id,
-        req.reason,
+        req.reason.clone(),
         &now,
     ) {
         Ok(t) => t,
@@ -979,12 +1068,21 @@ async fn post_scheduled_task_abort(
         "scheduled_task",
         &id,
         None,
-        Some(to_json(&task)),
+        Some(to_json(&preview)),
     )
     .await
     {
         return *r;
     }
+    let task = match state.api_catalogue.abort_scheduled_task(
+        &principal.acting_tenant,
+        &id,
+        req.reason,
+        &now,
+    ) {
+        Ok(t) => t,
+        Err(e) => return map_error(e),
+    };
     ok(json!({ "task": to_json(&task) }))
 }
 
@@ -1006,6 +1104,7 @@ async fn get_settings_section(
         .get_settings_bundle(&principal.acting_tenant);
     if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
         bundle.retention.events_days = tenant.settings.retention_days_events;
+        bundle.retention.audit_days = tenant.settings.retention_days_audit;
     }
     let settings = match section.as_str() {
         "smtp" => to_json(&bundle.smtp),
@@ -1062,35 +1161,45 @@ async fn put_settings_section(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
-    let (mut before, after, revision) = match state.api_catalogue.update_settings_section(
+    let (mut before, preview_after) = match state.api_catalogue.preview_update_settings_section(
         &principal.acting_tenant,
         &section,
-        payload,
-        &now,
+        payload.clone(),
     ) {
         Ok(res) => res,
         Err(e) => return map_error(e),
     };
-    // Events are deleted by the tenant's own setting, so there is one answer.
-    if section == "retention"
-        && let Some(days) = after["events_days"].as_u64()
-        && let Some(tenant) = state.tenants.get(&principal.acting_tenant)
-    {
-        before["events_days"] = json!(tenant.settings.retention_days_events);
-        let mut settings = tenant.settings;
-        settings.retention_days_events = u32::try_from(days).unwrap_or(u32::MAX);
-        if let Err(e) = state
-            .tenants
-            .update_tenant(&tenant.id, None, Some(settings), None)
-        {
-            return problem_resp(
-                StatusCode::BAD_REQUEST,
-                "validation",
-                "Validation failed",
-                e.to_string(),
-            );
+    // Prepare tenant-backed retention settings update before auditing so that
+    // audit runs fail-closed BEFORE any mutation and any subsequent failure
+    // rolls back `tenants.update_tenant`.
+    let tenant_retention_plan = if section == "retention" {
+        let parsed: super::RetentionSettings = match serde_json::from_value(payload.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("invalid retention settings: {e}"),
+                );
+            }
+        };
+        if let Err(e) = super::validate_retention(&parsed) {
+            return map_error(e);
         }
-    }
+        state.tenants.get(&principal.acting_tenant).map(|tenant| {
+            let prev_settings = tenant.settings;
+            before["events_days"] = json!(prev_settings.retention_days_events);
+            before["audit_days"] = json!(prev_settings.retention_days_audit);
+            let mut next_settings = prev_settings.clone();
+            next_settings.retention_days_events = parsed.events_days;
+            next_settings.retention_days_audit = parsed.audit_days;
+            (tenant.id, prev_settings, next_settings)
+        })
+    } else {
+        None
+    };
+
     if let Err(r) = emit_sensitive_audit(
         &state,
         &principal,
@@ -1101,7 +1210,7 @@ async fn put_settings_section(
         &section,
         &section,
         Some(before),
-        Some(after.clone()),
+        Some(preview_after),
         None,
         None,
     )
@@ -1109,6 +1218,41 @@ async fn put_settings_section(
     {
         return *r;
     }
+
+    let applied_tenant_prev =
+        if let Some((tenant_id, prev_settings, next_settings)) = tenant_retention_plan {
+            if let Err(e) = state
+                .tenants
+                .update_tenant(&tenant_id, None, Some(next_settings), None)
+            {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    e.to_string(),
+                );
+            }
+            Some((tenant_id, prev_settings))
+        } else {
+            None
+        };
+
+    let (_, after, revision) = match state.api_catalogue.update_settings_section(
+        &principal.acting_tenant,
+        &section,
+        payload,
+        &now,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some((tenant_id, prev_settings)) = applied_tenant_prev {
+                let _ = state
+                    .tenants
+                    .update_tenant(&tenant_id, None, Some(prev_settings), None);
+            }
+            return map_error(e);
+        }
+    };
     ok(json!({
         "section": section,
         "tenant_id": principal.acting_tenant,
@@ -1160,7 +1304,12 @@ struct CreateImportRequest {
     categories: Vec<ImportCategoryInput>,
 }
 
-async fn post_imports(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_imports(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+    body: Bytes,
+) -> Response {
     let principal = match auth(&state, &headers, &Method::POST, "policy.import").await {
         Ok(p) => p,
         Err(r) => return *r,
@@ -1176,6 +1325,39 @@ async fn post_imports(State(state): State<MgmtState>, headers: HeaderMap, body: 
             "Validation failed",
             "source_name must not be empty",
         );
+    }
+    if req.hashes.len() > MAX_HASH_BATCH {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            format!("hashes exceeds maximum batch size of {MAX_HASH_BATCH}"),
+        );
+    }
+    if req.categories.len() > MAX_IMPORT_CATEGORIES {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            format!("categories exceeds maximum batch size of {MAX_IMPORT_CATEGORIES}"),
+        );
+    }
+
+    // Mutating modes (`merge` / `replace`) must hold the mutation permissions
+    // for the collections they modify; `replace` additionally requires explicit
+    // destructive confirmation (`Prefer: confirm` or `?confirm=true`).
+    if req.mode != ImportMode::DryRun {
+        if !req.hashes.is_empty() && !principal.permissions.contains("rule.manage_hash") {
+            return forbidden_missing_perm("rule.manage_hash");
+        }
+        if !req.categories.is_empty() && !principal.permissions.contains("policy.edit_draft") {
+            return forbidden_missing_perm("policy.edit_draft");
+        }
+    }
+    if req.mode == ImportMode::Replace
+        && let Err(r) = require_destructive_confirm(&headers, raw.as_deref(), "replace import")
+    {
+        return *r;
     }
 
     let id = match next_id_or_500(&state) {
@@ -1208,13 +1390,45 @@ async fn post_imports(State(state): State<MgmtState>, headers: HeaderMap, body: 
         }
     }
 
-    let mut valid_categories = Vec::new();
+    let mut valid_categories: Vec<(String, String, String)> = Vec::new();
+    let mut seen_slugs = BTreeSet::new();
     for c in &req.categories {
-        if c.name.trim().is_empty() {
-            skipped += 1;
-            warnings.push("skipped category with empty name".to_owned());
-        } else {
-            valid_categories.push(c);
+        match validate_category_fields(&c.name, c.slug.as_deref(), &c.description) {
+            Ok((trimmed_name, slug)) => {
+                if !seen_slugs.insert(slug.clone()) {
+                    skipped += 1;
+                    warnings.push(format!("skipped duplicate category slug `{slug}`"));
+                } else {
+                    valid_categories.push((trimmed_name, slug, c.description.clone()));
+                }
+            }
+            Err(CatalogueError::Validation(msg)) => {
+                skipped += 1;
+                warnings.push(format!("skipped invalid category: {msg}"));
+            }
+            Err(_) => {
+                skipped += 1;
+                warnings.push("skipped invalid category".to_owned());
+            }
+        }
+    }
+
+    if req.mode == ImportMode::Replace {
+        if !req.hashes.is_empty() && valid_hashes.is_empty() {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "Validation failed",
+                "replace import contained no valid SHA-256 hashes",
+            );
+        }
+        if !req.categories.is_empty() && valid_categories.is_empty() {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "Validation failed",
+                "replace import contained no valid categories",
+            );
         }
     }
 
@@ -1265,74 +1479,21 @@ async fn post_imports(State(state): State<MgmtState>, headers: HeaderMap, body: 
         ((weighted / f64::from(total_u32)) * 100.0).clamp(0.0, 100.0)
     };
 
+    // Pre-allocate category IDs before auditing so CSPRNG failures happen
+    // before audit or state mutation.
+    let mut category_ids = Vec::with_capacity(valid_categories.len());
+    if req.mode != ImportMode::DryRun {
+        for _ in &valid_categories {
+            match next_id_or_500(&state) {
+                Ok(cid) => category_ids.push(cid.to_string()),
+                Err(r) => return *r,
+            }
+        }
+    }
+
     let status = match req.mode {
         ImportMode::DryRun => ImportStatus::DryRunComplete,
-        ImportMode::Merge => {
-            for entry in &valid_hashes {
-                let _ = state.api_catalogue.batch_mutate_hashes(
-                    &principal.acting_tenant,
-                    entry.list,
-                    false,
-                    &[(entry.sha256.clone(), entry.note.clone())],
-                    &principal.id,
-                    &now,
-                );
-            }
-            for cat in &valid_categories {
-                if let Ok(cat_id) = next_id_or_500(&state) {
-                    let _ = state.api_catalogue.create_category(
-                        cat_id.to_string(),
-                        &principal.acting_tenant,
-                        cat.name.clone(),
-                        cat.slug.clone(),
-                        cat.description.clone(),
-                        None,
-                        None,
-                        &principal.id,
-                        &now,
-                    );
-                }
-            }
-            ImportStatus::Completed
-        }
-        ImportMode::Replace => {
-            if !req.hashes.is_empty() {
-                state
-                    .api_catalogue
-                    .replace_hashes(&principal.acting_tenant, valid_hashes);
-            }
-            if !req.categories.is_empty() {
-                let mut replaced_cats = Vec::new();
-                for cat in &valid_categories {
-                    if let Ok(cat_id) = next_id_or_500(&state) {
-                        let slug = cat
-                            .slug
-                            .as_deref()
-                            .unwrap_or(&cat.name)
-                            .trim()
-                            .to_ascii_lowercase()
-                            .replace(' ', "-");
-                        replaced_cats.push(CategoryRecord {
-                            id: cat_id.to_string(),
-                            tenant_id: principal.acting_tenant.clone(),
-                            name: cat.name.trim().to_owned(),
-                            slug,
-                            description: cat.description.clone(),
-                            colour: None,
-                            parent_id: None,
-                            created_by: principal.id.clone(),
-                            created_at: now.clone(),
-                            updated_at: now.clone(),
-                            revision: 1,
-                        });
-                    }
-                }
-                state
-                    .api_catalogue
-                    .replace_categories(&principal.acting_tenant, replaced_cats);
-            }
-            ImportStatus::Completed
-        }
+        ImportMode::Merge | ImportMode::Replace => ImportStatus::Completed,
     };
 
     let record = ImportRecord {
@@ -1353,10 +1514,8 @@ async fn post_imports(State(state): State<MgmtState>, headers: HeaderMap, body: 
             unmapped_constructs,
         },
         created_by: principal.id.clone(),
-        created_at: now,
+        created_at: now.clone(),
     };
-
-    state.api_catalogue.record_import(record.clone());
 
     let severity = match req.mode {
         ImportMode::Replace => AuditSeverity::Warning,
@@ -1384,6 +1543,70 @@ async fn post_imports(State(state): State<MgmtState>, headers: HeaderMap, body: 
         return *r;
     }
 
+    match req.mode {
+        ImportMode::DryRun => {}
+        ImportMode::Merge => {
+            for entry in &valid_hashes {
+                let _ = state.api_catalogue.batch_mutate_hashes(
+                    &principal.acting_tenant,
+                    entry.list,
+                    false,
+                    &[(entry.sha256.clone(), entry.note.clone())],
+                    &principal.id,
+                    &now,
+                );
+            }
+            for ((name, slug, description), cat_id) in
+                valid_categories.into_iter().zip(category_ids)
+            {
+                let _ = state.api_catalogue.create_category(
+                    cat_id,
+                    &principal.acting_tenant,
+                    name,
+                    Some(slug),
+                    description,
+                    None,
+                    None,
+                    &principal.id,
+                    &now,
+                );
+            }
+        }
+        ImportMode::Replace => {
+            if !req.hashes.is_empty() {
+                state
+                    .api_catalogue
+                    .replace_hashes(&principal.acting_tenant, valid_hashes);
+            }
+            if !req.categories.is_empty() {
+                let replaced_cats: Vec<CategoryRecord> = valid_categories
+                    .into_iter()
+                    .zip(category_ids)
+                    .map(|((name, slug, description), cat_id)| CategoryRecord {
+                        id: cat_id,
+                        tenant_id: principal.acting_tenant.clone(),
+                        name,
+                        slug,
+                        description,
+                        colour: None,
+                        parent_id: None,
+                        created_by: principal.id.clone(),
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                        revision: 1,
+                    })
+                    .collect();
+                if let Err(e) = state
+                    .api_catalogue
+                    .replace_categories(&principal.acting_tenant, replaced_cats)
+                {
+                    return map_error(e);
+                }
+            }
+        }
+    }
+
+    state.api_catalogue.record_import(record.clone());
     created(to_json(&record))
 }
 
@@ -1423,7 +1646,7 @@ struct ExportBundleRequest {
     include_categories: bool,
     #[serde(default = "default_true")]
     include_hashes: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     include_settings: bool,
     #[serde(default)]
     reason: Option<String>,
@@ -1435,7 +1658,7 @@ impl Default for ExportBundleRequest {
             include_policies: true,
             include_categories: true,
             include_hashes: true,
-            include_settings: true,
+            include_settings: false,
             reason: None,
         }
     }
@@ -1458,6 +1681,9 @@ async fn post_exports_bundles(
             Err(r) => return *r,
         }
     };
+    if req.include_settings && !principal.permissions.contains("instance.settings_view") {
+        return forbidden_missing_perm("instance.settings_view");
+    }
     let bundle_id = match next_id_or_500(&state) {
         Ok(u) => u.to_string(),
         Err(r) => return *r,
@@ -1482,8 +1708,13 @@ async fn post_exports_bundles(
     };
     let settings = if req.include_settings {
         let mut s = state.api_catalogue.get_settings_bundle(tenant);
-        // Never leak credential references in exported bundles.
+        if let Some(t) = state.tenants.get(tenant) {
+            s.retention.events_days = t.settings.retention_days_events;
+            s.retention.audit_days = t.settings.retention_days_audit;
+        }
+        // Never leak credential references or proxy userinfo in exported bundles.
         s.smtp.secret_ref = None;
+        s.proxy.https_proxy_url = s.proxy.https_proxy_url.as_deref().and_then(scrub_proxy_url);
         Some(s)
     } else {
         None
@@ -1499,7 +1730,10 @@ async fn post_exports_bundles(
     });
     let canonical_bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let content_digest = sha256_hex_bytes(&canonical_bytes);
-    let signature = state.api_catalogue.sign_bundle_digest(&content_digest);
+    let signature = match state.api_catalogue.sign_bundle_digest(&content_digest) {
+        Ok(sig) => sig,
+        Err(e) => return map_error(e),
+    };
 
     if let Err(r) = emit_sensitive_audit(
         &state,

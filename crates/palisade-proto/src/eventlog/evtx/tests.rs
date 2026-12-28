@@ -373,12 +373,7 @@ fn xml_keeps_what_xml_allows() {
 
 #[test]
 fn attribute_text_is_charged_to_the_budget() {
-    let mut r = Renderer {
-        chunk: &[],
-        nodes: 0,
-        max_nodes: 10,
-        bytes: 0,
-    };
+    let mut r = Renderer::new(&[], 10);
     let mut stack = vec![Open {
         element: Element::default(),
         dependency: None,
@@ -396,4 +391,66 @@ fn attribute_text_is_charged_to_the_budget() {
     assert!(
         why.contains("bytes") && i * 60_000 * 6 <= decode::MAX_XML + 60_000 * 6 && r.nodes == 0
     );
+}
+
+#[test]
+fn binxml_template_amplification_is_stopped_by_token_budget() {
+    // Craft a BinXML chunk where one template body repeats substitution 0
+    // (`0x0d 0x00 0x00 0x21`) 64 times with zero element tokens, and nested
+    // template instances expand 64^3 = 262,144 tokens with `nodes == 0`.
+    let mut chunk = vec![0_u8; 4096];
+
+    // Template definition at offset 64: 24-byte header + 64 * 4-byte `0x0d` body + `0x00`.
+    let def_off = 64_usize;
+    let fanout = 64_usize;
+    let body_len = fanout * 4 + 1;
+    chunk[def_off + 20..def_off + 24].copy_from_slice(&(body_len as u32).to_le_bytes());
+    let mut p = def_off + 24;
+    for _ in 0..fanout {
+        chunk[p..p + 4].copy_from_slice(&[0x0d, 0x00, 0x00, BINXML]);
+        p += 4;
+    }
+    chunk[p] = 0x00;
+
+    // Helper: write a template instance referencing `def_off` with 1 BINXML value payload.
+    let write_inst = |buf: &mut [u8], at: usize, payload: &[u8]| -> usize {
+        let mut q = at;
+        buf[q] = 0x0c; // template instance
+        buf[q + 1] = 0x01; // version
+        q += 2;
+        buf[q..q + 4].copy_from_slice(&1_u32.to_le_bytes()); // template id
+        q += 4;
+        buf[q..q + 4].copy_from_slice(&(def_off as u32).to_le_bytes());
+        q += 4;
+        buf[q..q + 4].copy_from_slice(&1_u32.to_le_bytes()); // 1 value
+        q += 4;
+        buf[q..q + 2].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        buf[q + 2] = BINXML;
+        buf[q + 3] = 0x00;
+        q += 4;
+        buf[q..q + payload.len()].copy_from_slice(payload);
+        q += payload.len();
+        buf[q] = 0x00; // EOF
+        q + 1
+    };
+
+    // Level 2 (leaf): single empty EOF fragment (1 byte).
+    let leaf = [0x00_u8];
+    let mut lvl1 = [0_u8; 64];
+    let lvl1_len = write_inst(&mut lvl1, 0, &leaf);
+    let mut lvl2 = [0_u8; 128];
+    let lvl2_len = write_inst(&mut lvl2, 0, &lvl1[..lvl1_len]);
+    let root_off = 512_usize;
+    let root_end = write_inst(&mut chunk, root_off, &lvl2[..lvl2_len]);
+
+    let mut r = Renderer::new(&chunk, 100);
+    let err = r
+        .stream(root_off, root_end, None, 0)
+        .expect_err("BinXML amplification must hit token budget");
+    assert!(
+        err.0.contains("BinXML tokens"),
+        "expected token budget error, got: {}",
+        err.0
+    );
+    assert_eq!(r.nodes, 0);
 }

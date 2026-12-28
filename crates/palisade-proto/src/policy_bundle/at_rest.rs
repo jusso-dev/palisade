@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use zeroize::Zeroizing;
+
 use crate::pki::crypto::{self, AeadKey, NONCE_LEN, TAG_LEN};
 
 /// The sealed file magic.
@@ -49,21 +51,21 @@ crate::impl_display_error!(AtRestError {
 /// One data key.
 struct DataKey {
     id: [u8; KEY_ID_LEN],
-    raw: [u8; KEY_LEN],
+    raw: Zeroizing<[u8; KEY_LEN]>,
     key: AeadKey,
 }
 
 impl DataKey {
-    fn new(id: [u8; KEY_ID_LEN], raw: [u8; KEY_LEN]) -> Result<Self, AtRestError> {
+    fn new(id: [u8; KEY_ID_LEN], raw: Zeroizing<[u8; KEY_LEN]>) -> Result<Self, AtRestError> {
         let key = AeadKey::new(&raw).map_err(|_| AtRestError::Malformed)?;
         Ok(Self { id, raw, key })
     }
 
     fn generate() -> Result<Self, AtRestError> {
         let mut id = [0u8; KEY_ID_LEN];
-        let mut raw = [0u8; KEY_LEN];
+        let mut raw = Zeroizing::new([0u8; KEY_LEN]);
         crypto::random(&mut id).map_err(|_| AtRestError::Random)?;
-        crypto::random(&mut raw).map_err(|_| AtRestError::Random)?;
+        crypto::random(raw.as_mut_slice()).map_err(|_| AtRestError::Random)?;
         Self::new(id, raw)
     }
 }
@@ -175,13 +177,13 @@ impl KeyRing {
         out.push(FORMAT_VERSION);
         out.extend_from_slice(&self.seals.to_be_bytes());
         out.extend_from_slice(&self.current.id);
-        out.extend_from_slice(&self.current.raw);
+        out.extend_from_slice(self.current.raw.as_slice());
         match &self.retired {
             None => out.push(0),
             Some(k) => {
                 out.push(1);
                 out.extend_from_slice(&k.id);
-                out.extend_from_slice(&k.raw);
+                out.extend_from_slice(k.raw.as_slice());
             }
         }
         out
@@ -198,10 +200,10 @@ impl KeyRing {
             return Err(M);
         }
         let seals = r.u64_be(M)?;
-        let current = DataKey::new(r.array(M)?, r.array(M)?)?;
+        let current = DataKey::new(r.array(M)?, Zeroizing::new(r.array(M)?))?;
         let retired = match (r.array::<1, _>(M)?, bytes.len()) {
             ([0], KEYRING_ONE) => None,
-            ([1], KEYRING_TWO) => Some(DataKey::new(r.array(M)?, r.array(M)?)?),
+            ([1], KEYRING_TWO) => Some(DataKey::new(r.array(M)?, Zeroizing::new(r.array(M)?))?),
             _ => return Err(M),
         };
         if retired.as_ref().is_some_and(|k| k.id == current.id) {

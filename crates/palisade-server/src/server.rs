@@ -31,9 +31,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -50,8 +51,10 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
 use crate::config::{BindTarget, Config, ListenerKind, ListenerSettings, Profile};
+use crate::db::Database;
 use crate::health::{DatabaseHealth, Health, ListenerHealth};
 use crate::http::{self, Peer};
+use crate::metrics::{MetricsRegistry, current_unix_secs};
 use crate::net::{self, HostAddr};
 use crate::tls::{self, Identity};
 
@@ -104,7 +107,7 @@ impl Default for Tuning {
 /// loads, each listener's TLS configuration builds, and every `public_url`
 /// host is in the certificate. `check-config` runs the same checks.
 pub struct Prepared {
-    tls: BTreeMap<ListenerKind, Arc<ServerConfig>>,
+    tls: ListenerTls,
     /// Non-fatal findings, such as placement warnings.
     pub warnings: Vec<String>,
 }
@@ -112,7 +115,7 @@ pub struct Prepared {
 impl std::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Prepared")
-            .field("listeners", &self.tls.keys().collect::<Vec<_>>())
+            .field("listeners", &self.tls.configs.keys().collect::<Vec<_>>())
             .field("warnings", &self.warnings)
             .finish()
     }
@@ -121,35 +124,61 @@ impl std::fmt::Debug for Prepared {
 /// Runs the pre-start checks. `host` is the current interface list, used
 /// for the placement warnings. Returns every error found.
 pub fn prepare(config: &Config, host: &[HostAddr]) -> Result<Prepared, Vec<String>> {
-    let identity = Identity::load(&config.tls).map_err(|e| vec![e])?;
-    let mut errors = Vec::new();
-    let mut tls_configs = BTreeMap::new();
-    for l in &config.listeners {
-        match tls::server_config(&config.tls, &identity, l.client_ca_file.as_deref(), &ALPN) {
-            Ok(c) => {
-                tls_configs.insert(l.kind, c);
-            }
-            Err(e) => errors.push(format!("listen.{}: {e}", l.kind)),
+    let overlaps = resolved_overlaps(config, host);
+    let tls = match ListenerTls::load(config) {
+        Ok(tls) if overlaps.is_empty() => tls,
+        Ok(_) => return Err(overlaps),
+        Err(mut errors) => {
+            errors.extend(overlaps);
+            return Err(errors);
         }
-        if let Some(url) = &l.public_url
-            && let Err(e) = tls::leaf_covers(&identity, &url.host)
-        {
-            errors.push(format!(
+    };
+    Ok(Prepared {
+        tls,
+        warnings: placement_warnings(config, host),
+    })
+}
+
+/// The TLS configuration of every listener, from one read of the files.
+struct ListenerTls {
+    configs: BTreeMap<ListenerKind, Arc<ServerConfig>>,
+    leaf_not_after_secs: Option<i64>,
+}
+
+impl ListenerTls {
+    /// Reads the certificate chain, its key and each `client_ca_file`, and
+    /// checks that the certificate names every `public_url` host. Starting and
+    /// reloading both come through here, so they accept the same files.
+    fn load(config: &Config) -> Result<Self, Vec<String>> {
+        let identity = Identity::load(&config.tls).map_err(|e| vec![e])?;
+        let mut errors = Vec::new();
+        let mut configs = BTreeMap::new();
+        for l in &config.listeners {
+            match tls::server_config(&config.tls, &identity, l.client_ca_file.as_deref(), &ALPN) {
+                Ok(c) => {
+                    configs.insert(l.kind, c);
+                }
+                Err(e) => errors.push(format!("listen.{}: {e}", l.kind)),
+            }
+            if let Some(url) = &l.public_url
+                && let Err(e) = tls::leaf_covers(&identity, &url.host)
+            {
+                errors.push(format!(
                     "listen.{}.public_url: host of {} is not in the subject alternative names of {} ({e})",
                     l.kind,
                     url.url,
                     config.tls.cert_file.display()
                 ));
+            }
         }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(Self {
+            configs,
+            leaf_not_after_secs: identity.leaf_not_after_secs(),
+        })
     }
-    errors.extend(resolved_overlaps(config, host));
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-    Ok(Prepared {
-        tls: tls_configs,
-        warnings: placement_warnings(config, host),
-    })
 }
 
 /// Listeners whose bind targets resolve to the same socket address on this
@@ -245,7 +274,7 @@ fn public_addrs(bound: &BTreeSet<SocketAddr>, host: &[HostAddr]) -> Vec<IpAddr> 
     let set: BTreeSet<IpAddr> = bound
         .iter()
         .flat_map(|a| net::reachable_on(a, host))
-        .filter(|ip| net::is_public(*ip))
+        .filter(|ip| net::is_publicly_reachable(*ip))
         .collect();
     set.into_iter().collect()
 }
@@ -273,6 +302,7 @@ pub struct Server {
     addrs: AddrSource,
     tuning: Tuning,
     database: bool,
+    database_pool: Option<Database>,
     learning_worker: Option<crate::enrol::learning_daily::Worker>,
     drift_worker: Option<crate::baseline::scheduled::Worker>,
     recommend_worker: Option<crate::recommend::production::Worker>,
@@ -289,6 +319,7 @@ impl Server {
             addrs: Arc::new(net::host_addrs),
             tuning: Tuning::default(),
             database: false,
+            database_pool: None,
             drift_worker: None,
             learning_worker: None,
             recommend_worker: None,
@@ -302,6 +333,15 @@ impl Server {
     #[must_use]
     pub fn with_database(mut self) -> Self {
         self.database = true;
+        self
+    }
+
+    /// Makes readiness depend on the database and exposes runtime pool
+    /// gauges on the `metrics` listener (`/metrics`).
+    #[must_use]
+    pub fn with_database_pool(mut self, db: Database) -> Self {
+        self.database = true;
+        self.database_pool = Some(db);
         self
     }
 
@@ -367,9 +407,15 @@ impl Server {
         if self.database {
             health.set_database(DatabaseHealth::Down);
         }
+        let metrics = Arc::new(MetricsRegistry::new(current_unix_secs()));
+        metrics.set_tls_cert_not_after(self.prepared.tls.leaf_not_after_secs);
+        if let Some(db) = self.database_pool.take() {
+            metrics.attach_database(db);
+        }
         let (phase_tx, phase_rx) = watch::channel(Phase::Running);
         let (drain_tx, drain_rx) = mpsc::channel::<()>(1);
         let mut supervisors = JoinSet::new();
+        let mut acceptors: BTreeMap<ListenerKind, Arc<RwLock<TlsAcceptor>>> = BTreeMap::new();
         if let Some(worker) = self.drift_worker
             && let Some(enrol) = &self.config.enrol
             && !enrol.drift_scheduler_tenants.is_empty()
@@ -429,7 +475,7 @@ impl Server {
             });
         }
         for settings in self.config.listeners.clone() {
-            let Some(tls) = self.prepared.tls.get(&settings.kind).cloned() else {
+            let Some(tls) = self.prepared.tls.configs.get(&settings.kind).cloned() else {
                 // `prepare` builds one configuration per listener.
                 continue;
             };
@@ -438,15 +484,21 @@ impl Server {
                 detailed_health: settings.kind == ListenerKind::Metrics,
             };
             let mut router = http::routes(state);
+            if settings.kind == ListenerKind::Metrics {
+                router = router.merge(http::metrics_routes(health.clone(), metrics.clone()));
+            }
             if let Some(extra) = self.routes.remove(&settings.kind) {
                 router = router.merge(extra);
             }
-            let router = http::apply_stack(router, &settings);
+            let router = http::apply_stack_with_metrics(router, &settings, Some(metrics.clone()));
             let (h1, h2) = http_builders(self.tuning.request_head_timeout);
+            let acceptor = Arc::new(RwLock::new(TlsAcceptor::from(tls)));
+            acceptors.insert(settings.kind, Arc::clone(&acceptor));
             let ctx = Arc::new(ListenerCtx {
                 conn_limit: Arc::new(Semaphore::new(settings.max_connections)),
                 settings,
-                acceptor: TlsAcceptor::from(tls),
+                acceptor,
+                metrics: metrics.clone(),
                 router,
                 h1,
                 h2,
@@ -462,8 +514,15 @@ impl Server {
                 drain: drain_tx.clone(),
             }));
         }
+        let reloader = TlsReloader::new(
+            Arc::clone(&self.config),
+            Arc::new(acceptors),
+            Arc::clone(&metrics),
+        );
         RunningServer {
             health,
+            metrics,
+            reloader,
             phase: phase_tx,
             supervisors,
             drain_tx,
@@ -497,9 +556,179 @@ pub enum ShutdownOutcome {
     Forced,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64, i64, i64, u64, u32),
+    #[cfg(windows)]
+    windows: (u64, u64, u64),
+    #[cfg(not(any(unix, windows)))]
+    fallback: (Option<std::time::SystemTime>, u64),
+}
+
+fn file_stamps_sync(paths: &[PathBuf]) -> Vec<Option<FileStamp>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+
+    paths
+        .iter()
+        .map(|p| {
+            std::fs::metadata(p).ok().map(|m| FileStamp {
+                #[cfg(unix)]
+                unix: (
+                    m.dev(),
+                    m.ino(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.len(),
+                    m.mode(),
+                ),
+                #[cfg(windows)]
+                windows: (m.creation_time(), m.last_write_time(), m.file_size()),
+                #[cfg(not(any(unix, windows)))]
+                fallback: (m.modified().ok(), m.len()),
+            })
+        })
+        .collect()
+}
+
+/// Cloneable handle that reloads TLS certificates and client CA bundles
+/// atomically across every running listener without dropping active
+/// connections.
+#[derive(Clone)]
+pub struct TlsReloader {
+    config: Arc<Config>,
+    acceptors: Arc<BTreeMap<ListenerKind, Arc<RwLock<TlsAcceptor>>>>,
+    metrics: Arc<MetricsRegistry>,
+    watched_paths: Arc<Vec<PathBuf>>,
+    state: Arc<Mutex<Vec<Option<FileStamp>>>>,
+}
+
+impl TlsReloader {
+    fn new(
+        config: Arc<Config>,
+        acceptors: Arc<BTreeMap<ListenerKind, Arc<RwLock<TlsAcceptor>>>>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
+        let mut paths = vec![config.tls.cert_file.clone(), config.tls.key_file.clone()];
+        for l in &config.listeners {
+            if let Some(ca) = &l.client_ca_file
+                && !paths.contains(ca)
+            {
+                paths.push(ca.clone());
+            }
+        }
+        let initial_stamps = file_stamps_sync(&paths);
+        Self {
+            config,
+            acceptors,
+            metrics,
+            watched_paths: Arc::new(paths),
+            state: Arc::new(Mutex::new(initial_stamps)),
+        }
+    }
+
+    /// Re-reads the server certificate chain, private key, and every
+    /// listener's `client_ca_file`, validates all `public_url` SANs, and
+    /// atomically swaps every listener's [`TlsAcceptor`] on success.
+    ///
+    /// Concurrent callers (e.g. `SIGHUP` and the periodic file watcher) are
+    /// serialized so listeners never observe mixed certificate generations,
+    /// and the watcher's baseline file stamps are advanced so a manual reload
+    /// does not trigger a duplicate reload on the next poll tick.
+    ///
+    /// On any validation or I/O error the previously active TLS configurations
+    /// remain untouched and the failure counter is incremented.
+    ///
+    /// # Errors
+    ///
+    /// Returns the list of certificate, key, client-CA, or SAN validation
+    /// errors if the on-disk TLS material cannot be loaded cleanly.
+    pub fn reload(&self) -> Result<(), Vec<String>> {
+        let mut last_stamps = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let stamps = file_stamps_sync(&self.watched_paths);
+        self.reload_locked(&mut last_stamps, stamps)
+    }
+
+    fn reload_if_changed(&self) {
+        let mut last_stamps = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = file_stamps_sync(&self.watched_paths);
+        if current != *last_stamps {
+            let _ = self.reload_locked(&mut last_stamps, current);
+        }
+    }
+
+    fn reload_locked(
+        &self,
+        last_stamps: &mut Vec<Option<FileStamp>>,
+        stamps: Vec<Option<FileStamp>>,
+    ) -> Result<(), Vec<String>> {
+        let now_secs = current_unix_secs();
+        let ListenerTls {
+            configs,
+            leaf_not_after_secs: not_after,
+        } = match ListenerTls::load(&self.config) {
+            Ok(tls) => tls,
+            Err(errors) => {
+                *last_stamps = stamps;
+                self.metrics.record_tls_reload(false, now_secs);
+                tracing::error!(
+                    errors = errors.join("; "),
+                    "TLS certificate reload failed; keeping previous certificates active"
+                );
+                return Err(errors);
+            }
+        };
+        for (kind, acceptor_slot) in self.acceptors.iter() {
+            if let Some(cfg) = configs.get(kind) {
+                let mut guard = acceptor_slot
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard = TlsAcceptor::from(Arc::clone(cfg));
+            }
+        }
+        *last_stamps = stamps;
+        self.metrics.set_tls_cert_not_after(not_after);
+        self.metrics.record_tls_reload(true, now_secs);
+        tracing::info!(
+            listeners = self.acceptors.len(),
+            not_after_secs = ?not_after,
+            "reloaded TLS certificates and client CA bundles"
+        );
+        Ok(())
+    }
+
+    /// Files that affect TLS configuration (`cert_file`, `key_file`, and every
+    /// listener's `client_ca_file`).
+    #[must_use]
+    pub fn watched_paths(&self) -> Vec<PathBuf> {
+        (*self.watched_paths).clone()
+    }
+
+    /// Polls [`Self::watched_paths`] every `interval` and triggers a hot
+    /// reload whenever any certificate, key, or CA bundle changes on disk.
+    pub async fn watch_files(self, interval: Duration) {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate initial tick so we only reload on changes.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let reloader = self.clone();
+            let _ = tokio::task::spawn_blocking(move || reloader.reload_if_changed()).await;
+        }
+    }
+}
+
 /// A started server.
 pub struct RunningServer {
     health: Arc<Health>,
+    metrics: Arc<MetricsRegistry>,
+    reloader: TlsReloader,
     phase: watch::Sender<Phase>,
     supervisors: JoinSet<()>,
     drain_tx: mpsc::Sender<()>,
@@ -513,11 +742,35 @@ impl RunningServer {
         &self.health
     }
 
+    /// The shared metrics registry.
+    #[must_use]
+    pub fn metrics(&self) -> &Arc<MetricsRegistry> {
+        &self.metrics
+    }
+
+    /// A cloneable handle for triggering zero-downtime TLS certificate reloads.
+    #[must_use]
+    pub fn tls_reloader(&self) -> TlsReloader {
+        self.reloader.clone()
+    }
+
+    /// Reloads TLS certificates and client CA bundles without dropping active
+    /// connections. See [`TlsReloader::reload`].
+    ///
+    /// # Errors
+    ///
+    /// Returns validation or I/O errors from [`TlsReloader::reload`].
+    pub fn reload_tls(&self) -> Result<(), Vec<String>> {
+        self.reloader.reload()
+    }
+
     /// Shuts down: stop accepting, drain within the grace period, then
     /// drop what is left.
     pub async fn shutdown(self) -> ShutdownOutcome {
         let Self {
             health,
+            metrics: _,
+            reloader: _,
             phase,
             mut supervisors,
             drain_tx,
@@ -550,7 +803,8 @@ impl RunningServer {
 
 struct ListenerCtx {
     settings: ListenerSettings,
-    acceptor: TlsAcceptor,
+    acceptor: Arc<RwLock<TlsAcceptor>>,
+    metrics: Arc<MetricsRegistry>,
     router: Router,
     h1: http1::Builder,
     h2: http2::Builder<TokioExecutor>,
@@ -775,14 +1029,22 @@ async fn serve_connection(
     _drain: mpsc::Sender<()>,
 ) {
     let kind = ctx.settings.kind;
+    let _conn_guard = ctx.metrics.track_connection(kind);
+    let acceptor = ctx
+        .acceptor
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let mut tls = tokio::select! {
-        r = tokio::time::timeout(HANDSHAKE_TIMEOUT, ctx.acceptor.accept(stream)) => match r {
+        r = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => match r {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
+                ctx.metrics.record_tls_handshake_failed(kind);
                 tracing::debug!(listener = %kind, peer = %peer, error = %e, "TLS handshake failed");
                 return;
             }
             Err(_) => {
+                ctx.metrics.record_tls_handshake_failed(kind);
                 tracing::debug!(listener = %kind, peer = %peer, "TLS handshake timed out");
                 return;
             }

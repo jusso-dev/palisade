@@ -683,24 +683,18 @@ pub fn wildcard_breadth(pattern: &str) -> u32 {
 }
 
 /// Whether `path` points at a location ordinary users can write.
+///
+/// Delegates Windows paths (including traversal normalisation and documented
+/// `%WinDir%` user-writable subfolders) to `palisade_policy::static_lint`,
+/// while also flagging standard Unix shared/home temp directories.
 #[must_use]
 pub fn is_user_writable_path(path: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "/users/",
-        "%userprofile%",
-        "%appdata%",
-        "%localappdata%",
-        "%temp%",
-        "%tmp%",
-        "/windows/temp/",
-        "/programdata/",
-        "/downloads/",
-        "/tmp/",
-        "/var/tmp/",
-        "/home/",
-    ];
+    if palisade_policy::static_lint::is_user_writable_path(path, &[]).is_some() {
+        return true;
+    }
+    const UNIX_MARKERS: &[&str] = &["/tmp/", "/var/tmp/", "/home/"];
     let p = path.replace('\\', "/").to_ascii_lowercase();
-    MARKERS.iter().any(|m| p.contains(m))
+    UNIX_MARKERS.iter().any(|m| p.contains(m))
 }
 
 /// Why a rule or exception is stale (#211).

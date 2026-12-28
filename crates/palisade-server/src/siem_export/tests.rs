@@ -1961,22 +1961,92 @@ async fn destinations_route_lists_metrics() {
         super::destination::DestinationKind::HttpEventCollector,
         m,
     );
-    let token = bearer(&state, state.root_tenant_id, &["integration.view"]);
     let app = app(&state);
+
+    // Root-tenant principal with only `integration.view` (no `instance.settings_view`)
+    // must NOT see instance-wide (`tenant_id == None`) destinations.
+    let view_only_token = bearer(&state, state.root_tenant_id, &["integration.view"]);
     let (st, _, body) = call(
         &app,
         "GET",
         "/api/v1/siem/destinations",
-        &token,
+        &view_only_token,
         None,
         false,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let b = js(&body);
+    assert_eq!(
+        b["total"], 0,
+        "instance-wide destination must require instance.settings_view: {b}"
+    );
+
+    // Root-tenant principal with both `integration.view` and `instance.settings_view`
+    // sees instance-wide destinations.
+    let root_instance_token = bearer(
+        &state,
+        state.root_tenant_id,
+        &["integration.view", "instance.settings_view"],
+    );
+    let (st, _, body) = call(
+        &app,
+        "GET",
+        "/api/v1/siem/destinations",
+        &root_instance_token,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let b = js(&body);
+    assert_eq!(b["total"], 1);
     assert_eq!(b["items"][0]["kind"], "http_event_collector");
     assert_eq!(b["items"][0]["sent"], 3);
     assert!(b["items"][0].get("backlog").is_some());
+
+    // Child tenants must not see instance-wide (root) or sibling destinations,
+    // even if their token carries `instance.settings_view`.
+    let child_id = state.next_id();
+    let child = state
+        .tenants
+        .create_tenant(
+            child_id,
+            Some(state.root_tenant_id.to_string()),
+            crate::mgmt::tenants::TenantKind::Organisation,
+            "child-siem".to_owned(),
+            "Child SIEM".to_owned(),
+            crate::mgmt::tenants::TenantSettings::default(),
+            None,
+        )
+        .unwrap();
+    let m_child = Arc::new(DestinationMetrics::default());
+    m_child.add_sent(7);
+    state.siem_export.register_tenant_destination(
+        &child.id,
+        "child-hec",
+        super::destination::DestinationKind::HttpEventCollector,
+        m_child,
+    );
+    let child_tok = bearer(
+        &state,
+        child_id,
+        &["integration.view", "instance.settings_view"],
+    );
+    let (st, _, body) = call(
+        &app,
+        "GET",
+        "/api/v1/siem/destinations",
+        &child_tok,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cb = js(&body);
+    assert_eq!(cb["total"], 1);
+    assert_eq!(cb["items"][0]["name"], "child-hec");
+    assert_eq!(cb["items"][0]["sent"], 7);
 }
 
 #[test]
@@ -1994,4 +2064,121 @@ fn records_past_retention_are_dropped_without_a_pull() {
     let log = &logs[&("t1".to_owned(), SiemStream::Events)];
     assert_eq!(log.len(), 2);
     assert_eq!((log.pruned_through(), log.high_water()), (98, 100));
+}
+
+#[test]
+fn export_jobs_cap_active_and_retained_per_tenant_isolated() {
+    use super::bulk_export::{MAX_ACTIVE_JOBS_PER_TENANT, MAX_JOBS_PER_TENANT};
+
+    let jobs = ExportJobStore::new(&[9; 32], 2);
+
+    // Fill Tenant A's active queue up to MAX_ACTIVE_JOBS_PER_TENANT.
+    for i in 0..MAX_ACTIVE_JOBS_PER_TENANT {
+        let ts = i64::try_from(i).unwrap();
+        jobs.try_enqueue(format!("a-act-{i}"), "ta", "u", ExportFormat::Csv, "q", ts)
+            .unwrap();
+    }
+    assert!(!jobs.has_active_capacity("ta"));
+    assert!(matches!(
+        jobs.try_enqueue("a-over".into(), "ta", "u", ExportFormat::Csv, "q", 100),
+        Err(ExportJobError::Conflict(_))
+    ));
+
+    // Tenant B is unaffected by Tenant A hitting its active cap.
+    jobs.try_enqueue("b-keep".into(), "tb", "u", ExportFormat::Ndjson, "q", 1)
+        .unwrap();
+    assert_eq!(jobs.list("tb").len(), 1);
+
+    // Cancel Tenant A's active jobs to free slots, then finish more than MAX_JOBS_PER_TENANT jobs.
+    for i in 0..MAX_ACTIVE_JOBS_PER_TENANT {
+        jobs.cancel("ta", &format!("a-act-{i}"), 200).unwrap();
+    }
+    assert!(jobs.has_active_capacity("ta"));
+
+    for i in 0..(MAX_JOBS_PER_TENANT + 20) {
+        let id = format!("a-fin-{i:04}");
+        let ts = 300 + i64::try_from(i).unwrap();
+        jobs.try_enqueue(id.clone(), "ta", "u", ExportFormat::Csv, "q", ts)
+            .unwrap();
+        jobs.cancel("ta", &id, ts).unwrap();
+    }
+    let ta_jobs = jobs.list("ta");
+    assert_eq!(ta_jobs.len(), MAX_JOBS_PER_TENANT);
+    // Newest finished job is kept; oldest jobs were evicted; Tenant B untouched.
+    assert!(
+        jobs.get("ta", &format!("a-fin-{:04}", MAX_JOBS_PER_TENANT + 19))
+            .is_some()
+    );
+    assert!(jobs.get("ta", "a-act-0").is_none());
+    assert!(jobs.get("tb", "b-keep").is_some());
+}
+
+#[tokio::test]
+async fn exports_cancel_clears_stashed_input_and_enforces_active_cap_over_http() {
+    use super::bulk_export::MAX_ACTIVE_JOBS_PER_TENANT;
+
+    let state = MgmtState::for_tests();
+    let tid = state.root_tenant_id.to_string();
+    let token = bearer(
+        &state,
+        state.root_tenant_id,
+        &["event.export", "event.view"],
+    );
+    let app = app(&state);
+
+    // Seed MAX_ACTIVE_JOBS_PER_TENANT queued jobs with stashed inputs.
+    for i in 0..MAX_ACTIVE_JOBS_PER_TENANT {
+        let id = format!("job-queued-{i}");
+        let ts = i64::try_from(i).unwrap();
+        state
+            .siem_export
+            .jobs
+            .try_enqueue(id.clone(), &tid, "u", ExportFormat::Csv, "*", ts)
+            .unwrap();
+        state
+            .siem_export
+            .stash_export_input(&id, vec![rec(1), rec(2)]);
+    }
+
+    // Creating another export over HTTP returns 409 Conflict at active cap.
+    let (st, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/siem/exports",
+        &token,
+        Some(json!({ "format": "csv", "query": "*" })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Cancelling a queued job over HTTP drops its stashed input immediately.
+    assert!(
+        state
+            .siem_export
+            .pending_exports
+            .lock()
+            .unwrap()
+            .contains_key("job-queued-0")
+    );
+    let (st, _, body) = call(
+        &app,
+        "POST",
+        "/api/v1/siem/exports/job-queued-0/cancel",
+        &token,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(js(&body)["status"], "cancelled");
+    assert!(
+        !state
+            .siem_export
+            .pending_exports
+            .lock()
+            .unwrap()
+            .contains_key("job-queued-0"),
+        "cancelling a queued job must release its stashed input"
+    );
 }

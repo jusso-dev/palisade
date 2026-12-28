@@ -46,7 +46,7 @@ use self::dns::{
     DnsAnswer, Lookup, NameResolver, REVERSE_TIMEOUT, Resolution, ResolverCache, ReverseLookup,
 };
 use self::notify::NotifyThrottler;
-use self::redirector::{DriveMap, server_name};
+use self::redirector::{DriveMap, ShareResolution, server_name};
 
 /// The event names of this module.
 pub mod event_names {
@@ -485,18 +485,61 @@ impl NetController {
 
     /// Decides an access to a share, through a UNC path, the redirector's
     /// device path, or a mapped drive. Paths that are not on a share are
-    /// not governed.
+    /// not governed; malformed share paths fail closed (`Verdict::Deny`) for
+    /// governed profiles.
     pub fn decide_share_access(&self, req: &ShareRequest, now_ms: u64) -> Outcome {
         let Some((section, location, _)) = self.profile(&req.profile) else {
             return not_governed();
         };
-        let Some(path) = self
+        let path = match self
             .drives
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .resolve(req.session, &req.path)
-        else {
-            return not_governed();
+        {
+            ShareResolution::NotShare => return not_governed(),
+            ShareResolution::Share(path) => path,
+            ShareResolution::MalformedShare => {
+                // Verify the profile governs outbound accesses at the current location.
+                let probe = NetConnection {
+                    direction: ConnDirection::Outbound,
+                    protocol: ConnProtocol::Tcp,
+                    remote_ip: None,
+                    port: 445,
+                    names: &[],
+                    unc_path: Some(""),
+                    http_path: None,
+                };
+                if section.evaluate(&probe, &location).verdict == Verdict::NotGoverned {
+                    return not_governed();
+                }
+                let decision = NetDecision {
+                    verdict: Verdict::Deny,
+                    rule: RuleRef::None,
+                };
+                return self.finish(
+                    &section,
+                    decision,
+                    Ctx {
+                        process: req.process,
+                        session: req.session,
+                        app: &req.app,
+                        profile: &req.profile,
+                        direction: ConnDirection::Outbound,
+                        protocol: 6,
+                        local_ip: None,
+                        local_port: None,
+                        remote_ip: None,
+                        remote_port: None,
+                        hostname: None,
+                        resolution: Resolution::Redirector,
+                        destination: req.path.clone(),
+                        unc_path: Some(req.path.clone()),
+                        port: "445".to_owned(),
+                    },
+                    now_ms,
+                );
+            }
         };
         let names = vec![server_name(&path)];
         let conn = NetConnection {
@@ -645,4 +688,117 @@ fn name_could_change(section: &NetworkAppSection, decision: NetDecision) -> bool
             )
             && before(i)
     })
+}
+
+#[cfg(test)]
+mod share_security_tests {
+    use palisade_core::platform::UtcTime;
+    use palisade_policy::netapp::{
+        DestKind, NetAction, NetEntry, NetLocation, NetProtocol, NoNetLibrary,
+    };
+
+    use super::*;
+
+    fn share_req(profile: &str, path: &str) -> ShareRequest {
+        ShareRequest {
+            process: ProcessKey {
+                pid: 9,
+                created: UtcTime(1),
+            },
+            session: 1,
+            app: "cmd.exe".to_owned(),
+            profile: profile.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    fn deny_finance_section() -> NetworkAppSection {
+        NetworkAppSection {
+            entries: vec![NetEntry {
+                action: NetAction::Deny,
+                dest_kind: DestKind::Unc,
+                value: "\\\\fileserver\\finance\\*".to_owned(),
+                include_subdomains: false,
+                include_subdirs: false,
+                ports: None,
+                protocol: NetProtocol::Any,
+                url_path: None,
+                priority: 0,
+                comment: "finance share".to_owned(),
+                location: Vec::new(),
+            }],
+            ..NetworkAppSection::default()
+        }
+    }
+
+    #[test]
+    fn share_evasion_forms_and_malformed_paths_fail_closed() {
+        let c = NetController::new(IntranetDefinition::default(), DnsSettings::default());
+        c.update_section("p", &deny_finance_section(), &NoNetLibrary)
+            .unwrap();
+        c.drive_mapped(1, 'Z', "\\\\fileserver\\finance");
+
+        // All equivalent Windows share path forms must resolve and hit the deny rule.
+        for path in [
+            "\\\\?\\unc\\fileserver\\finance\\q4.xlsx",
+            "\\??\\unc\\fileserver\\finance\\q4.xlsx",
+            "\\\\.\\UNC\\fileserver\\finance\\q4.xlsx",
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\fileserver\\finance\\q4.xlsx",
+            "\\Device\\Mup\\;LanmanRedirector\\;Z:000000000001a2b3\\fileserver\\finance\\q4.xlsx",
+            "\\??\\Z:\\q4.xlsx",
+            "\\\\.\\Z:\\q4.xlsx",
+            "\\\\fileserver\\finance\\.\\q4.xlsx",
+            "Z:\\sub\\..\\q4.xlsx",
+        ] {
+            let outcome = c.decide_share_access(&share_req("p", path), 0);
+            assert_eq!(outcome.decision.verdict, Verdict::Deny, "{path}");
+            assert_eq!(outcome.decision.rule, RuleRef::Entry(0), "{path}");
+        }
+
+        // Malformed share paths must fail closed (`Verdict::Deny`), not `NotGoverned`.
+        for malformed in [
+            "Z:\\..\\..\\secret.xlsx",
+            "\\\\fileserver\\finance\\..\\other\\file.xlsx",
+            "\\\\?\\UNC\\",
+            "\\Device\\Mup\\;LanmanRedirector",
+        ] {
+            let outcome = c.decide_share_access(&share_req("p", malformed), 0);
+            assert_eq!(outcome.decision.verdict, Verdict::Deny, "{malformed}");
+            assert_eq!(
+                outcome.event.as_ref().map(|e| e.name),
+                Some(event_names::DENIED),
+                "{malformed}"
+            );
+        }
+
+        // Ungoverned profiles and non-share paths remain `NotGoverned`.
+        assert_eq!(
+            c.decide_share_access(&share_req("unknown", "Z:\\..\\..\\secret"), 0)
+                .decision
+                .verdict,
+            Verdict::NotGoverned
+        );
+        assert_eq!(
+            c.decide_share_access(&share_req("p", "C:\\Windows\\notepad.exe"), 0)
+                .decision
+                .verdict,
+            Verdict::NotGoverned
+        );
+
+        // Location-excluded profile stays `NotGoverned` even on malformed share paths.
+        let mut loc_section = deny_finance_section();
+        loc_section.location = vec![NetLocation::VpnConnected(true)];
+        c.update_section("vpn_only", &loc_section, &NoNetLibrary)
+            .unwrap();
+        c.set_location(LocationFacts {
+            vpn_connected: Some(false),
+            ..LocationFacts::default()
+        });
+        assert_eq!(
+            c.decide_share_access(&share_req("vpn_only", "Z:\\..\\..\\secret"), 0)
+                .decision
+                .verdict,
+            Verdict::NotGoverned
+        );
+    }
 }

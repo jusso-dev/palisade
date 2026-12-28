@@ -84,6 +84,10 @@ pub enum BreakGlassCredential<'a> {
     DailyCode(&'a str),
     /// Mechanism D: local CLI break-glass password.
     CliPassword(&'a str),
+    /// Local IPC credential that may be a daily code, group stop code, or CLI
+    /// password. Checks progressive lockout ONCE before running any Argon2id
+    /// hash, and avoids verifying the same password hash twice.
+    AutoLocal(&'a str),
 }
 
 impl fmt::Debug for BreakGlassCredential<'_> {
@@ -95,6 +99,7 @@ impl fmt::Debug for BreakGlassCredential<'_> {
             }
             Self::DailyCode(_) => f.write_str("BreakGlassCredential::DailyCode([REDACTED])"),
             Self::CliPassword(_) => f.write_str("BreakGlassCredential::CliPassword([REDACTED])"),
+            Self::AutoLocal(_) => f.write_str("BreakGlassCredential::AutoLocal([REDACTED])"),
         }
     }
 }
@@ -346,6 +351,89 @@ pub fn redeem_with_mechanism(
                     at,
                 )),
             }
+        }
+        BreakGlassCredential::AutoLocal(candidate) => {
+            let stop_available = policy.stopcode_enabled
+                && policy.stopcode_hash.is_some()
+                && matches!(op, Operation::Stop | Operation::Uninstall);
+            let cli_available = policy.cli_password_hash.is_some();
+            let daily_available = policy.daily_code_enabled && daily_secret.is_some();
+            if !stop_available && !cli_available && !daily_available {
+                return Err(RedeemError::MechanismDisabled);
+            }
+            // Enforce progressive lockout BEFORE running any Argon2id verification.
+            if let Err(remaining_secs) = state.lockout.check(effective_now, policy.lockout) {
+                return Err(RedeemError::LockedOut { remaining_secs });
+            }
+            // Try fast HMAC daily code first (microseconds, no Argon2id).
+            if daily_available
+                && let Some(secret) = daily_secret
+                && DailyCode::parse(candidate).is_ok()
+                && let Some(ops) = Operations::new(&[op])
+            {
+                let effective_ts = Timestamp::from_unix_micros(effective_now).unwrap_or(now);
+                let today = UtcDay::from_timestamp(effective_ts);
+                state.prune_daily_days(today.to_unix_days());
+                if let Ok(matched_day) = DailyCode::verify(
+                    secret,
+                    candidate,
+                    today,
+                    ops,
+                    policy.daily_code_tolerance_days,
+                ) {
+                    if state.was_daily_used(matched_day, op) {
+                        state.notice(Notice {
+                            kind: NoticeKind::Replay,
+                            detail: op.index(),
+                            at,
+                        });
+                        return Err(RedeemError::Replay);
+                    }
+                    state
+                        .record_daily_use(matched_day, op)
+                        .map_err(RedeemError::State)?;
+                    state.lockout.record_success();
+                    let session = open_local_session(state, op, effective_now, policy)?;
+                    state.notice(Notice {
+                        kind: NoticeKind::DailyCodeUsed,
+                        detail: op.index(),
+                        at,
+                    });
+                    return Ok(session);
+                }
+            }
+            if stop_available
+                && let Some(expected) = &policy.stopcode_hash
+                && expected.verify(candidate)
+            {
+                state.lockout.record_success();
+                let session = open_local_session(state, op, effective_now, policy)?;
+                state.notice(Notice {
+                    kind: NoticeKind::GroupStopCodeUsed,
+                    detail: op.index(),
+                    at,
+                });
+                return Ok(session);
+            }
+            if let Some(expected) = &policy.cli_password_hash
+                && expected.verify(candidate)
+            {
+                state.lockout.record_success();
+                let session = open_local_session(state, op, effective_now, policy)?;
+                state.notice(Notice {
+                    kind: NoticeKind::CliPasswordUsed,
+                    detail: op.index(),
+                    at,
+                });
+                return Ok(session);
+            }
+            Err(record_local_failure(
+                state,
+                op,
+                policy.lockout,
+                effective_now,
+                at,
+            ))
         }
     }
 }

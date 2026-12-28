@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use palisade_core::path::{NormalizedPath, PathKind, normalize as normalize_win_path};
+use palisade_core::upcase::fold as ntfs_fold;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -163,9 +165,56 @@ pub struct SignerAnchor {
     pub min_version: Option<String>,
 }
 
+/// Observed cryptographic signer and PE version-info facts for matching against [`SignerAnchor`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObservedSigner<'a> {
+    /// Verified certificate subject / publisher common name.
+    pub publisher: Option<&'a str>,
+    /// Verified leaf certificate SHA-256 thumbprint (64 hexadecimal characters).
+    pub leaf_thumbprint_sha256: Option<&'a str>,
+    /// PE version-info `ProductName`.
+    pub product: Option<&'a str>,
+    /// PE version-info `FileVersion` or `ProductVersion` (`major.minor.build.rev`).
+    pub version: Option<&'a str>,
+}
+
+/// Observed process image, cryptographic signer, and PE version-info facts for matching
+/// against [`ProcessIdentityAnchor`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObservedProcess<'a> {
+    /// Full executable image path on disk.
+    pub image_path: &'a str,
+    /// Lowercase or uppercase 64-hex SHA-256 content hash of the image, if known.
+    pub sha256_hex: Option<&'a str>,
+    /// Observed cryptographic signer and version-info facts.
+    pub signer: ObservedSigner<'a>,
+    /// PE version-info `OriginalFileName` (distinct from the mutable on-disk basename).
+    pub original_filename: Option<&'a str>,
+}
+
+/// Parses a 1-to-4 component dotted numeric version (`major[.minor[.build[.rev]]]`) into
+/// a canonical 4-part tuple for comparison.
+#[must_use]
+pub(crate) fn parse_dotted_version(raw: &str) -> Option<(u16, u16, u16, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = [0u16; 4];
+    let mut count = 0usize;
+    for seg in trimmed.split('.') {
+        if count >= 4 || seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts[count] = seg.parse::<u16>().ok()?;
+        count += 1;
+    }
+    (count >= 1).then_some((parts[0], parts[1], parts[2], parts[3]))
+}
+
 impl SignerAnchor {
     /// Returns whether this signer anchor has a non-empty publisher (≤ 256 bytes)
-    /// and a valid thumbprint if supplied.
+    /// and valid optional `leaf_thumbprint_sha256`, `product`, and `min_version`.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         let pub_ok = !self.publisher.trim().is_empty() && self.publisher.len() <= MAX_COMMENT_BYTES;
@@ -173,13 +222,76 @@ impl SignerAnchor {
             .leaf_thumbprint_sha256
             .as_deref()
             .is_none_or(is_valid_sha256_hex);
-        pub_ok && thumb_ok
+        let prod_ok = self
+            .product
+            .as_deref()
+            .is_none_or(|p| !p.trim().is_empty() && p.len() <= MAX_COMMENT_BYTES);
+        let ver_ok = self
+            .min_version
+            .as_deref()
+            .is_none_or(|v| parse_dotted_version(v).is_some());
+        pub_ok && thumb_ok && prod_ok && ver_ok
     }
 
-    /// Case-insensitive match against a verified publisher string.
+    /// Evaluates whether `observed` satisfies EVERY populated constraint on this
+    /// [`SignerAnchor`] (`publisher`, `leaf_thumbprint_sha256`, `product`, and `min_version`).
+    ///
+    /// Fails closed whenever any populated constraint is missing from `observed` or invalid.
+    #[must_use]
+    pub fn matches_observed(&self, observed: &ObservedSigner<'_>) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        if !observed
+            .publisher
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case(self.publisher.trim()))
+        {
+            return false;
+        }
+        if let Some(expected_thumb) = self.leaf_thumbprint_sha256.as_deref() {
+            let Some(obs_thumb) = observed.leaf_thumbprint_sha256 else {
+                return false;
+            };
+            if !is_valid_sha256_hex(obs_thumb) || !obs_thumb.eq_ignore_ascii_case(expected_thumb) {
+                return false;
+            }
+        }
+        if let Some(expected_product) = self.product.as_deref() {
+            let Some(obs_product) = observed.product else {
+                return false;
+            };
+            if !obs_product
+                .trim()
+                .eq_ignore_ascii_case(expected_product.trim())
+            {
+                return false;
+            }
+        }
+        if let Some(min_ver_raw) = self.min_version.as_deref() {
+            let Some(min_ver) = parse_dotted_version(min_ver_raw) else {
+                return false;
+            };
+            let Some(obs_ver) = observed.version.and_then(parse_dotted_version) else {
+                return false;
+            };
+            if obs_ver < min_ver {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Case-insensitive match against a verified publisher string when no additional
+    /// anchor fields (`leaf_thumbprint_sha256`, `product`, `min_version`) are configured.
+    ///
+    /// Fails closed (`false`) if this anchor pins `leaf_thumbprint_sha256`, `product`,
+    /// or `min_version`; callers with full signer facts should use [`Self::matches_observed`].
     #[must_use]
     pub fn matches_publisher(&self, observed_publisher: Option<&str>) -> bool {
-        observed_publisher.is_some_and(|p| p.trim().eq_ignore_ascii_case(self.publisher.trim()))
+        self.matches_observed(&ObservedSigner {
+            publisher: observed_publisher,
+            ..ObservedSigner::default()
+        })
     }
 }
 
@@ -224,28 +336,60 @@ impl ProcessIdentityAnchor {
         if let Some(orig) = self.original_filename.as_deref() {
             let trimmed = orig.trim();
             if !trimmed.is_empty() {
-                return Some(basename(trimmed).to_ascii_lowercase());
+                let norm = normalize_win_path(trimmed);
+                return Some(basename(norm.without_stream()).to_ascii_lowercase());
             }
         }
-        self.path
-            .as_deref()
-            .map(|p| basename(p).to_ascii_lowercase())
+        self.path.as_deref().map(|p| {
+            let norm = normalize_win_path(p);
+            basename(norm.without_stream()).to_ascii_lowercase()
+        })
     }
 
-    /// Evaluates whether an observed process `(image_path, sha256_hex, signer)` satisfies
-    /// every configured constraint on this identity anchor.
+    /// Returns all distinct non-empty lowercase executable basenames referenced by BOTH
+    /// [`Self::path`] and [`Self::original_filename`], with NTFS default/named streams
+    /// stripped so security deny-lists (`NEVER_DESIGNATE_PROCESSES`, script hosts,
+    /// `svchost.exe`) cannot be bypassed by pairing a forbidden `path` with a benign
+    /// `original_filename` or vice versa.
     #[must_use]
-    pub fn matches_observed(
-        &self,
-        image_path: &str,
-        sha256_hex: Option<&str>,
-        signer_publisher: Option<&str>,
-    ) -> bool {
+    pub fn candidate_basenames(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(p) = self.path.as_deref() {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                let norm = normalize_win_path(trimmed);
+                let b = basename(norm.without_stream()).trim().to_ascii_lowercase();
+                if !b.is_empty() {
+                    out.push(b);
+                }
+            }
+        }
+        if let Some(orig) = self.original_filename.as_deref() {
+            let trimmed = orig.trim();
+            if !trimmed.is_empty() {
+                let norm = normalize_win_path(trimmed);
+                let b = basename(norm.without_stream()).trim().to_ascii_lowercase();
+                if !b.is_empty() && !out.contains(&b) {
+                    out.push(b);
+                }
+            }
+        }
+        out
+    }
+
+    /// Evaluates whether an [`ObservedProcess`] satisfies every configured constraint on
+    /// this identity anchor, including all populated [`SignerAnchor`] pins and the PE
+    /// `OriginalFileName` (never compared against the mutable on-disk filename).
+    #[must_use]
+    pub fn matches_process(&self, observed: &ObservedProcess<'_>) -> bool {
         if self.is_empty() {
             return false;
         }
         if let Some(expected_hash) = self.sha256.as_deref() {
-            let Some(obs) = sha256_hex else {
+            if !is_valid_sha256_hex(expected_hash) {
+                return false;
+            }
+            let Some(obs) = observed.sha256_hex else {
                 return false;
             };
             if !obs.eq_ignore_ascii_case(expected_hash) {
@@ -253,21 +397,56 @@ impl ProcessIdentityAnchor {
             }
         }
         if let Some(signer) = &self.signer
-            && !signer.matches_publisher(signer_publisher)
+            && !signer.matches_observed(&observed.signer)
         {
             return false;
         }
         if let Some(pattern) = self.path.as_deref()
-            && !wildcard_path_matches(pattern, image_path)
+            && !wildcard_path_matches(pattern, observed.image_path)
         {
             return false;
         }
-        if let Some(orig) = self.original_filename.as_deref()
-            && !basename(image_path).eq_ignore_ascii_case(basename(orig))
-        {
-            return false;
+        if let Some(orig) = self.original_filename.as_deref() {
+            let expected = orig.trim();
+            if expected.is_empty() || expected.contains(['\\', '/', ':']) {
+                return false;
+            }
+            let Some(obs_orig) = observed.original_filename else {
+                return false;
+            };
+            let obs_trimmed = obs_orig.trim();
+            if obs_trimmed.is_empty()
+                || obs_trimmed.contains(['\\', '/', ':'])
+                || !obs_trimmed.eq_ignore_ascii_case(expected)
+            {
+                return false;
+            }
         }
         true
+    }
+
+    /// Evaluates whether an observed process `(image_path, sha256_hex, signer)` satisfies
+    /// every configured constraint on this identity anchor.
+    ///
+    /// Fails closed whenever this anchor configures `original_filename` or extra
+    /// [`SignerAnchor`] fields (`leaf_thumbprint_sha256`, `product`, `min_version`);
+    /// pass full process facts via [`Self::matches_process`].
+    #[must_use]
+    pub fn matches_observed(
+        &self,
+        image_path: &str,
+        sha256_hex: Option<&str>,
+        signer_publisher: Option<&str>,
+    ) -> bool {
+        self.matches_process(&ObservedProcess {
+            image_path,
+            sha256_hex,
+            signer: ObservedSigner {
+                publisher: signer_publisher,
+                ..ObservedSigner::default()
+            },
+            original_filename: None,
+        })
     }
 }
 
@@ -385,34 +564,100 @@ pub fn basename(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-/// Returns whether `path` is a valid Windows absolute drive, UNC, or known-variable path.
+/// Returns whether `raw` contains a `..` parent-directory traversal component (even if
+/// suffixed with an NTFS stream selector such as `..::$INDEX_ALLOCATION`).
+#[must_use]
+pub(crate) fn has_parent_dir_segment(raw: &str) -> bool {
+    raw.split(['\\', '/']).any(|seg| {
+        let base = seg.split(':').next().unwrap_or(seg);
+        base == ".."
+    })
+}
+
+/// Returns whether a normalized path carries a named NTFS Alternate Data Stream (either on
+/// the final component or on an intermediate component).
+#[must_use]
+pub(crate) fn has_named_ads(norm: &NormalizedPath) -> bool {
+    if norm.stream().is_some() {
+        return true;
+    }
+    let tail = norm.as_str().get(norm.root().len()..).unwrap_or("");
+    tail.contains(':')
+}
+
+/// Normalizes a raw Windows path for safe matching, rejecting NUL bytes, `..` traversal
+/// components, and named Alternate Data Streams.
+fn normalize_safe_path(raw: &str) -> Option<NormalizedPath> {
+    if raw.is_empty() || raw.contains('\0') || has_parent_dir_segment(raw) {
+        return None;
+    }
+    let norm = normalize_win_path(raw);
+    if has_named_ads(&norm) {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Checks that two normalized paths share the same [`PathKind`] (so UNC paths can never
+/// match drive/local/device paths) and compatible relative root prefixes.
+fn compatible_path_kinds(a: &NormalizedPath, b: &NormalizedPath) -> bool {
+    if a.kind() != b.kind() {
+        return false;
+    }
+    if a.kind() == PathKind::Relative {
+        return a.root().eq_ignore_ascii_case(b.root());
+    }
+    true
+}
+
+/// Returns whether `path` is a valid Windows absolute drive, UNC, or known-variable path
+/// without `..` traversal or named Alternate Data Streams.
 #[must_use]
 pub fn is_absolute_windows_path(path: &str) -> bool {
+    if path.contains('\0') || has_parent_dir_segment(path) {
+        return false;
+    }
+    let norm = normalize_win_path(path);
+    if has_named_ads(&norm) {
+        return false;
+    }
     let bytes = path.as_bytes();
     let is_drive = bytes.len() >= 3
         && bytes.first().is_some_and(u8::is_ascii_alphabetic)
         && bytes.get(1) == Some(&b':')
         && bytes.get(2) == Some(&b'\\');
-    let is_unc = path.starts_with(r"\\") && path.len() > 4;
+    let is_unc = path.starts_with(r"\\") && path.len() > 4 && norm.kind() == PathKind::Unc;
     let is_var = path.starts_with('%') && path.get(1..).is_some_and(|rest| rest.contains("%\\"));
     is_drive || is_unc || is_var
 }
 
-/// Case-insensitive Windows path wildcard matcher (`*` matches within one path component,
-/// `?` matches one non-separator character).
+/// Case-insensitive (NTFS `$UpCase`) Windows path wildcard matcher (`*` matches within one
+/// path component, `?` matches one non-separator character).
+///
+/// Normalizes both `pattern` and `candidate` via [`palisade_core::path::normalize`],
+/// unifies `/` to `\`, preserves [`PathKind`] (preventing UNC/local conflation), and
+/// fails closed on `..` traversal components or named Alternate Data Streams.
 #[must_use]
 pub fn wildcard_path_matches(pattern: &str, candidate: &str) -> bool {
-    let p_segs: Vec<&str> = pattern
-        .trim_end_matches('\\')
+    let (Some(p_norm), Some(c_norm)) =
+        (normalize_safe_path(pattern), normalize_safe_path(candidate))
+    else {
+        return false;
+    };
+    if !compatible_path_kinds(&p_norm, &c_norm) {
+        return false;
+    }
+    let p_segs: Vec<&str> = p_norm
+        .as_str()
         .split('\\')
         .filter(|s| !s.is_empty())
         .collect();
-    let c_segs: Vec<&str> = candidate
-        .trim_end_matches('\\')
+    let c_segs: Vec<&str> = c_norm
+        .as_str()
         .split('\\')
         .filter(|s| !s.is_empty())
         .collect();
-    if p_segs.len() != c_segs.len() {
+    if p_segs.is_empty() || p_segs.len() != c_segs.len() {
         return false;
     }
     p_segs
@@ -421,13 +666,30 @@ pub fn wildcard_path_matches(pattern: &str, candidate: &str) -> bool {
         .all(|(p, c)| wildcard_segment_matches(p, c))
 }
 
-/// Case-insensitive prefix/wildcard directory matcher for scope paths.
+/// Case-insensitive (NTFS `$UpCase`) prefix/wildcard directory matcher for scope paths.
+///
+/// Normalizes both `scope` and `candidate` via [`palisade_core::path::normalize`],
+/// unifies `/` to `\`, preserves [`PathKind`] (preventing UNC/local conflation), and
+/// fails closed on `..` traversal components or named Alternate Data Streams.
 #[must_use]
 pub fn path_under_scope(scope: &str, candidate: &str, include_subfolders: bool) -> bool {
-    let s_clean = scope.trim_end_matches('\\');
-    let c_clean = candidate.trim_end_matches('\\');
-    let s_segs: Vec<&str> = s_clean.split('\\').filter(|s| !s.is_empty()).collect();
-    let c_segs: Vec<&str> = c_clean.split('\\').filter(|s| !s.is_empty()).collect();
+    let (Some(s_norm), Some(c_norm)) = (normalize_safe_path(scope), normalize_safe_path(candidate))
+    else {
+        return false;
+    };
+    if !compatible_path_kinds(&s_norm, &c_norm) {
+        return false;
+    }
+    let s_segs: Vec<&str> = s_norm
+        .as_str()
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let c_segs: Vec<&str> = c_norm
+        .as_str()
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .collect();
     if s_segs.is_empty() || c_segs.len() < s_segs.len() {
         return false;
     }
@@ -441,17 +703,17 @@ pub fn path_under_scope(scope: &str, candidate: &str, include_subfolders: bool) 
 }
 
 fn wildcard_segment_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<u8> = pattern.bytes().map(|b| b.to_ascii_lowercase()).collect();
-    let t: Vec<u8> = text.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    let p: Vec<char> = ntfs_fold(pattern).chars().collect();
+    let t: Vec<char> = ntfs_fold(text).chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
     while ti < t.len() {
         if let Some(&pc) = p.get(pi)
-            && (pc == b'?' || pc == t[ti])
+            && (pc == '?' || pc == t[ti])
         {
             pi += 1;
             ti += 1;
-        } else if p.get(pi) == Some(&b'*') {
+        } else if p.get(pi) == Some(&'*') {
             star_p = Some(pi);
             pi += 1;
             star_t = ti;
@@ -463,7 +725,7 @@ fn wildcard_segment_matches(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while p.get(pi) == Some(&b'*') {
+    while p.get(pi) == Some(&'*') {
         pi += 1;
     }
     pi == p.len()
@@ -538,46 +800,153 @@ mod tests {
             path: Some(r"C:\Program Files\App?\bin\*.exe".to_owned()),
             signer: Some(SignerAnchor {
                 publisher: "Example Org".to_owned(),
-                product: None,
+                product: Some("Example Tool".to_owned()),
                 leaf_thumbprint_sha256: Some("a".repeat(64)),
-                min_version: None,
+                min_version: Some("2.1.0.0".to_owned()),
             }),
             sha256: Some("b".repeat(64)),
             original_filename: Some("tool.exe".to_owned()),
         };
         assert!(full.has_strong_anchor());
         assert_eq!(full.executable_basename().as_deref(), Some("tool.exe"));
-        assert!(full.matches_observed(
+        assert_eq!(
+            full.candidate_basenames(),
+            vec!["*.exe".to_owned(), "tool.exe".to_owned()]
+        );
+
+        // Legacy matches_observed fails closed when leaf_thumbprint_sha256/product/min_version/original_filename are pinned
+        assert!(!full.matches_observed(
             r"C:\Program Files\App1\bin\tool.exe",
             Some(&"B".repeat(64)),
             Some("Example Org")
         ));
-        // Missing/mismatched sha256, signer, path, original_filename
-        assert!(!full.matches_observed(
-            r"C:\Program Files\App1\bin\tool.exe",
-            None,
-            Some("Example Org")
-        ));
-        assert!(!full.matches_observed(
-            r"C:\Program Files\App1\bin\tool.exe",
-            Some(&"c".repeat(64)),
-            Some("Example Org")
-        ));
-        assert!(!full.matches_observed(
-            r"C:\Program Files\App1\bin\tool.exe",
-            Some(&"b".repeat(64)),
-            Some("Other")
-        ));
-        assert!(!full.matches_observed(
-            r"C:\Other\tool.exe",
-            Some(&"b".repeat(64)),
-            Some("Example Org")
-        ));
-        assert!(!full.matches_observed(
-            r"C:\Program Files\App1\bin\other.exe",
-            Some(&"b".repeat(64)),
-            Some("Example Org")
-        ));
+
+        let good_proc = ObservedProcess {
+            image_path: r"C:\Program Files\App1\bin\renamed_on_disk.exe",
+            sha256_hex: Some(&"B".repeat(64)),
+            signer: ObservedSigner {
+                publisher: Some("Example Org"),
+                leaf_thumbprint_sha256: Some(&"A".repeat(64)),
+                product: Some("example tool"),
+                version: Some("2.1.5.0"),
+            },
+            original_filename: Some("TOOL.EXE"),
+        };
+        assert!(full.matches_process(&good_proc));
+
+        // Spoofing on-disk filename without matching PE OriginalFileName fails closed
+        assert!(!full.matches_process(&ObservedProcess {
+            image_path: r"C:\Program Files\App1\bin\tool.exe",
+            original_filename: Some("other.exe"),
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            image_path: r"C:\Program Files\App1\bin\tool.exe",
+            original_filename: None,
+            ..good_proc
+        }));
+        // Missing/mismatched sha256, signer thumbprint/product/version, path
+        assert!(!full.matches_process(&ObservedProcess {
+            sha256_hex: None,
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            sha256_hex: Some(&"c".repeat(64)),
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            signer: ObservedSigner {
+                publisher: Some("Other"),
+                ..good_proc.signer
+            },
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            signer: ObservedSigner {
+                leaf_thumbprint_sha256: Some(&"f".repeat(64)),
+                ..good_proc.signer
+            },
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            signer: ObservedSigner {
+                leaf_thumbprint_sha256: None,
+                ..good_proc.signer
+            },
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            signer: ObservedSigner {
+                product: Some("Wrong Product"),
+                ..good_proc.signer
+            },
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            signer: ObservedSigner {
+                product: None,
+                ..good_proc.signer
+            },
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            signer: ObservedSigner {
+                version: Some("2.0.9.9"),
+                ..good_proc.signer
+            },
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            signer: ObservedSigner {
+                version: None,
+                ..good_proc.signer
+            },
+            ..good_proc
+        }));
+        assert!(!full.matches_process(&ObservedProcess {
+            image_path: r"C:\Other\tool.exe",
+            ..good_proc
+        }));
+
+        // Invalid SignerAnchor / ProcessIdentityAnchor constraints fail closed
+        let bad_signer = SignerAnchor {
+            publisher: "Org".to_owned(),
+            product: Some("   ".to_owned()),
+            leaf_thumbprint_sha256: None,
+            min_version: Some("not-a-ver".to_owned()),
+        };
+        assert!(!bad_signer.is_valid());
+        assert!(!bad_signer.matches_observed(&good_proc.signer));
+        assert_eq!(parse_dotted_version(""), None);
+        assert_eq!(parse_dotted_version("1.2.3.4.5"), None);
+        assert_eq!(parse_dotted_version("1.a"), None);
+        assert_eq!(parse_dotted_version("2.1"), Some((2, 1, 0, 0)));
+
+        let bad_hash_anchor = ProcessIdentityAnchor {
+            sha256: Some("short".to_owned()),
+            ..ProcessIdentityAnchor::default()
+        };
+        assert!(!bad_hash_anchor.matches_observed(r"C:\a.exe", Some("short"), None));
+
+        let bad_orig_anchor = ProcessIdentityAnchor {
+            original_filename: Some(r"sub\tool.exe".to_owned()),
+            ..ProcessIdentityAnchor::default()
+        };
+        assert!(!bad_orig_anchor.matches_process(&good_proc));
+
+        // Publisher-only anchor works with matches_observed
+        let pub_only = ProcessIdentityAnchor {
+            path: Some(r"C:\Tools\helper.exe".to_owned()),
+            signer: Some(SignerAnchor {
+                publisher: "Example Org".to_owned(),
+                product: None,
+                leaf_thumbprint_sha256: None,
+                min_version: None,
+            }),
+            sha256: None,
+            original_filename: None,
+        };
+        assert!(pub_only.matches_observed(r"C:\Tools\helper.exe", None, Some("Example Org")));
 
         // Blank original_filename falls back to path basename
         let blank_orig = ProcessIdentityAnchor {
@@ -599,7 +968,7 @@ mod tests {
             TrustResolution::Untrusted
         );
 
-        // Path helpers: segment mismatch, wildcard backtracking, include_subfolders=false
+        // Path helpers: normalization, `..`/ADS rejection, PathKind preservation, NTFS case folding
         assert!(!wildcard_path_matches(r"C:\a\b.exe", r"C:\a\b\c.exe"));
         assert!(wildcard_path_matches(
             r"C:\a\*foo*bar\t?.exe",
@@ -615,6 +984,57 @@ mod tests {
             r"C:\Apps\sub\tool.exe",
             false
         ));
+        // Forward slashes cannot bypass include_subfolders=false
+        assert!(!path_under_scope(r"C:\Apps", "C:/Apps/sub/tool.exe", false));
+        assert!(path_under_scope(r"C:\Apps", "C:/Apps/sub/tool.exe", true));
+        // `..` traversal and named ADS are rejected
+        assert!(!path_under_scope(
+            r"C:\Apps",
+            r"C:\Apps\..\Windows\cmd.exe",
+            true
+        ));
+        assert!(!path_under_scope(
+            r"C:\Apps",
+            r"C:\Apps\..::$INDEX_ALLOCATION\cmd.exe",
+            true
+        ));
+        assert!(!path_under_scope(
+            r"C:\Apps",
+            r"C:\Apps\tool.exe:evil",
+            true
+        ));
+        assert!(!path_under_scope(
+            r"C:\Apps",
+            r"C:\Apps\dir:ads\tool.exe",
+            true
+        ));
+        assert!(!wildcard_path_matches(
+            r"C:\Apps\*.exe",
+            r"C:\Apps\..\Apps\tool.exe"
+        ));
+        // UNC vs Drive vs Relative PathKind preserved (never conflated)
+        assert!(!path_under_scope(
+            r"\\srv\share\apps",
+            r"C:\srv\share\apps\tool.exe",
+            true
+        ));
+        assert!(!path_under_scope(r"C:\Apps", r"\\C:\Apps\tool.exe", true));
+        assert!(!wildcard_path_matches(r"\Apps\a.exe", r"Apps\a.exe"));
+        assert!(wildcard_path_matches(
+            r"%ProgramFiles%\App\tool.exe",
+            r"%ProgramFiles%\App\tool.exe"
+        ));
+        // NTFS $UpCase case folding (non-ASCII letters fold like NTFS, long-s stays distinct)
+        assert!(wildcard_path_matches(
+            r"C:\Übung\Привет?.exe",
+            r"c:\ÜBUNG\привет1.EXE"
+        ));
+        assert!(!wildcard_path_matches(
+            r"C:\Apps\SETUP.EXE",
+            "C:\\Apps\\\u{17f}etup.exe"
+        ));
+        assert!(!is_absolute_windows_path(r"C:\Apps\..\Windows\cmd.exe"));
+        assert!(!is_absolute_windows_path(r"C:\Apps\tool.exe:ads"));
         assert!(!path_under_scope("", r"C:\Apps\tool.exe", true));
         assert!(is_valid_sha256_hex(&"0123456789abcdef".repeat(4)));
         assert!(!is_valid_sha256_hex("short"));

@@ -72,6 +72,12 @@ pub enum SupportAccessLevel {
 pub const MIN_EVENT_RETENTION_DAYS: u32 = crate::lookback::MAX_PERIOD_DAYS;
 /// The longest time events can be kept, in days.
 pub const MAX_EVENT_RETENTION_DAYS: u32 = 3650;
+/// Minimum audit log retention in days (7 years).
+pub const MIN_AUDIT_RETENTION_DAYS: u32 = 2555;
+/// Minimum required policy reviewers.
+pub const MIN_REQUIRED_REVIEWERS: u8 = 1;
+/// Maximum required policy reviewers.
+pub const MAX_REQUIRED_REVIEWERS: u8 = 3;
 
 /// Tenant security, retention, and workflow settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -291,6 +297,17 @@ pub fn validate_tenant_settings(settings: &TenantSettings) -> Result<(), TenantE
              {MAX_EVENT_RETENTION_DAYS}"
         )));
     }
+    if settings.retention_days_audit < MIN_AUDIT_RETENTION_DAYS {
+        return Err(TenantError::Validation(format!(
+            "retention_days_audit must be at least {MIN_AUDIT_RETENTION_DAYS} days (7 years)"
+        )));
+    }
+    if !(MIN_REQUIRED_REVIEWERS..=MAX_REQUIRED_REVIEWERS).contains(&settings.required_reviewers) {
+        return Err(TenantError::Validation(format!(
+            "required_reviewers must be between {MIN_REQUIRED_REVIEWERS} and \
+             {MAX_REQUIRED_REVIEWERS}"
+        )));
+    }
     Ok(())
 }
 
@@ -508,6 +525,15 @@ impl TenantStore {
                     )));
                 }
             }
+        }
+        let mut settings = settings;
+        // Support-access dials and PINs may only be enabled explicitly via the
+        // step-up `set_support_access` boundary, never inherited on create/clone.
+        settings.support_access = SupportAccessLevel::None;
+        settings.support_expires_secs = None;
+        settings.support_pin_hash = None;
+        if cloned_from_template.is_some() {
+            settings.domains.clear();
         }
         let tenant = Tenant {
             id: id.to_string(),
@@ -828,5 +854,75 @@ mod tests {
         for good in ["10.0.0.0/8", "fd00::/8", "100.64.0.7", "::1"] {
             assert!(valid_ip_rule(good), "{good}");
         }
+    }
+
+    #[test]
+    fn create_tenant_scrubs_support_access_template_domains_and_enforces_settings_bounds() {
+        let store = TenantStore::default();
+        let root = store.ensure_root(test_uuid(10), "root", "Root");
+
+        // Invalid retention_days_audit (< 2555) and required_reviewers (0 or 4) rejected.
+        let bad_audit = TenantSettings {
+            retention_days_audit: MIN_AUDIT_RETENTION_DAYS - 1,
+            ..TenantSettings::default()
+        };
+        assert!(matches!(
+            validate_tenant_settings(&bad_audit),
+            Err(TenantError::Validation(_))
+        ));
+        for bad_rev in [0u8, 4u8] {
+            let s = TenantSettings {
+                required_reviewers: bad_rev,
+                ..TenantSettings::default()
+            };
+            assert!(matches!(
+                validate_tenant_settings(&s),
+                Err(TenantError::Validation(_))
+            ));
+        }
+
+        // create_tenant always scrubs support_access / expiry / pin_hash, and clears
+        // domains when cloned from a template.
+        let polluted = TenantSettings {
+            domains: vec!["template.example".to_owned()],
+            support_access: SupportAccessLevel::Full,
+            support_expires_secs: Some(9_999_999),
+            support_pin_hash: Some("deadbeef".to_owned()),
+            retention_days_audit: MIN_AUDIT_RETENTION_DAYS,
+            required_reviewers: 2,
+            ..TenantSettings::default()
+        };
+        let cloned = store
+            .create_tenant(
+                test_uuid(11),
+                Some(root.id.clone()),
+                TenantKind::Organisation,
+                "cloned-org".to_owned(),
+                "Cloned Org".to_owned(),
+                polluted.clone(),
+                Some("tpl-1".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(cloned.settings.support_access, SupportAccessLevel::None);
+        assert_eq!(cloned.settings.support_expires_secs, None);
+        assert_eq!(cloned.settings.support_pin_hash, None);
+        assert!(cloned.settings.domains.is_empty());
+
+        // Non-template creation still scrubs support access while preserving explicit domains.
+        let direct = store
+            .create_tenant(
+                test_uuid(12),
+                Some(root.id),
+                TenantKind::Organisation,
+                "direct-org".to_owned(),
+                "Direct Org".to_owned(),
+                polluted,
+                None,
+            )
+            .unwrap();
+        assert_eq!(direct.settings.support_access, SupportAccessLevel::None);
+        assert_eq!(direct.settings.support_expires_secs, None);
+        assert_eq!(direct.settings.support_pin_hash, None);
+        assert_eq!(direct.settings.domains, vec!["template.example".to_owned()]);
     }
 }

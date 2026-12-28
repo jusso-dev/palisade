@@ -783,8 +783,16 @@ fn extract_cab(
                 uncompressed.extend_from_slice(&block);
             }
         }
+        let folder_bytes = u64::try_from(uncompressed.len()).unwrap_or(u64::MAX);
+        let mut emitted_from_folder = 0_u64;
         for f in folder_files {
             debug_assert_eq!(f.folder_index, folder_idx);
+            if f.size > budget.limits().max_entry_bytes {
+                return Err(CrawlError::EntryTooLarge {
+                    path: format!("{container_path}!{}", f.name),
+                    limit: budget.limits().max_entry_bytes,
+                });
+            }
             let start =
                 usize::try_from(f.folder_offset).map_err(|_| err("folder offset overflow"))?;
             let len = usize::try_from(f.size).map_err(|_| err("file size overflow"))?;
@@ -798,6 +806,12 @@ fn extract_cab(
                         format!("file {:?} runs past folder end", f.name),
                     )
                 })?;
+            let next_emitted = emitted_from_folder.saturating_add(f.size);
+            let extra = next_emitted.saturating_sub(folder_bytes.max(emitted_from_folder));
+            if extra > 0 {
+                budget.consume_bytes(extra)?;
+            }
+            emitted_from_folder = next_emitted;
             let slice = uncompressed
                 .get(start..end)
                 .ok_or_else(|| err("short folder data"))?;
@@ -1042,6 +1056,10 @@ fn read_wim_resource(
     if header_flags & WIM_FLAG_COMPRESSION == 0 || header_flags & WIM_FLAG_XPRESS == 0 {
         return Ok(None);
     }
+    const MAX_WIM_CHUNK_SIZE: u32 = 4 * 1024 * 1024;
+    if chunk_size > MAX_WIM_CHUNK_SIZE {
+        return Err(err("WIM chunk size exceeds maximum"));
+    }
     let chunk_size = usize::try_from(chunk_size.max(32_768)).unwrap_or(32_768);
     Ok(Some(decompress_wim_xpress(
         container_path,
@@ -1116,7 +1134,15 @@ fn decompress_wim_xpress(
 }
 
 fn decode_xpress_plain(input: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected);
+    let mut out = Vec::new();
+    decode_xpress_into(&mut out, input, expected)?;
+    Some(out)
+}
+
+/// Decodes into the empty `out`, which on failure keeps what was decoded.
+fn decode_xpress_into(out: &mut Vec<u8>, input: &[u8], expected: usize) -> Option<()> {
+    // `expected` is the archive's claim: grow past this only as data arrives.
+    out.reserve(expected.min(64 * 1024));
     let (mut pos, mut flags, mut bits_left, mut nibble_pos) = (0_usize, 0_u32, 0_u8, None::<usize>);
     while out.len() < expected {
         if bits_left == 0 {
@@ -1168,7 +1194,7 @@ fn decode_xpress_plain(input: &[u8], expected: usize) -> Option<Vec<u8>> {
             out.push(*out.get(src)?);
         }
     }
-    Some(out)
+    Some(())
 }
 
 struct WimWalker<'a> {
@@ -1265,7 +1291,10 @@ fn extract_wim(
         };
         let sec_len = usize::try_from(u32_le(&meta, 0).ok_or_else(|| err("short metadata"))?)
             .map_err(|_| err("security block overflow"))?;
-        let root_off = sec_len.max(8).next_multiple_of(8);
+        let root_off = sec_len
+            .max(8)
+            .checked_next_multiple_of(8)
+            .ok_or_else(|| err("security block overflow"))?;
         let img_prefix = if img_idx == 0 {
             String::new()
         } else {
@@ -1782,5 +1811,126 @@ mod tests {
         assert_eq!(out.entries.len(), 1);
         assert_eq!(out.entries[0].virtual_path, "setup.msi!Data1.cab!app.dll");
         assert_eq!(out.entries[0].bytes, b"MZ-embedded-dll");
+    }
+
+    #[test]
+    fn cab_overlapping_files_are_charged_to_crawl_budget() {
+        // Build a valid uncompressed CAB with one 16 KiB folder and 16 CFFILE
+        // entries all pointing at offset 0 with size 16 KiB (256 KiB total).
+        let folder_len = 16 * 1024_usize;
+        let folder_data = vec![0x41_u8; folder_len];
+        let count = 16_usize;
+        let to_u32 = |n: usize| u32::try_from(n).unwrap();
+        let mut files = Vec::new();
+        for i in 0..count {
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&to_u32(folder_len).to_le_bytes());
+            rec.extend_from_slice(&0_u32.to_le_bytes()); // overlapping offset 0
+            rec.extend_from_slice(&0_u16.to_le_bytes()); // folder 0
+            rec.extend_from_slice(&[0; 6]);
+            rec.extend_from_slice(format!("dup{i}.bin").as_bytes());
+            rec.push(0);
+            files.extend_from_slice(&rec);
+        }
+        let header_len = 36_usize;
+        let folder_hdr_len = 8_usize;
+        let coff_files = header_len + folder_hdr_len;
+        let data_offset = coff_files + files.len();
+        let mut cfdata = Vec::new();
+        cfdata.extend_from_slice(&0_u32.to_le_bytes());
+        cfdata.extend_from_slice(&u16::try_from(folder_len).unwrap().to_le_bytes());
+        cfdata.extend_from_slice(&u16::try_from(folder_len).unwrap().to_le_bytes());
+        cfdata.extend_from_slice(&folder_data);
+        let total = data_offset + cfdata.len();
+
+        let mut cab = vec![0_u8; header_len];
+        cab[0..4].copy_from_slice(&CAB_MAGIC);
+        set32(&mut cab, 8, to_u32(total));
+        set32(&mut cab, 16, to_u32(coff_files));
+        cab[24] = 3;
+        cab[25] = 1;
+        set16(&mut cab, 26, 1);
+        set16(&mut cab, 28, u16::try_from(count).unwrap());
+        let mut fhdr = vec![0_u8; folder_hdr_len];
+        set32(&mut fhdr, 0, to_u32(data_offset));
+        set16(&mut fhdr, 4, 1);
+        set16(&mut fhdr, 6, 0);
+        cab.extend_from_slice(&fhdr);
+        cab.extend_from_slice(&files);
+        cab.extend_from_slice(&cfdata);
+
+        // Tight total budget: 64 KiB must reject the 256 KiB overlapping amplification.
+        let (mut budget, mut out) = (
+            CrawlBudget::new(CrawlLimits {
+                max_total_bytes: 64 * 1024,
+                max_entry_bytes: 32 * 1024,
+                ..CrawlLimits::default()
+            }),
+            CrawlOutput::default(),
+        );
+        assert_eq!(
+            crawl_archive("overlap.cab", &cab, &mut budget, &mut out),
+            Err(CrawlError::BudgetExceeded { limit: 64 * 1024 })
+        );
+
+        // Entry limit below the folder size must reject even the first file.
+        let (mut budget, mut out) = (
+            CrawlBudget::new(CrawlLimits {
+                max_total_bytes: 512 * 1024,
+                max_entry_bytes: 8 * 1024,
+                ..CrawlLimits::default()
+            }),
+            CrawlOutput::default(),
+        );
+        assert!(matches!(
+            crawl_archive("overlap.cab", &cab, &mut budget, &mut out),
+            Err(CrawlError::EntryTooLarge { limit: 8192, .. })
+        ));
+    }
+
+    #[test]
+    fn wim_rejects_oversized_chunk_size_and_truncated_xpress_without_huge_prealloc() {
+        // Oversized chunk_size in header (> 4 MiB) is rejected on compressed resources.
+        let mut header = vec![0_u8; 208];
+        header[0..8].copy_from_slice(&WIM_MAGIC);
+        set32(&mut header, 8, 208);
+        set32(&mut header, 12, 0x0001_0d00);
+        set32(&mut header, 16, WIM_FLAG_COMPRESSION | WIM_FLAG_XPRESS);
+        set32(&mut header, 20, 64 * 1024 * 1024); // 64 MiB chunk_size
+        set32(&mut header, 40, 1);
+        let mut res = [0_u8; 24];
+        set64(
+            &mut res,
+            0,
+            16 | (u64::from(WIM_RESHDR_FLAG_COMPRESSED) << 56),
+        );
+        set64(&mut res, 8, 208);
+        set64(&mut res, 16, 1024);
+        header[48..72].copy_from_slice(&res);
+        let mut wim = header;
+        wim.extend_from_slice(&[0_u8; 16]);
+        let (mut budget, mut out) = (
+            CrawlBudget::new(CrawlLimits::default()),
+            CrawlOutput::default(),
+        );
+        // The exact detail: the zero payload is also a "bad XPRESS stream".
+        assert_eq!(
+            crawl_archive("huge-chunk.wim", &wim, &mut budget, &mut out),
+            Err(malformed(
+                ArchiveKind::Wim,
+                "huge-chunk.wim",
+                "WIM chunk size exceeds maximum"
+            ))
+        );
+
+        // Truncated XPRESS stream claiming a huge expected length fails cleanly,
+        // without reserving what it claims.
+        let mut decoded = Vec::new();
+        assert!(decode_xpress_into(&mut decoded, &[0x00, 0x00], 64 * 1024 * 1024).is_none());
+        assert!(
+            decoded.capacity() < 1024 * 1024,
+            "reserved {} bytes",
+            decoded.capacity()
+        );
     }
 }

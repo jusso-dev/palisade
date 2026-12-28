@@ -865,15 +865,16 @@ fn client_in_scope(
 
 /// Permissions an API client would get from `bindings` (roles and
 /// scopes), and the permissions named explicitly as scopes. Binding tenants
-/// must be the principal's acting tenant or its descendants.
+/// must be the principal's acting tenant or its descendants. Each binding's
+/// `tenant_id` is canonicalized from slug/alias to its canonical tenant UUID.
 fn requested_client_perms(
     state: &MgmtState,
     p: &Principal,
-    bindings: &[super::CredentialBinding],
+    bindings: &mut [super::CredentialBinding],
 ) -> Result<(PermSet, PermSet), Box<Response>> {
     let mut total = PermSet::empty();
     let mut explicit = PermSet::empty();
-    for b in bindings {
+    for b in bindings.iter_mut() {
         let Some(t) = state.tenants.get(&b.tenant_id) else {
             return Err(Box::new(validation(format!(
                 "unknown tenant '{}'",
@@ -883,6 +884,7 @@ fn requested_client_perms(
         if t.id != p.acting_tenant && !state.tenants.is_descendant(&p.acting_tenant, &t.id) {
             return Err(Box::new(not_found()));
         }
+        b.tenant_id = t.id.clone();
         let ancestors = state.tenants.ancestors_of(&t.id);
         if let Some(r) = &b.role {
             let Some(role) = state.rbac.resolve_enabled_role(r, &t.id, &ancestors) else {
@@ -895,6 +897,44 @@ fn requested_client_perms(
         explicit = explicit.union(ids);
     }
     Ok((total, explicit))
+}
+
+/// Union of effective permissions across ALL of `client.bindings`, regardless
+/// of whether a binding targets `client.tenant_id`, child tenants, or
+/// `DescendantsOnly`.
+fn client_all_binding_permissions(state: &MgmtState, client: &ApiClient) -> PermSet {
+    let mut total = PermSet::empty();
+    for b in &client.bindings {
+        let target_tid = state
+            .tenants
+            .get(&b.tenant_id)
+            .map_or_else(|| b.tenant_id.clone(), |t| t.id);
+        let ancestors = state.tenants.ancestors_of(&target_tid);
+        let mut b_perms = PermSet::empty();
+        if let Some(role) = b
+            .role
+            .as_deref()
+            .and_then(|r| state.rbac.resolve_enabled_role(r, &target_tid, &ancestors))
+        {
+            b_perms = b_perms.union(role.perm_set());
+        }
+        if let Ok(scoped) = expand_scopes(&b.scopes) {
+            b_perms = b_perms.union(scoped);
+        }
+        total = total.union(super::mask_restricted(state, b_perms, &target_tid));
+        if matches!(
+            b.scope_kind,
+            crate::mgmt::rbac::ScopeKind::TenantAndDescendants
+                | crate::mgmt::rbac::ScopeKind::DescendantsOnly
+        ) {
+            for t in state.tenants.list(Some(&target_tid), true) {
+                if t.id != target_tid {
+                    total = total.union(super::client_permissions(state, client, &t.id));
+                }
+            }
+        }
+    }
+    total
 }
 
 /// Expanded scopes, and the subset named as explicit permission IDs.
@@ -952,22 +992,24 @@ fn check_grant(
     Ok(())
 }
 
-/// "Can't grant what you don't have", per binding: a session user's
-/// permissions must cover the tenants a binding reaches, not only the acting
-/// tenant. Holders of `tenant.impersonate` may act in descendants, so they
-/// may bind there too.
+/// "Can't grant what you don't have", per binding: the caller's delegable
+/// permissions must cover every target tenant and scope kind a binding
+/// reaches, without short-circuiting on `tenant.impersonate`.
 fn check_binding_reach(
     state: &MgmtState,
     p: &Principal,
     bindings: &[super::CredentialBinding],
 ) -> Result<(), Box<Response>> {
-    if p.on_behalf_of_tenant.is_some() || p.permissions.contains("tenant.impersonate") {
-        return Ok(());
-    }
     for b in bindings {
         let Some(t) = state.tenants.get(&b.tenant_id) else {
-            continue;
+            return Err(Box::new(validation(format!(
+                "unknown tenant '{}'",
+                b.tenant_id
+            ))));
         };
+        if t.id != p.acting_tenant && !state.tenants.is_descendant(&p.acting_tenant, &t.id) {
+            return Err(Box::new(not_found()));
+        }
         let ancestors = state.tenants.ancestors_of(&t.id);
         let mut wanted = PermSet::empty();
         if let Some(role) = b
@@ -985,6 +1027,11 @@ fn check_binding_reach(
             } else {
                 PermSet::empty()
             }
+        } else if p.on_behalf_of_tenant.is_some()
+            && t.id == p.acting_tenant
+            && b.scope_kind == crate::mgmt::rbac::ScopeKind::TenantOnly
+        {
+            p.permissions
         } else {
             let scope = crate::mgmt::rbac::RoleScope {
                 tenant_id: t.id.clone(),
@@ -1071,7 +1118,7 @@ async fn clients_create(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let req: NewApiClient = match serde_json::from_slice(&body) {
+    let mut req: NewApiClient = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return validation(format!("invalid body: {e}")),
     };
@@ -1082,7 +1129,7 @@ async fn clients_create(
     {
         return crate::mgmt::routes::forbidden_missing_perm("api_client.manage_any");
     }
-    let (granted, explicit) = match requested_client_perms(&state, &p, &req.bindings) {
+    let (granted, explicit) = match requested_client_perms(&state, &p, &mut req.bindings) {
         Ok(r) => r,
         Err(r) => return *r,
     };
@@ -1157,19 +1204,18 @@ async fn clients_rotate(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    // Rotation hands out a working secret, so someone else's client is held
-    // to the same ceiling as creating it.
-    if client.owner_user_id != p.id {
-        let held = super::client_permissions(&state, &client, &client.tenant_id);
-        let over = grant_ceiling_violations(held, p.permissions);
-        if !over.is_empty() {
-            return store_error(&ApiAuthError::Forbidden(
-                over.into_iter().map(str::to_owned).collect(),
-            ));
-        }
-        if let Err(r) = check_binding_reach(&state, &p, &client.bindings) {
-            return *r;
-        }
+    // Rotation hands out a working secret, so every caller (including a
+    // downgraded owner) is held to the full grant ceiling and per-target
+    // binding reach across ALL of the client's bindings.
+    let held = client_all_binding_permissions(&state, &client);
+    let over = grant_ceiling_violations(held, p.permissions);
+    if !over.is_empty() {
+        return store_error(&ApiAuthError::Forbidden(
+            over.into_iter().map(str::to_owned).collect(),
+        ));
+    }
+    if let Err(r) = check_binding_reach(&state, &p, &client.bindings) {
+        return *r;
     }
     let req: RotateReq = if body.is_empty() {
         RotateReq::default()
@@ -1216,21 +1262,35 @@ async fn set_disabled(
     id: String,
     disabled: bool,
 ) -> Response {
-    let p = match authorize_request(
-        &state,
-        &headers,
-        &Method::POST,
-        perm("api_client.manage_own"),
-        None,
-    )
-    .await
-    {
+    let access = if disabled {
+        perm("api_client.manage_own")
+    } else {
+        perm_step_up("api_client.manage_own")
+    };
+    let p = match authorize_request(&state, &headers, &Method::POST, access, None).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
-    if let Err(r) = client_in_scope(&state, &p, &id, true) {
-        return *r;
+    let client = match client_in_scope(&state, &p, &id, true) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !disabled {
+        // Re-enabling revives existing client secrets, so every caller
+        // (including a downgraded owner) is held to the full grant ceiling and
+        // per-target binding reach across ALL of the client's bindings.
+        let held = client_all_binding_permissions(&state, &client);
+        let over = grant_ceiling_violations(held, p.permissions);
+        if !over.is_empty() {
+            return store_error(&ApiAuthError::Forbidden(
+                over.into_iter().map(str::to_owned).collect(),
+            ));
+        }
+        if let Err(r) = check_binding_reach(&state, &p, &client.bindings) {
+            return *r;
+        }
     }
+    let was_disabled = client.disabled;
     let c = match state
         .api_auth
         .set_client_disabled(&id, disabled, state.now_secs())
@@ -1254,6 +1314,11 @@ async fn set_disabled(
     )
     .await
     {
+        if !disabled && was_disabled {
+            let _ = state
+                .api_auth
+                .set_client_disabled(&id, true, state.now_secs());
+        }
         return *r;
     }
     axum::Json(client_view(&c, state.now_secs())).into_response()

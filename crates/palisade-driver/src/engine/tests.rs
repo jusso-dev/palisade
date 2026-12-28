@@ -517,6 +517,8 @@ fn taskkill(e: &mut Engine, caller: u32, target: u32, now_ms: u64) -> bool {
         &HandleOp {
             caller_pid: caller,
             caller_start_key: 0,
+            duplicate_target_pid: 0,
+            duplicate_target_start_key: 0,
             target_pid: target,
             target_start_key: 0,
             thread_object: false,
@@ -550,6 +552,8 @@ fn acceptance_admin_cannot_terminate_agent_but_break_glass_can() {
         &HandleOp {
             caller_pid: 1600,
             caller_start_key: 0,
+            duplicate_target_pid: 1600,
+            duplicate_target_start_key: 0,
             target_pid: AGENT.0,
             target_start_key: 0,
             thread_object: false,
@@ -560,12 +564,35 @@ fn acceptance_admin_cannot_terminate_agent_but_break_glass_can() {
         1_001,
     );
     assert_eq!(dup.granted_access, 0);
+    // Even if a trusted or self process duplicates a handle into an untrusted recipient,
+    // protected rights are stripped.
+    let dup_to_untrusted = e.on_handle(
+        &HandleOp {
+            caller_pid: AGENT.0,
+            caller_start_key: AGENT.1,
+            duplicate_target_pid: 1600,
+            duplicate_target_start_key: 160,
+            target_pid: AGENT.0,
+            target_start_key: AGENT.1,
+            thread_object: false,
+            duplicate: true,
+            kernel_handle: false,
+            desired_access: access::PROCESS_TERMINATE | access::PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        1_001,
+    );
+    assert_eq!(
+        dup_to_untrusted.granted_access,
+        access::PROCESS_QUERY_LIMITED_INFORMATION
+    );
     // A new instance reusing the agent's PID is not protected once the
     // caller supplies its start key.
     let reused = e.on_handle(
         &HandleOp {
             caller_pid: 1600,
             caller_start_key: 160,
+            duplicate_target_pid: 0,
+            duplicate_target_start_key: 0,
             target_pid: AGENT.0,
             target_start_key: AGENT.1 + 1,
             thread_object: false,
@@ -588,12 +615,12 @@ fn acceptance_admin_cannot_terminate_agent_but_break_glass_can() {
             _ => None,
         })
         .collect();
-    assert_eq!(handles.len(), 2);
+    assert_eq!(handles.len(), 3);
     let first = handles.first().unwrap();
     assert_eq!((first.caller_pid, first.target_pid), (1600, AGENT.0));
     assert_eq!(first.stripped_access, access::PROCESS_TERMINATE);
     assert_eq!(first.target_start_key, AGENT.1);
-    assert_eq!(e.counters().handles_stripped, 2);
+    assert_eq!(e.counters().handles_stripped, 3);
 
     // E09 break-glass: maintenance may stop the agent while the window is open.
     e.break_glass(
@@ -681,6 +708,8 @@ fn policy_rules_protect_other_processes() {
         &HandleOp {
             caller_pid: 1900,
             caller_start_key: 0,
+            duplicate_target_pid: 0,
+            duplicate_target_start_key: 0,
             target_pid: 1800,
             target_start_key: 0,
             thread_object: false,
@@ -701,15 +730,17 @@ fn policy_rules_protect_other_processes() {
         remove_tags: 0,
     }));
     assert!(!taskkill(&mut e, 1800, 1900, 6));
-    // A stale start key does not change the live instance.
-    assert!(e.protect_process(&ProtectProcessMsg {
+    // A stale start key is rejected and must not overwrite or strip protection
+    // from the live instance.
+    assert!(!e.protect_process(&ProtectProcessMsg {
         abi_version: ABI_VERSION,
         pid: 1900,
         start_key: 189,
         add_tags: 0,
         remove_tags: PROCESS_TAG_POLICY_PROTECTED,
     }));
-    assert_eq!(e.contexts().get(1900).map(|c| c.start_key), Some(189));
+    assert_eq!(e.contexts().get(1900).map(|c| c.start_key), Some(190));
+    assert!(!taskkill(&mut e, 1800, 1900, 7));
 }
 
 #[test]
@@ -781,4 +812,244 @@ fn stress_many_concurrent_creates_stay_bounded() {
     }
     assert_eq!(e.contexts().len(), 64);
     assert_eq!(e.contexts().rejected(), 1_000 - 64);
+}
+
+#[test]
+fn registry_subtree_rename_and_unresolvable_fail_closed() {
+    let mut e = engine();
+    protect_agent(&mut e);
+
+    // Whole-subtree operations (RestoreKey/ReplaceKey/UnLoadKey) on ancestors of
+    // protected keys are denied to untrusted callers, even with duplicate/trailing slashes.
+    for ancestor in [
+        r"\REGISTRY\MACHINE\SOFTWARE",
+        r"\REGISTRY\MACHINE\SOFTWARE\\",
+        r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services",
+        r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\",
+    ] {
+        assert_eq!(
+            e.on_registry_subtree(
+                &write(2100, 0, RegistryOperation::SetValue, ancestor, ""),
+                1
+            ),
+            RegistryVerdict::Deny,
+            "ancestor {ancestor} must be denied"
+        );
+        // Trusted agent and System remain allowed.
+        assert_eq!(
+            e.on_registry_subtree(
+                &write(AGENT.0, AGENT.1, RegistryOperation::SetValue, ancestor, ""),
+                2
+            ),
+            RegistryVerdict::Allow
+        );
+        assert_eq!(
+            e.on_registry_subtree(&write(4, 0, RegistryOperation::DeleteKey, ancestor, ""), 3),
+            RegistryVerdict::Allow
+        );
+    }
+    // Unrelated subtrees are still allowed.
+    assert_eq!(
+        e.on_registry_subtree(
+            &write(
+                2100,
+                0,
+                RegistryOperation::SetValue,
+                r"\REGISTRY\MACHINE\SOFTWARE\OtherVendor",
+                ""
+            ),
+            4
+        ),
+        RegistryVerdict::Allow
+    );
+
+    // RenameKey checks both source and destination (parent + NewName), plus ancestors.
+    assert_eq!(
+        e.on_registry_rename(
+            &write(
+                2100,
+                0,
+                RegistryOperation::RenameKey,
+                r"\REGISTRY\MACHINE\SOFTWARE\TempKey",
+                ""
+            ),
+            "Palisade",
+            5
+        ),
+        RegistryVerdict::Deny
+    );
+    assert_eq!(
+        e.on_registry_rename(
+            &write(
+                2100,
+                0,
+                RegistryOperation::RenameKey,
+                r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\TmpSvc",
+                ""
+            ),
+            "PalisadeDriver",
+            6
+        ),
+        RegistryVerdict::Deny
+    );
+    assert_eq!(
+        e.on_registry_rename(
+            &write(
+                2100,
+                0,
+                RegistryOperation::RenameKey,
+                r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services",
+                ""
+            ),
+            "ServicesOld",
+            7
+        ),
+        RegistryVerdict::Deny
+    );
+    assert_eq!(
+        e.on_registry_rename(
+            &write(
+                2100,
+                0,
+                RegistryOperation::RenameKey,
+                r"\REGISTRY\MACHINE\SOFTWARE\Vendor\Windows NT\CurrentVersion\Tmp",
+                ""
+            ),
+            "Image File Execution Options",
+            8
+        ),
+        RegistryVerdict::Report
+    );
+
+    // Unresolvable key name lookup fails closed for untrusted callers while allowing
+    // System, trusted callers, break-glass, and disabled protection.
+    assert_eq!(
+        e.on_registry_unresolvable(2100, 0, RegistryOperation::SetValue, 9),
+        RegistryVerdict::Deny
+    );
+    assert_eq!(
+        e.on_registry_unresolvable(4, 0, RegistryOperation::SetValue, 10),
+        RegistryVerdict::Allow
+    );
+    assert_eq!(
+        e.on_registry_unresolvable(AGENT.0, AGENT.1, RegistryOperation::SetValue, 11),
+        RegistryVerdict::Allow
+    );
+    e.break_glass(
+        &BreakGlassMsg {
+            abi_version: ABI_VERSION,
+            active: 1,
+            duration_ms: 10_000,
+            reserved: 0,
+            grant_id: 99,
+        },
+        12,
+    );
+    assert_eq!(
+        e.on_registry_unresolvable(2100, 0, RegistryOperation::SetValue, 13),
+        RegistryVerdict::Report
+    );
+}
+
+#[test]
+fn context_table_exhaustion_evicts_untagged_slots_for_protected_and_rule_matched_processes() {
+    let mut e = engine();
+    let mut cfg = CallbackConfigMsg::new();
+    let target_img = file_id(99_000);
+    assert!(cfg.push_rule(MemoryAccessRule {
+        source: ProcessSelector::ANY,
+        target: ProcessSelector::image(target_img),
+        objects: RULE_OBJECT_PROCESS,
+        rights_mask: access::PROCESS_VM_READ,
+        action: MemoryAccessAction::Strip as u32,
+        reserved: 0,
+    }));
+    assert!(e.apply_config(&cfg));
+
+    // Fill all 64 slots with untrusted, untagged processes.
+    for n in 0..64u32 {
+        let pid = 10_000 + n * 4;
+        start(&mut e, pid, u64::from(n + 1), 4, r"C:\untrusted.exe");
+    }
+    assert_eq!(e.contexts().len(), 64);
+
+    // 1. E18 protect_process must evict an untagged slot and succeed.
+    assert!(e.protect_process(&ProtectProcessMsg {
+        abi_version: ABI_VERSION,
+        pid: AGENT.0,
+        start_key: AGENT.1,
+        add_tags: PROCESS_TAG_PROTECTED | PROCESS_TAG_TRUSTED,
+        remove_tags: 0,
+    }));
+    assert!(!taskkill(&mut e, 10_200, AGENT.0, 100));
+
+    // 2. A newly started E14 image-ID rule target must also evict an untagged
+    // non-rule-matched slot so its image_file_id is tracked and rules still strip.
+    start(&mut e, 99_000, 99_000, 4, r"C:\browser.exe");
+    assert!(e.contexts().get_instance(99_000, 99_000).is_some());
+    let d = e.on_handle(
+        &HandleOp {
+            caller_pid: 10_200,
+            caller_start_key: 0,
+            duplicate_target_pid: 0,
+            duplicate_target_start_key: 0,
+            target_pid: 99_000,
+            target_start_key: 99_000,
+            thread_object: false,
+            duplicate: false,
+            kernel_handle: false,
+            desired_access: access::PROCESS_VM_READ | access::PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        101,
+    );
+    assert_eq!(d.granted_access, access::PROCESS_QUERY_LIMITED_INFORMATION);
+
+    // 3. Untrusted subsystem-tagged PIDs (`PROCESS_TAG_SUBSYSTEM` alone) must NOT
+    // block `protect_process` from evicting a slot when the table is full.
+    let mut subsys_full = engine();
+    let mut msg = Box::new(ProcessCreateMsg::new(0, 0, 0, 0));
+    for n in 0..64u32 {
+        let pid = 30_000 + n * 4;
+        let mut p = info(pid, u64::from(n + 1), 4, 4, r"/bin/sh");
+        p.is_subsystem_process = true;
+        if let CreateStep::AskAgent { request_id } = subsys_full.begin_process_create(&p, &mut msg)
+        {
+            let reply = VerdictReply::new(request_id, VerdictAction::Allow, 1, 1);
+            assert!(
+                subsys_full
+                    .finish_process_create(pid, u64::from(n + 1), request_id, Some(&reply))
+                    .allow
+            );
+        }
+    }
+    assert_eq!(subsys_full.contexts().len(), 64);
+    assert!(subsys_full.protect_process(&ProtectProcessMsg {
+        abi_version: ABI_VERSION,
+        pid: AGENT.0,
+        start_key: AGENT.1,
+        add_tags: PROCESS_TAG_PROTECTED | PROCESS_TAG_TRUSTED,
+        remove_tags: 0,
+    }));
+    assert!(!taskkill(&mut subsys_full, 30_200, AGENT.0, 200));
+
+    // 4. When every slot is occupied by a protected/trusted process, protect_process
+    // never evicts existing protected entries.
+    let mut full_protected = engine();
+    for n in 0..64u32 {
+        assert!(full_protected.protect_process(&ProtectProcessMsg {
+            abi_version: ABI_VERSION,
+            pid: 20_000 + n * 4,
+            start_key: u64::from(n + 1),
+            add_tags: PROCESS_TAG_PROTECTED,
+            remove_tags: 0,
+        }));
+    }
+    assert!(!full_protected.protect_process(&ProtectProcessMsg {
+        abi_version: ABI_VERSION,
+        pid: 99_996,
+        start_key: 999,
+        add_tags: PROCESS_TAG_PROTECTED,
+        remove_tags: 0,
+    }));
+    assert_eq!(full_protected.contexts().len(), 64);
 }

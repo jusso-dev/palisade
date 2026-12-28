@@ -151,7 +151,7 @@ pub fn path_variables_matched(
             _ => folders
                 .folders(v)
                 .iter()
-                .any(|f| f.short_name_candidates().is_empty() && path.starts_with(f)),
+                .any(|f| f.short_name_candidates().is_empty() && path.is_within_dir(f)),
         };
         if hit {
             out.push(v);
@@ -245,6 +245,13 @@ mod tests {
                 &[OsDrive, UserProfile, LocalAppData, Temp],
             ),
             (r"C:\Windows\Temp\x.exe", &[OsDrive, WinDir, Temp]),
+            (
+                r"C:\Windows\System32\cmd.exe:ads",
+                &[OsDrive, WinDir, System32],
+            ),
+            // Directory-attached ADS belongs to the parent directory, not the directory itself.
+            (r"C:\Windows\System32:payload.exe", &[OsDrive, WinDir]),
+            (r"C:\Program Files:payload.exe", &[OsDrive]),
             (r"C:\Windows2\x.exe", &[OsDrive]),
             (r"D:\x.exe", &[]),
         ] {

@@ -5,8 +5,9 @@ use super::evaluate::{
     DEFAULT_PROTECTED_CHANNELS, PALISADE_SERVICES, access, active_override, alert_for_activity,
     alert_for_os_event, dacl_drifted, dacl_policy_for, decide_eventlog_clear, decide_group_change,
     decide_service, decide_uninstall, default_protected_services, detect_eventlog_command,
-    detect_package_removal, detect_uninstall, evtx_channel, file_name, is_protected_group,
-    plan_app_termination, plan_handle_access, protected_groups, revert_op, service_sddl, wildcard,
+    detect_package_removal, detect_uninstall, evtx_channel, file_name, is_os_shutdown_caller,
+    is_os_shutdown_path, is_protected_group, plan_app_termination, plan_handle_access,
+    plan_handle_access_with_system_root, protected_groups, revert_op, service_sddl, wildcard,
 };
 use super::model::{MAX_BODY_CHARS, MAX_CAPTION_CHARS, MAX_PATTERN_CHARS, MAX_RULES};
 use super::presets::{PALISADE_IMAGES, PRESET_PREFIX, apply_self_protection, self_protection};
@@ -375,6 +376,43 @@ fn detects_msi_uninstall_repair_and_modify() {
     assert!(detect_uninstall("msiexec /x {short}", &p).is_none());
     assert!(detect_uninstall("msiexec /x {never-closed", &p).is_none());
     assert!(detect_uninstall("msiexec /qn /log x.txt", &p).is_none());
+
+    // Log path carrying a decoy GUID before `/x` must not mask the protected target.
+    let decoy = "{00000000-0000-0000-0000-000000000000}";
+    let d = detect_uninstall(
+        &format!(r"msiexec /l*v C:\Temp\{decoy}.log /x {GUID} /qn"),
+        &p,
+    )
+    .unwrap();
+    assert_eq!((d.product, d.operation), (0, UninstallOperation::Uninstall));
+
+    // Inline `/X{GUID}` and `/fa{GUID}` forms, plus switch-separated positional GUID.
+    let d = detect_uninstall(&format!("msiexec /X{GUID}"), &p).unwrap();
+    assert_eq!((d.product, d.operation), (0, UninstallOperation::Uninstall));
+    let d = detect_uninstall(&format!("msiexec /fa{GUID}"), &p).unwrap();
+    assert_eq!((d.product, d.operation), (0, UninstallOperation::Repair));
+    let d = detect_uninstall(&format!("msiexec /x /qn {GUID}"), &p).unwrap();
+    assert_eq!((d.product, d.operation), (0, UninstallOperation::Uninstall));
+
+    // Multiple `/x` targets or decoy log before `/i` modify still catch the protected target.
+    let d = detect_uninstall(&format!("msiexec /x {decoy} /x {GUID}"), &p).unwrap();
+    assert_eq!((d.product, d.operation), (0, UninstallOperation::Uninstall));
+    let d = detect_uninstall(
+        &format!(r"msiexec /l*v C:\Temp\{decoy}.log /i {GUID} REMOVE=Feature"),
+        &p,
+    )
+    .unwrap();
+    assert_eq!((d.product, d.operation), (0, UninstallOperation::Modify));
+
+    // A protected GUID appearing ONLY inside a `/l*v` log path for an unrelated MSI
+    // is not treated as uninstalling the protected product.
+    assert!(
+        detect_uninstall(
+            &format!(r"msiexec /l*v C:\Temp\{GUID}.log /i C:\Temp\other.msi REMOVE=Feature"),
+            &p
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -960,6 +998,122 @@ fn detects_eventlog_commands() {
         }]
     );
     assert!(detect_eventlog_command("powershell Get-EventLog -LogName Security").is_empty());
+
+    // Chained invocations, comma-separated positional logs, switches before
+    // positional args, colon-bound `-LogName:`, and quoted channel names.
+    assert_eq!(
+        detect_eventlog_command(
+            "powershell -c \"Clear-EventLog Application; Clear-EventLog Security\""
+        ),
+        vec![
+            EventLogActivity::Clear {
+                channel: "Application".into()
+            },
+            EventLogActivity::Clear {
+                channel: "Security".into()
+            },
+        ]
+    );
+    assert_eq!(
+        detect_eventlog_command("powershell Clear-EventLog Application,Security"),
+        vec![
+            EventLogActivity::Clear {
+                channel: "Application".into()
+            },
+            EventLogActivity::Clear {
+                channel: "Security".into()
+            },
+        ]
+    );
+    assert_eq!(
+        detect_eventlog_command("powershell Clear-EventLog -Confirm Security"),
+        vec![EventLogActivity::Clear {
+            channel: "Security".into()
+        }]
+    );
+    assert_eq!(
+        detect_eventlog_command("powershell Clear-EventLog -Confirm:$false Security"),
+        vec![EventLogActivity::Clear {
+            channel: "Security".into()
+        }]
+    );
+    assert_eq!(
+        detect_eventlog_command("powershell Clear-EventLog -LogName:Security"),
+        vec![EventLogActivity::Clear {
+            channel: "Security".into()
+        }]
+    );
+    assert_eq!(
+        detect_eventlog_command(
+            "pwsh -NoProfile -ExecutionPolicy Bypass -Command \"Clear-EventLog -Log:System,Security && Remove-EventLog 'Windows PowerShell'\""
+        ),
+        vec![
+            EventLogActivity::Clear {
+                channel: "System".into()
+            },
+            EventLogActivity::Clear {
+                channel: "Security".into()
+            },
+            EventLogActivity::Clear {
+                channel: "Windows PowerShell".into()
+            },
+        ]
+    );
+    assert_eq!(
+        detect_eventlog_command(
+            r#"powershell -c "Clear-EventLog -ComputerName srv1 'OS-Windows-PowerShell/Operational'; Limit-EventLog -LogName:Security -MaximumSize 64KB""#
+        ),
+        vec![
+            EventLogActivity::Clear {
+                channel: "OS-Windows-PowerShell/Operational".into()
+            },
+            EventLogActivity::SetMaxSize {
+                channel: "Security".into(),
+                bytes: 0
+            },
+        ]
+    );
+    assert_eq!(
+        detect_eventlog_command(
+            r#"powershell "Clear-EventLog 'It''s Log', \"Quoted `\"Log\"\"\"" "#
+        ),
+        vec![
+            EventLogActivity::Clear {
+                channel: "It's Log".into()
+            },
+            EventLogActivity::Clear {
+                channel: r#"Quoted "Log""#.into()
+            },
+        ]
+    );
+    // Positional quoted scripts after startup switches, colon `-Command:`, and subexpressions.
+    for cmd in [
+        r#"powershell -NoProfile "Clear-EventLog Security""#,
+        r#"powershell -ExecutionPolicy Bypass "Clear-EventLog Security""#,
+        r#"powershell -Command:"Clear-EventLog Security""#,
+        r#"pwsh -c:"Clear-EventLog Security""#,
+        r#"powershell -c "(Clear-EventLog Security)""#,
+        r#"powershell -c "$(Clear-EventLog Security)""#,
+    ] {
+        assert_eq!(
+            detect_eventlog_command(cmd),
+            vec![EventLogActivity::Clear {
+                channel: "Security".into()
+            }],
+            "{cmd}"
+        );
+    }
+    assert_eq!(
+        detect_eventlog_command(r#"powershell -c "(Clear-EventLog Application,Security)""#),
+        vec![
+            EventLogActivity::Clear {
+                channel: "Application".into()
+            },
+            EventLogActivity::Clear {
+                channel: "Security".into()
+            },
+        ]
+    );
 }
 
 #[test]
@@ -1053,6 +1207,15 @@ fn proc(pid: u32, path: &str) -> ProcessInfo {
         path: path.into(),
         publisher: None,
         palisade_component: false,
+        os_signed: false,
+        kernel_protected: false,
+    }
+}
+
+fn os_proc(pid: u32, path: &str) -> ProcessInfo {
+    ProcessInfo {
+        os_signed: true,
+        ..proc(pid, path)
     }
 }
 
@@ -1103,8 +1266,11 @@ fn exempt_callers_keep_every_right() {
             palisade_component: true,
             ..proc(11, r"C:\Program Files\Palisade\palisade-watchdog.exe")
         },
-        proc(4, r"C:\Windows\System32\csrss.exe"),
-        proc(5, r"c:/windows/system32/WININIT.EXE"),
+        os_proc(4, r"C:\Windows\System32\csrss.exe"),
+        ProcessInfo {
+            kernel_protected: true,
+            ..proc(5, r"c:/windows/system32/WININIT.EXE")
+        },
         proc(10, r"C:\Program Files\Palisade\palisade-agent.exe"),
     ] {
         let p = plan_handle_access(
@@ -1124,19 +1290,82 @@ fn exempt_callers_keep_every_right() {
             caller.path
         );
     }
-    // A look-alike outside the system directory is not exempt.
-    let fake = proc(6, r"C:\Temp\csrss.exe");
-    let p = plan_handle_access(
+    // Spoofed paths outside `%SystemRoot%`, arbitrary drive letters (e.g. `subst Z:`),
+    // traversal segments, or unattested binaries at the real path are NOT exempt.
+    for fake in [
+        os_proc(6, r"C:\Temp\csrss.exe"),
+        ProcessInfo {
+            os_signed: true,
+            kernel_protected: true,
+            ..proc(7, r"Z:\Windows\System32\csrss.exe")
+        },
+        ProcessInfo {
+            os_signed: true,
+            kernel_protected: true,
+            ..proc(8, r"Z:\Windows\System32\wininit.exe")
+        },
+        os_proc(9, r"C:\Windows\System32\..\System32\csrss.exe"),
+        // Real path without verified OS publisher / kernel protected attestation.
+        proc(12, r"C:\Windows\System32\csrss.exe"),
+        proc(13, r"C:\Windows\System32\wininit.exe"),
+    ] {
+        let p = plan_handle_access(
+            &c,
+            &HandleRequest {
+                target: &target,
+                caller: &fake,
+                desired_access: KILL,
+            },
+            &[],
+            NOW,
+        );
+        assert_eq!(
+            p.strip,
+            access::PROCESS_TERMINATE,
+            "spoofed/unattested caller {} must be stripped",
+            fake.path
+        );
+    }
+
+    // Custom configured `%SystemRoot%` anchors strictly to that volume.
+    let d_csrss = os_proc(14, r"D:\WinOS\System32\csrss.exe");
+    let c_csrss = os_proc(15, r"C:\Windows\System32\csrss.exe");
+    let p_d = plan_handle_access_with_system_root(
         &c,
         &HandleRequest {
             target: &target,
-            caller: &fake,
+            caller: &d_csrss,
             desired_access: KILL,
         },
         &[],
         NOW,
+        r"D:\WinOS\",
     );
-    assert_eq!(p.strip, access::PROCESS_TERMINATE);
+    assert_eq!((p_d.reason, p_d.strip), (Reason::CallerExempt, 0));
+    let p_c = plan_handle_access_with_system_root(
+        &c,
+        &HandleRequest {
+            target: &target,
+            caller: &c_csrss,
+            desired_access: KILL,
+        },
+        &[],
+        NOW,
+        r"D:\WinOS",
+    );
+    assert_eq!(p_c.strip, access::PROCESS_TERMINATE);
+
+    // Malformed / relative / traversal system_root fails closed.
+    assert!(!is_os_shutdown_path(r"C:\Windows\System32\csrss.exe", ""));
+    assert!(!is_os_shutdown_path(
+        r"C:\Windows\System32\csrss.exe",
+        "Windows"
+    ));
+    assert!(!is_os_shutdown_path(
+        r"C:\Windows\System32\csrss.exe",
+        r"C:\Windows\..\Windows"
+    ));
+    assert!(!is_os_shutdown_caller(&c_csrss, ""));
 }
 
 #[test]

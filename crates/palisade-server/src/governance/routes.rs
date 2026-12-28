@@ -26,16 +26,19 @@ use super::{
 };
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{
-    ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
+    ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod,
+    NewAuditRecord, pg_list_audit,
 };
 use crate::mgmt::auth::{AccountStatus, Principal};
 use crate::mgmt::policy_lifecycle::{PolicyDocument, PolicyRevision};
+use crate::mgmt::rbac::{AuthzDecision, ResourceRef};
 use crate::mgmt::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
-    parse_query_map, problem_resp,
+    RouteAccess, audit_action_required, authorize_request, decode_json_body,
+    forbidden_missing_perm, next_id_or_500, parse_query_map, problem_resp, verify_audit_chain,
 };
 use crate::problem::Problem;
 use palisade_policy::exceptions::register::ExceptionStatus;
+use palisade_proto::events::Uuid7;
 
 /// Mounts the governance routes.
 pub fn routes() -> Router<crate::mgmt::MgmtState> {
@@ -464,6 +467,34 @@ async fn get_campaign(
     .into_response()
 }
 
+/// Checks whether `p` may edit a draft of `policy_id` in `tenant`, honouring
+/// both tenant-wide permissions and object-scoped `policy_ids` bindings for
+/// session principals (whose `p.permissions` was narrowed to tenant-wide by
+/// the enclosing route's `authorize_request(..., None)` check).
+fn can_edit_policy_draft(
+    state: &MgmtState,
+    p: &Principal,
+    tenant: &str,
+    policy_id: &str,
+    now: i64,
+) -> bool {
+    if p.on_behalf_of_tenant.is_some() || p.token_id.is_some() {
+        return p.permissions.contains("policy.edit_draft");
+    }
+    let resource = ResourceRef {
+        tenant_id: tenant.to_owned(),
+        policy_id: Some(policy_id.to_owned()),
+        ..ResourceRef::default()
+    };
+    let ancestors = state.tenants.ancestors_of(tenant);
+    matches!(
+        state
+            .rbac
+            .authorize(&p.id, "policy.edit_draft", &resource, &ancestors, now),
+        AuthzDecision::Allowed { .. }
+    )
+}
+
 /// Opens the follow-up change for modify and retire: a draft of the policy
 /// with the rule disabled (retire) or unchanged (modify), saved through the
 /// normal draft workflow so it still needs review and publish.
@@ -500,9 +531,10 @@ fn open_change(
         rule.enabled = false;
     }
     let draft_id = state.try_next_id().map_err(str::to_owned)?;
+    let author_person = state.api_auth.person_behind(reviewer);
     let draft = state
         .policies
-        .upsert_draft(draft_id, tenant, policy_id, reviewer, doc, false, now)
+        .upsert_draft(draft_id, tenant, policy_id, &author_person, doc, false, now)
         .map_err(|e| format!("{e:?}"))?;
     Ok(Some(format!("draft:{}", draft.id)))
 }
@@ -538,7 +570,20 @@ async fn post_decision(
         Err(e) => return workflow_err(&e),
     };
     if matches!(decision.decision, Decision::Modify | Decision::Retire) {
-        match open_change(&state, &tenant, &p.id, &item, decision.decision, now) {
+        if let Some((policy_id, _)) = split_rule_ref(&item.object_ref)
+            && !can_edit_policy_draft(&state, &p, &tenant, policy_id, now)
+        {
+            return forbidden_missing_perm("policy.edit_draft");
+        }
+        let author_person = state.api_auth.person_behind(&p.id);
+        match open_change(
+            &state,
+            &tenant,
+            &author_person,
+            &item,
+            decision.decision,
+            now,
+        ) {
             Ok(r) => decision.change_ref = r,
             Err(m) => {
                 return problem_resp(
@@ -844,6 +889,11 @@ async fn post_queue(State(state): State<MgmtState>, headers: HeaderMap, body: By
                     .or_default()
                     .push(rid.to_owned());
             }
+            for pid in drafts.keys() {
+                if !can_edit_policy_draft(&state, &p, &tenant, pid, now) {
+                    return forbidden_missing_perm("policy.edit_draft");
+                }
+            }
             let mut opened = Vec::new();
             for (pid, rids) in drafts {
                 let base = state
@@ -866,10 +916,16 @@ async fn post_queue(State(state): State<MgmtState>, headers: HeaderMap, body: By
                     Ok(v) => v,
                     Err(r) => return *r,
                 };
-                match state
-                    .policies
-                    .upsert_draft(draft_id, &tenant, &pid, &p.id, doc, false, now)
-                {
+                let author_person = state.api_auth.person_behind(&p.id);
+                match state.policies.upsert_draft(
+                    draft_id,
+                    &tenant,
+                    &pid,
+                    &author_person,
+                    doc,
+                    false,
+                    now,
+                ) {
                     Ok(d) => opened.push(json!({ "policy_id": pid, "draft_id": d.id })),
                     Err(e) => {
                         return problem_resp(
@@ -1001,18 +1057,54 @@ async fn verify_attestation_route(
     let signature_valid = key
         .as_ref()
         .is_some_and(|k| super::verify_attestation(&att, k));
-    let chained = att.audit_seq.is_some_and(|seq| {
-        state
-            .audit
-            .all_for_tenant(&p.acting_tenant)
-            .iter()
-            .any(|e| {
-                e.seq == seq
-                    && Some(&e.entry_hash) == att.audit_entry_hash.as_ref()
-                    && e.target_id == att.body.id
-            })
-    });
-    let chain = state.audit.verify(&p.acting_tenant);
+    let chain = match verify_audit_chain(&state, &p.acting_tenant).await {
+        Ok(v) => v,
+        Err(e) => {
+            return problem_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal-error",
+                "Audit verification failed",
+                e.to_string(),
+            );
+        }
+    };
+    let chained = match att.audit_seq {
+        Some(seq) if seq > 0 => match &state.database {
+            Some(db) => {
+                let tenant_uuid = p
+                    .acting_tenant
+                    .parse::<Uuid7>()
+                    .unwrap_or(state.root_tenant_id);
+                let entries =
+                    match pg_list_audit(db, tenant_uuid, Some(seq.saturating_sub(1)), 1).await {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            return problem_resp(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal-error",
+                                "Audit verification failed",
+                                e.to_string(),
+                            );
+                        }
+                    };
+                entries.iter().any(|e| {
+                    e.seq == seq
+                        && Some(&e.entry_hash) == att.audit_entry_hash.as_ref()
+                        && e.target_id == att.body.id
+                })
+            }
+            None => state
+                .audit
+                .all_for_tenant(&p.acting_tenant)
+                .iter()
+                .any(|e| {
+                    e.seq == seq
+                        && Some(&e.entry_hash) == att.audit_entry_hash.as_ref()
+                        && e.target_id == att.body.id
+                }),
+        },
+        _ => false,
+    };
     axum::Json(json!({
         "signature_valid": signature_valid,
         "audit_chained": chained,
@@ -1149,12 +1241,23 @@ async fn accept_risk(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let rec = match state
-        .m2_controls
-        .accept_risk(&p.acting_tenant, &id, &p.id, state.now_secs())
-    {
-        Ok(r) => r,
+    let (prev, rec) = match state.m2_controls.accept_risk_resolved(
+        &p.acting_tenant,
+        &id,
+        &p.id,
+        state.now_secs(),
+        |principal_id| state.api_auth.person_behind(principal_id),
+    ) {
+        Ok(pair) => pair,
         Err(m) if m.contains("not found") => return not_found("policy exception not found"),
+        Err(m) if m.contains("distinct second approver") => {
+            return problem_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Two-person approval required",
+                m,
+            );
+        }
         Err(m) => return problem_resp(StatusCode::CONFLICT, "conflict", "Request refused", m),
     };
     if let Err(r) = audit_action_required(
@@ -1168,13 +1271,23 @@ async fn accept_risk(
         "policy_exception",
         &rec.id,
         &rec.object_ref,
-        None,
-        Some(json!({ "risk_after": rec.risk_after, "accepted_by": rec.accepted_by })),
+        Some(json!({
+            "status": prev.status,
+            "approved_by": prev.approved_by,
+            "accepted_by": prev.accepted_by,
+        })),
+        Some(json!({
+            "status": rec.status,
+            "risk_after": rec.risk_after,
+            "approved_by": rec.approved_by,
+            "accepted_by": rec.accepted_by,
+        })),
         None,
         rec.ticket_ref.clone(),
     )
     .await
     {
+        state.m2_controls.insert_exception(prev);
         return *r;
     }
     axum::Json(rec).into_response()
@@ -1317,4 +1430,340 @@ pub async fn run_sweeper(state: MgmtState, interval: std::time::Duration) {
 #[must_use]
 pub fn console_banner(state: &MgmtState, tenant: &str) -> Option<String> {
     overdue_banner(&state.governance.campaigns(tenant), state.now_secs())
+}
+
+#[cfg(test)]
+mod sod_tests {
+    use super::*;
+    use crate::api_auth::NewPersonalToken;
+    use crate::mgmt::policy_lifecycle::PolicyRule;
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+    use axum::body::Body;
+    use axum::http::Request;
+    use palisade_policy::exceptions::register::ExceptionStatus;
+    use tower::ServiceExt as _;
+
+    fn setup_user_with_pat(
+        state: &MgmtState,
+        username: &str,
+        scopes: &[&str],
+    ) -> (String, String, String) {
+        let tenant = state.root_tenant_id.to_string();
+        let now = state.now_secs();
+        let user = state
+            .auth
+            .create_user(
+                state.next_id(),
+                username.to_owned(),
+                format!("{username}@example.test"),
+                username.to_owned(),
+                tenant.clone(),
+                "Correct-Horse-Battery-99!",
+                false,
+                false,
+            )
+            .unwrap();
+        let super_admin = state.rbac.get_role("Super Admin").unwrap();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: user.id.clone(),
+                    role_id: super_admin.id,
+                    scope: RoleScope {
+                        tenant_id: tenant.clone(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: Vec::new(),
+                        policy_ids: Vec::new(),
+                        rule_group_ids: Vec::new(),
+                    },
+                    source: BindingSource::Manual,
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    granted_by: Some("test".to_owned()),
+                },
+                None,
+            )
+            .unwrap();
+        let (_, pat_raw) = state
+            .api_auth
+            .create_pat(
+                &user.id,
+                &tenant,
+                NewPersonalToken {
+                    name: format!("{username}-pat"),
+                    scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                    expires_in_days: Some(7),
+                    ..NewPersonalToken::default()
+                },
+                now,
+            )
+            .unwrap();
+        let (_, pat2_raw) = state
+            .api_auth
+            .create_pat(
+                &user.id,
+                &tenant,
+                NewPersonalToken {
+                    name: format!("{username}-pat-2"),
+                    scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                    expires_in_days: Some(7),
+                    ..NewPersonalToken::default()
+                },
+                now,
+            )
+            .unwrap();
+        (
+            user.id,
+            format!("Bearer {}", pat_raw.expose()),
+            format!("Bearer {}", pat2_raw.expose()),
+        )
+    }
+
+    async fn call_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        auth_header: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, auth_header);
+        let req_body = match body {
+            Some(v) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(req_body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let parsed = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).into_owned() }));
+        (status, parsed)
+    }
+
+    fn test_rule(id: &str, value: &str) -> PolicyRule {
+        PolicyRule {
+            id: id.to_owned(),
+            name: format!("Rule {id}"),
+            rule_type: "path".to_owned(),
+            action: "allow".to_owned(),
+            match_value: value.to_owned(),
+            enabled: true,
+            owner: "group:app-owners".to_owned(),
+            justification: "Business application".to_owned(),
+            ticket_ref: Some("CHG-1".to_owned()),
+            review_by: None,
+            tags: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pat_cannot_bypass_sod_on_accept_risk_or_governance_drafts() {
+        let state = MgmtState::for_tests();
+        let tenant = state.root_tenant_id.to_string();
+        let now = state.now_secs();
+        let mut api_settings = state.api_auth.tenant_settings(&tenant);
+        api_settings.allow_restricted_permissions = true;
+        state
+            .api_auth
+            .set_tenant_settings(&tenant, api_settings)
+            .unwrap();
+        let scopes = &[
+            "api.use",
+            "exception.manage",
+            "exception.view",
+            "risk.accept",
+            "governance.manage",
+            "governance.review",
+            "governance.view",
+            "policy.view",
+            "policy.create",
+            "policy.edit_draft",
+            "policy.submit_for_review",
+            "policy.publish",
+        ];
+        let (alice_id, alice_pat1, alice_pat2) = setup_user_with_pat(&state, "alice", scopes);
+        let (_bob_id, bob_pat, _) = setup_user_with_pat(&state, "bob", scopes);
+        let settings = crate::config::ListenerSettings {
+            kind: crate::config::ListenerKind::Admin,
+            bind: crate::config::BindTarget::Ip([127, 0, 0, 1].into()),
+            port: 8443,
+            public_url: None,
+            body_limit: 16 * 1024 * 1024,
+            request_timeout: std::time::Duration::from_secs(30),
+            max_connections: 16,
+            client_ca_file: None,
+        };
+        let app = crate::http::apply_stack(crate::mgmt::routes::router(state.clone()), &settings);
+
+        // 1. Alice creates a blocklist exemption with PAT 1 and tries to accept risk with PAT 2.
+        let (st, ex) = call_json(
+            &app,
+            "POST",
+            "/api/v1/exceptions",
+            &alice_pat1,
+            Some(json!({
+                "kind": "blocklist_exemption",
+                "object_ref": "sha256:deadbeef",
+                "scope": { "host_id": "ws-01" },
+                "justification": "Forensic tool",
+                "risk_before": "critical",
+                "risk_after": "high",
+                "next_review_at_unix_secs": now + 86_400,
+                "expires_at_unix_secs": now + 30 * 86_400
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{ex}");
+        assert_eq!(ex["status"], "pending_approval");
+        let ex_id = ex["id"].as_str().unwrap().to_owned();
+
+        // Same person via second PAT must be rejected with 403 Forbidden (SoD check).
+        let (st, refused) = call_json(
+            &app,
+            "POST",
+            &format!("/api/v1/exceptions/{ex_id}/accept-risk"),
+            &alice_pat2,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(
+            refused["title"], "Two-person approval required",
+            "{refused}"
+        );
+        assert_eq!(
+            state
+                .m2_controls
+                .list_exceptions(&tenant)
+                .into_iter()
+                .find(|e| e.id == ex_id)
+                .unwrap()
+                .status,
+            ExceptionStatus::PendingApproval
+        );
+
+        // Distinct person (Bob) can accept risk.
+        let (st, accepted) = call_json(
+            &app,
+            "POST",
+            &format!("/api/v1/exceptions/{ex_id}/accept-risk"),
+            &bob_pat,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{accepted}");
+        assert_eq!(accepted["status"], "active");
+
+        // 2. Governance retirement draft via PAT attributes editor_id to resolved user (alice_id),
+        // preventing Alice from self-approving via her own identity or second PAT.
+        let (st, pol) = call_json(
+            &app,
+            "POST",
+            "/api/v1/policies",
+            &alice_pat1,
+            Some(json!({ "name": "GovPol" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{pol}");
+        let pol_id = pol["id"].as_str().unwrap().to_owned();
+        let rules = vec![
+            test_rule("rule-1", r"C:\Tools\a.exe"),
+            test_rule("rule-2", r"C:\Tools\b.exe"),
+        ];
+        let (st, d) = call_json(
+            &app,
+            "PUT",
+            &format!("/api/v1/policies/{pol_id}/draft"),
+            &alice_pat1,
+            Some(json!({ "document": { "rules": rules } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{d}");
+        let (st, r) = call_json(
+            &app,
+            "POST",
+            &format!("/api/v1/policies/{pol_id}/publish"),
+            &alice_pat1,
+            Some(json!({ "reason": "initial" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{r}");
+
+        let (st, queued) = call_json(
+            &app,
+            "POST",
+            "/api/v1/governance/queue",
+            &alice_pat1,
+            Some(json!({
+                "action": "propose_retirement",
+                "object_refs": [format!("rule:{pol_id}/rule-1")]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{queued}");
+        let draft = state
+            .policies
+            .active_draft(&tenant, &pol_id)
+            .expect("retirement draft should exist");
+        assert_eq!(
+            draft.editor_id, alice_id,
+            "PAT retirement draft must store resolved person_behind editor_id"
+        );
+
+        // 3. Campaign decision opening a change via PAT also resolves editor_id to alice_id.
+        let (st, campaign_body) = call_json(
+            &app,
+            "POST",
+            "/api/v1/governance/campaigns",
+            &alice_pat1,
+            Some(json!({ "name": "Q4 Review" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{campaign_body}");
+        let campaign_id = campaign_body["campaign"]["id"].as_str().unwrap().to_owned();
+        let item_id = campaign_body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["object_ref"] == format!("rule:{pol_id}/rule-2"))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (st, decision_body) = call_json(
+            &app,
+            "POST",
+            &format!("/api/v1/governance/campaigns/{campaign_id}/decisions"),
+            &alice_pat1,
+            Some(json!({
+                "item_id": item_id,
+                "decision": "retire",
+                "comment": "unused"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{decision_body}");
+        let draft = state
+            .policies
+            .active_draft(&tenant, &pol_id)
+            .expect("decision draft should exist");
+        assert_eq!(
+            draft.editor_id, alice_id,
+            "campaign open_change draft must store resolved person_behind editor_id"
+        );
+    }
 }

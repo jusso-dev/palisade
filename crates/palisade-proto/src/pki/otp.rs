@@ -578,7 +578,9 @@ pub fn verify_override_code(
         return Err(OtpError::EmptyVerificationSpace);
     }
 
-    let start_counter = last_used_counter.saturating_add(1);
+    let Some(start_counter) = last_used_counter.checked_add(1) else {
+        return Err(OtpError::Mismatch);
+    };
     let end_counter = last_used_counter.saturating_add(cfg.look_ahead);
     if start_counter > end_counter {
         return Err(OtpError::Mismatch);
@@ -786,6 +788,45 @@ mod tests {
         assert_eq!(
             verify_override_code(&ep, "123-456-7890", 0, &bad_cfg),
             Err(OtpError::InvalidLookAhead(101))
+        );
+    }
+
+    #[test]
+    fn counter_at_u64_max_is_single_use_and_never_replays() {
+        let tenant = TenantOverrideKey::from_bytes([0x5a; OTP_KEY_LEN]);
+        let ep = derive_endpoint_key(&tenant, "ep-max").unwrap();
+        let slots = DurationSlots::default();
+        let cfg = VerifyConfig::default();
+
+        let max_code = OtpCode::generate(
+            &ep,
+            slots,
+            OverrideMode::Audit,
+            60,
+            u64::MAX,
+            CodeFormat::TenDigit,
+        )
+        .unwrap()
+        .format_grouped();
+
+        // Consuming u64::MAX from last_used_counter = u64::MAX - 1 succeeds once.
+        let verified = verify_override_code(&ep, &max_code, u64::MAX - 1, &cfg).unwrap();
+        assert_eq!(verified.counter, u64::MAX);
+        assert_eq!(verified.mode, OverrideMode::Audit);
+        assert_eq!(verified.duration_minutes, 60);
+
+        // Once last_used_counter reaches u64::MAX, no counter can verify (no saturation replay).
+        assert_eq!(
+            verify_override_code(&ep, &max_code, u64::MAX, &cfg),
+            Err(OtpError::Mismatch)
+        );
+        let max_window_cfg = VerifyConfig {
+            look_ahead: MAX_LOOK_AHEAD,
+            ..cfg
+        };
+        assert_eq!(
+            verify_override_code(&ep, &max_code, u64::MAX, &max_window_cfg),
+            Err(OtpError::Mismatch)
         );
     }
 }

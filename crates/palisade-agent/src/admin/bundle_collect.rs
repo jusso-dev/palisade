@@ -437,13 +437,16 @@ pub(crate) struct PiiPseudonymiser {
 
 impl PiiPseudonymiser {
     pub(crate) fn new(now: Timestamp) -> Self {
-        let mut h = Sha256::new();
-        h.update(b"palisade-bundle-pii-v1\0");
-        h.update(now.unix_micros().to_be_bytes());
-        h.update(std::process::id().to_be_bytes());
-        let digest = h.finalize();
-        let mut salt = [0u8; 16];
-        salt.copy_from_slice(&digest[..16]);
+        let salt = palisade_proto::pki::unlock::random_nonce().unwrap_or_else(|_| {
+            let mut h = Sha256::new();
+            h.update(b"palisade-bundle-pii-v1\0");
+            h.update(now.unix_micros().to_be_bytes());
+            h.update(std::process::id().to_be_bytes());
+            let digest = h.finalize();
+            let mut fallback = [0u8; 16];
+            fallback.copy_from_slice(&digest[..16]);
+            fallback
+        });
         Self { salt }
     }
 
@@ -488,9 +491,10 @@ impl PiiPseudonymiser {
 
     fn scrub_line(&self, line: &str) -> String {
         let mut s = line.to_owned();
-        // Pseudonymise Windows/Unix home directory usernames regardless of case or path
-        // separator (`\Users\<name>\`, `/users/<name>/`, `/Users/<name>/`, `/home/<name>/`).
-        for prefix in [r"\users\", "/users/", "/home/"] {
+        // Pseudonymise Windows/Unix home directory usernames regardless of case, path
+        // separator, or JSON backslash escaping (`\\Users\\<name>\\`, `\Users\<name>\`,
+        // `/users/<name>/`, `/Users/<name>/`, `/home/<name>/`).
+        for prefix in [r"\\users\\", r"\users\", "/users/", "/home/"] {
             let mut search_from = 0;
             loop {
                 let lower = s.to_ascii_lowercase();
@@ -587,7 +591,7 @@ pub fn collect_encrypted_bundle(
     clock: &dyn Clock,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<CollectedBundle, BundleError> {
-    use crate::policy_cache::trace_store::{DecisionTraceStore, TRACES_FILE, redact_json_value};
+    use crate::policy_cache::trace_store::{DecisionTraceStore, TRACES_FILE};
 
     let r = redactor().map_err(BundleError::InvalidArchive)?;
     let now = crate::policy_cache::clamp_now(clock);
@@ -782,7 +786,7 @@ pub fn collect_encrypted_bundle(
                 let mut lines = String::new();
                 for row in store.recent(store.len(), now).into_iter().rev() {
                     if let Ok(mut value) = serde_json::to_value(row) {
-                        redact_json_value(&mut value, &r);
+                        scrub_json_value(&mut value, &r, pii.as_ref());
                         if let Ok(line) = serde_json::to_string(&value) {
                             lines.push_str(&scrub_string(&r, pii.as_ref(), &line));
                             lines.push('\n');
@@ -1242,6 +1246,19 @@ mod tests {
         // Output remains valid JSON.
         let parsed: serde_json::Value = serde_json::from_str(&pol_text).unwrap();
         assert_eq!(parsed["rules_included"], true);
+
+        // JSON-escaped Windows paths (`\\Users\\<name>\\`) must be pseudonymised,
+        // and each bundle pseudonymiser uses fresh CSPRNG entropy.
+        let p1 = PiiPseudonymiser::new(Timestamp::from_unix_micros(1_760_000_000_000_000).unwrap());
+        let p2 = PiiPseudonymiser::new(Timestamp::from_unix_micros(1_760_000_000_000_000).unwrap());
+        assert_ne!(p1.salt, p2.salt);
+        let json_line = r#"{"path":"C:\\Users\\bob.jones\\Downloads\\evil.exe"}"#;
+        let scrubbed = p1.scrub_text(json_line);
+        assert!(
+            !scrubbed.contains("bob.jones"),
+            "JSON-escaped username leaked: {scrubbed}"
+        );
+        assert!(scrubbed.contains("<user_"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

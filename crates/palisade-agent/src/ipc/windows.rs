@@ -3,12 +3,7 @@
 
 use palisade_proto::local::{AccessTier, CallerIdentity, IpcTamperLevel, Outcome};
 use std::{
-    collections::{HashMap, VecDeque},
-    fs::File,
-    io,
-    os::windows::fs::OpenOptionsExt,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    collections::VecDeque, fs::File, io, os::windows::fs::OpenOptionsExt, sync::Arc, time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -16,11 +11,16 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+use windows_sys::Win32::Security::{TokenElevation, TokenGroups, TokenUser};
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-use super::{DispatchHooks, dispatch, empty, frame_error_reply};
+use super::{
+    DispatchHooks, IPC_DRAIN_TIMEOUT, IpcRateLimit, IpcSlotGuard, IpcSlotPool, MAX_CONCURRENT_IPC,
+    dispatch, empty, frame_error_reply,
+};
 use crate::{
-    ffi::{pipe, security},
+    ffi::{Process, pipe, security},
+    platform::nt::{Record, token_groups, token_user},
     policy_cache::builtin::signed_image,
     subsystem::{
         BoxFuture, Criticality, ReportSource, Subsystem, SubsystemContext, SubsystemError,
@@ -60,38 +60,62 @@ impl CliPin {
     }
 }
 
-// Two requests per 500 ms per authenticated SID, allowing an immediate reconnect.
-// Refuse new identities if the bounded table is full.
-#[derive(Default)]
-struct RateLimit(Mutex<HashMap<String, (Instant, u8)>>);
-
-impl RateLimit {
-    fn admit(&self, sid: String) -> bool {
-        let now = Instant::now();
-        let Ok(mut entries) = self.0.lock() else {
-            return false;
-        };
-        entries.retain(|_, (seen, _)| {
-            now.saturating_duration_since(*seen) < Duration::from_millis(500)
-        });
-        if entries.len() >= 128 && !entries.contains_key(&sid) {
-            return false;
-        }
-        let (_, count) = entries.entry(sid).or_insert((now, 0));
-        if *count >= 2 {
-            return false;
-        }
-        *count += 1;
-        true
+/// Queries the connecting process's primary token SID and preliminary
+/// privilege tier immediately at accept, BEFORE reading any bytes from the
+/// pipe, so per-SID rate limits and tiered slot caps apply before an
+/// unprivileged caller can occupy a handler slot or stall on `read_request`.
+///
+/// Request authorization still uses [`pipe::caller`] after `read_request` to
+/// enforce full pipe-client impersonation and session verification.
+fn precheck_peer(process: &pipe::ClientProcess) -> io::Result<(String, AccessTier)> {
+    let proc = Process::open(process.pid)?;
+    if proc.has_exited()? || proc.creation_time()? != process.created {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
+    let token = proc.token()?;
+    let user_rec = token.information(TokenUser)?;
+    let sid = token_user(Record::new(&user_rec.bytes, user_rec.base)).map_err(io::Error::other)?;
+    let tier = if sid == "S-1-5-18" {
+        AccessTier::System
+    } else {
+        let elevated = token.dword(TokenElevation)? != 0;
+        let groups_rec = token.information(TokenGroups)?;
+        let groups = token_groups(Record::new(&groups_rec.bytes, groups_rec.base))
+            .map_err(io::Error::other)?;
+        let is_admin = groups
+            .iter()
+            .any(|g| !g.deny_only && g.sid == "S-1-5-32-544");
+        if elevated && is_admin {
+            AccessTier::Admin
+        } else {
+            AccessTier::Interactive
+        }
+    };
+    Ok((sid, tier))
 }
 
+fn active_signed_policy_settings(
+    active: &crate::policy_cache::Active,
+) -> Option<crate::settings::PolicySettings> {
+    use palisade_proto::policy_bundle::select::Load;
+    matches!(
+        active.load(),
+        Load::Active { signed: true, .. } | Load::Previous(_)
+    )
+    .then(|| {
+        let snapshot = active.policy();
+        crate::settings::PolicySettings::from_policy(&snapshot.policy().document().policy.settings)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     mut server: NamedPipeServer,
     process: Arc<pipe::ClientProcess>,
     signed_cli: bool,
     predates_listener: bool,
-    limits: Arc<RateLimit>,
+    prechecked_sid: String,
+    _slot: IpcSlotGuard,
     report: Option<ReportSource>,
     diagnostics: Arc<Diagnostics>,
 ) -> io::Result<()> {
@@ -116,22 +140,29 @@ async fn serve(
     } else {
         AccessTier::Interactive
     };
-    let reply = if limits.admit(peer.sid) {
+    let reply = if peer.sid == prechecked_sid {
         let caller = CallerIdentity {
             tier,
             signed_caller: signed_cli,
             predates_listener,
         };
         let guard = diagnostics.guard.as_deref();
+        let cache = &diagnostics.cache;
         let hooks = DispatchHooks {
             report: Box::new(move || report.and_then(|r| r())),
             config_show: Box::new(move |caller_tier| {
                 let loaded = crate::config::load(None).map_err(|_| Outcome::Unavailable)?;
-                let unlocked =
-                    guard.is_some_and(|g| g.allows(palisade_proto::pki::unlock::Operation::Stop));
-                crate::admin::config_text_checked(&loaded, None, caller_tier, unlocked, |k| {
-                    std::env::var(k).ok()
-                })
+                let active = cache.current();
+                let policy = active_signed_policy_settings(&active);
+                let unlocked = guard
+                    .is_some_and(|g| g.allows(palisade_proto::pki::unlock::Operation::Maintenance));
+                crate::admin::config_text_checked(
+                    &loaded,
+                    policy.as_ref(),
+                    caller_tier,
+                    unlocked,
+                    |k| std::env::var(k).ok(),
+                )
                 .map_err(|_| Outcome::Denied)
             }),
             unlock: Box::new(|op, token| {
@@ -194,9 +225,10 @@ async fn serve(
     let size = u32::try_from(data.len()).map_err(io::Error::other)?;
     server.write_u32_le(size).await?;
     server.write_all(&data).await?;
-    // Overlapped writes may be buffered. Keep the instance alive until
-    // the client consumes the frame and closes (or its deadline expires).
-    let _ = server.read_u8().await;
+    // Overlapped writes may be buffered. Keep the instance alive briefly until
+    // the client consumes the frame and closes, bounded by IPC_DRAIN_TIMEOUT so
+    // a stalled client cannot pin a handler slot.
+    let _ = timeout(IPC_DRAIN_TIMEOUT, server.read_u8()).await;
     Ok(())
 }
 
@@ -271,7 +303,8 @@ impl Subsystem for Diagnostics {
             let pin = tokio::task::spawn_blocking(CliPin::load)
                 .await
                 .map_err(|_| SubsystemError::new("could not measure installed CLI"))?;
-            let limits = Arc::new(RateLimit::default());
+            let limits = IpcRateLimit::default();
+            let slots = Arc::new(IpcSlotPool::default());
             let mut recent: VecDeque<Arc<pipe::ClientProcess>> = VecDeque::new();
             let mut clients = JoinSet::new();
             ctx.set_ready();
@@ -280,7 +313,7 @@ impl Subsystem for Diagnostics {
                     biased;
                     _ = ctx.stopped() => return Ok(()),
                     _ = clients.join_next(), if !clients.is_empty() => {}
-                    result = listener.connect(), if clients.len() < 8 => {
+                    result = listener.connect(), if clients.len() < MAX_CONCURRENT_IPC => {
                         // Take the observed process handle before creating the next
                         // listener. A handle retained across those two instances
                         // prevents PID reuse, even during a clock adjustment.
@@ -292,6 +325,15 @@ impl Subsystem for Diagnostics {
                             return Err(err(e));
                         }
                         let Some(process) = peer else { continue };
+                        let Ok((pre_sid, pre_tier)) = precheck_peer(&process) else {
+                            continue;
+                        };
+                        let Some(slot_guard) = slots.try_acquire(pre_tier) else {
+                            continue;
+                        };
+                        if !limits.admit(pre_tier, &pre_sid) {
+                            continue;
+                        }
                         let signed_cli = pin.as_ref().is_some_and(|p|
                             process.image == p.native_name && process.created > p.locked_at
                         );
@@ -305,7 +347,8 @@ impl Subsystem for Diagnostics {
                             process,
                             signed_cli,
                             known,
-                            limits.clone(),
+                            pre_sid,
+                            slot_guard,
                             ctx.report_source(),
                             self.clone(),
                         );
@@ -353,6 +396,9 @@ mod tests {
         let peer = pipe::connect(&server).unwrap();
         assert_eq!(peer.pid, std::process::id());
         assert!(peer.created > 0 && !peer.image.is_empty());
+        let (pre_sid, pre_tier) = precheck_peer(&peer).unwrap();
+        let slots = Arc::new(IpcSlotPool::default());
+        let slot_guard = slots.try_acquire(pre_tier).unwrap();
         timeout(
             Duration::from_secs(5),
             serve(
@@ -360,7 +406,8 @@ mod tests {
                 Arc::new(peer),
                 false,
                 false,
-                Arc::new(RateLimit::default()),
+                pre_sid,
+                slot_guard,
                 None,
                 Arc::new(Diagnostics::new(
                     None,

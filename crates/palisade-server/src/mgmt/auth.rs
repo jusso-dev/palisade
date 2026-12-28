@@ -48,6 +48,16 @@ pub const CSRF_HEADER_NAME: &str = "x-palisade-csrf";
 pub const MIN_PASSWORD_LEN: usize = 14;
 /// Maximum password length per #229.
 pub const MAX_PASSWORD_LEN: usize = 128;
+/// Hard byte cap accepted before invoking Argon2id, preventing CPU/memory DoS
+/// from oversized login or step-up payloads.
+pub const MAX_PASSWORD_INPUT_BYTES: usize = 1024;
+/// Grace period after session expiry or revocation before the record is
+/// permanently pruned from the in-memory session maps.
+pub const SESSION_PRUNE_GRACE_SECS: i64 = 3600;
+/// Maximum concurrent Argon2id hashes/verifications allowed per [`AuthStore`].
+const MAX_CONCURRENT_PASSWORD_HASHES: usize = 8;
+/// Session map size threshold that triggers opportunistic expired-session pruning.
+const AUTO_PRUNE_SESSION_THRESHOLD: usize = 1024;
 
 /// Default per-username failure threshold inside [`LOCKOUT_WINDOW_SECS`].
 pub const MAX_USER_FAILURES: usize = 10;
@@ -197,6 +207,9 @@ fn hash_password_with_salt(
     salt: &[u8],
     params: Argon2Params,
 ) -> Result<String, &'static str> {
+    if password.len() > MAX_PASSWORD_INPUT_BYTES {
+        return Err("password exceeds maximum allowed byte length");
+    }
     let a2_params = Params::new(
         params.memory_kib,
         params.iterations,
@@ -257,6 +270,9 @@ fn parse_phc(encoded: &str) -> Option<ParsedPhc> {
 /// Verifies `password` against a PHC-encoded Argon2id hash in constant time.
 #[must_use]
 pub fn verify_password(password: &str, encoded: &str) -> bool {
+    if password.len() > MAX_PASSWORD_INPUT_BYTES {
+        return false;
+    }
     let Some(parsed) = parse_phc(encoded) else {
         return false;
     };
@@ -889,15 +905,25 @@ fn prune_lockout_map(map: &mut BTreeMap<String, LockoutBucket>, now_secs: i64) {
         b.locked_until_secs > idle_cutoff
     });
     if map.len() > MAX_LOCKOUT_BUCKETS {
-        // Evict oldest inactive buckets first while preserving active lockouts.
+        // Evict by `(is_locked, failure_count, last_activity_secs)` rather than
+        // lexicographic key order: lowest-count / oldest unlocked spray buckets
+        // are dropped first, and if locked entries alone exceed the cap, the
+        // soonest-expiring lockouts are evicted to keep memory strictly bounded.
         let excess = map.len() - MAX_LOCKOUT_BUCKETS;
-        let evict_keys: Vec<String> = map
+        let mut ranked: Vec<((bool, usize, i64), String)> = map
             .iter()
-            .filter(|(_, b)| b.remaining_lockout(now_secs).is_none())
-            .take(excess)
-            .map(|(k, _)| k.clone())
+            .map(|(k, b)| {
+                let is_locked = b.remaining_lockout(now_secs).is_some();
+                let key = if is_locked {
+                    (true, usize::MAX, b.locked_until_secs)
+                } else {
+                    (false, b.failures.len(), b.last_activity())
+                };
+                (key, k.clone())
+            })
             .collect();
-        for k in evict_keys {
+        ranked.select_nth_unstable_by(excess - 1, |a, b| a.0.cmp(&b.0));
+        for (_, k) in ranked.into_iter().take(excess) {
             map.remove(&k);
         }
     }
@@ -908,9 +934,17 @@ struct LockoutBucket {
     failures: VecDeque<i64>,
     lockout_count: u32,
     locked_until_secs: i64,
+    #[serde(default)]
+    last_activity_secs: i64,
 }
 
 impl LockoutBucket {
+    fn last_activity(&self) -> i64 {
+        self.last_activity_secs
+            .max(self.failures.back().copied().unwrap_or(0))
+            .max(self.locked_until_secs)
+    }
+
     fn prune(&mut self, now_secs: i64) {
         let cutoff = now_secs - LOCKOUT_WINDOW_SECS;
         while self.failures.front().is_some_and(|&ts| ts < cutoff) {
@@ -929,6 +963,7 @@ impl LockoutBucket {
     fn record_failure(&mut self, now_secs: i64, threshold: usize) -> Option<i64> {
         self.prune(now_secs);
         self.failures.push_back(now_secs);
+        self.last_activity_secs = self.last_activity_secs.max(now_secs);
         if self.failures.len() >= threshold {
             let shift = self.lockout_count.min(4);
             let duration = BASE_LOCKOUT_SECS
@@ -947,6 +982,7 @@ impl LockoutBucket {
         self.failures.clear();
         self.lockout_count = 0;
         self.locked_until_secs = 0;
+        self.last_activity_secs = 0;
     }
 }
 
@@ -1023,11 +1059,40 @@ fn verify_any_factor(
     false
 }
 
+fn prune_expired_sessions_locked(guard: &mut AuthInner, now_secs: i64) -> usize {
+    let before = guard.sessions.len();
+    let mut removed_hashes = Vec::new();
+    guard.sessions.retain(|_, s| {
+        let past_revoked = s
+            .revoked_at_secs
+            .is_some_and(|rev| now_secs.saturating_sub(rev) >= SESSION_PRUNE_GRACE_SECS);
+        let past_absolute =
+            now_secs.saturating_sub(s.absolute_expires_secs) >= SESSION_PRUNE_GRACE_SECS;
+        let past_idle = now_secs.saturating_sub(s.idle_expires_secs) >= SESSION_PRUNE_GRACE_SECS;
+        if past_revoked || past_absolute || past_idle {
+            removed_hashes.push(s.token_hash.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for hash in removed_hashes {
+        guard.sessions_by_hash.remove(&hash);
+    }
+    let live_ids: std::collections::BTreeSet<&str> =
+        guard.sessions.keys().map(String::as_str).collect();
+    guard
+        .sessions_by_hash
+        .retain(|_, sid| live_ids.contains(sid.as_str()));
+    before.saturating_sub(guard.sessions.len())
+}
+
 /// Thread-safe authentication, MFA, session, and lockout store.
 #[derive(Debug)]
 pub struct AuthStore {
     params: Argon2Params,
     dummy_hash: String,
+    hash_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     inner: Tracked<AuthInner>,
 }
 
@@ -1065,6 +1130,9 @@ impl AuthStore {
         Self {
             params,
             dummy_hash,
+            hash_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_PASSWORD_HASHES,
+            )),
             inner: Tracked::new(AuthInner {
                 users: BTreeMap::new(),
                 mfa_factors: BTreeMap::new(),
@@ -1154,6 +1222,31 @@ impl AuthStore {
     #[must_use]
     pub fn get_user(&self, user_id: &str) -> Option<UserAccount> {
         self.lock().users.get(user_id).cloned()
+    }
+
+    /// Looks up one user in `tenant_id` by exact user ID or case-insensitive username.
+    #[must_use]
+    pub fn find_user_in_tenant(
+        &self,
+        tenant_id: &str,
+        id_or_username: &str,
+    ) -> Option<UserAccount> {
+        let key = id_or_username.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let guard = self.lock();
+        if let Some(u) = guard.users.get(key)
+            && u.tenant_id == tenant_id
+        {
+            return Some(u.clone());
+        }
+        let norm = key.to_ascii_lowercase();
+        guard
+            .users
+            .values()
+            .find(|u| u.tenant_id == tenant_id && u.username_norm == norm)
+            .cloned()
     }
 
     /// Hydrates a persisted user account (e.g. a break-glass admin created by
@@ -1414,6 +1507,9 @@ impl AuthStore {
                     u.password_hash = h;
                 }
             }
+            if guard.sessions.len() >= AUTO_PRUNE_SESSION_THRESHOLD {
+                prune_expired_sessions_locked(&mut guard, now_secs);
+            }
             guard.sessions_by_hash.insert(token_hash, record.id.clone());
             guard.sessions.insert(record.id.clone(), record);
             let updated_user = guard.users.get(&user.id).cloned().unwrap_or(user);
@@ -1428,6 +1524,116 @@ impl AuthStore {
                 raw_csrf_token,
             },
         ))
+    }
+
+    /// Async wrapper around [`Self::login_with_policy`] that bounds concurrent
+    /// Argon2id evaluations with an internal semaphore and offloads hashing to
+    /// Tokio's blocking thread pool so login bursts cannot starve async workers
+    /// or exhaust memory.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn login_with_policy_async(
+        self: &std::sync::Arc<Self>,
+        tenant_id: String,
+        username: String,
+        password: String,
+        totp_or_recovery: Option<String>,
+        client_ip: String,
+        user_agent: String,
+        sso_only: bool,
+        mfa_required: bool,
+        idle_timeout_secs: i64,
+        absolute_timeout_secs: i64,
+        session_id: Uuid7,
+        now_secs: i64,
+    ) -> Result<(UserAccount, IssuedSession), AuthError> {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Internal("password verification pool closed"))?;
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.login_with_policy(
+                &tenant_id,
+                &username,
+                &password,
+                totp_or_recovery.as_deref(),
+                &client_ip,
+                &user_agent,
+                sso_only,
+                mfa_required,
+                idle_timeout_secs,
+                absolute_timeout_secs,
+                session_id,
+                now_secs,
+            )
+        })
+        .await
+        .map_err(|_| AuthError::Internal("password verification worker failed"))?
+    }
+
+    /// Async wrapper around [`Self::create_user`] that bounds and offloads
+    /// Argon2id password hashing to Tokio's blocking pool.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_user_async(
+        self: &std::sync::Arc<Self>,
+        id: Uuid7,
+        tenant_id: String,
+        username: String,
+        email: String,
+        display_name: String,
+        password: String,
+        is_break_glass: bool,
+        is_instance_operator: bool,
+    ) -> Result<UserSummary, AuthError> {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Internal("password hashing pool closed"))?;
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.create_user(
+                id,
+                tenant_id,
+                username,
+                email,
+                display_name,
+                &password,
+                is_break_glass,
+                is_instance_operator,
+            )
+        })
+        .await
+        .map_err(|_| AuthError::Internal("password hashing worker failed"))?
+    }
+
+    /// Async wrapper around [`Self::step_up_session`] that bounds and offloads
+    /// Argon2id verification to Tokio's blocking pool.
+    pub async fn step_up_session_async(
+        self: &std::sync::Arc<Self>,
+        session_id: String,
+        password: String,
+        totp_code_opt: Option<String>,
+        now_secs: i64,
+    ) -> Result<(), AuthError> {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Internal("password verification pool closed"))?;
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.step_up_session(&session_id, &password, totp_code_opt.as_deref(), now_secs)
+        })
+        .await
+        .map_err(|_| AuthError::Internal("password verification worker failed"))?
     }
 
     fn record_login_failure(
@@ -1533,9 +1739,20 @@ impl AuthStore {
         let user = guard
             .users
             .get(&session_snapshot.user_id)
-            .filter(|u| u.status == AccountStatus::Active)
             .cloned()
             .ok_or(AuthError::SessionInvalid("account disabled"))?;
+        if user.status != AccountStatus::Active {
+            if let Some(sess) = guard.sessions.get_mut(&sess_id) {
+                sess.revoked_at_secs = Some(now_secs);
+            }
+            return Err(AuthError::SessionInvalid("account disabled"));
+        }
+        if user.expires_at_secs.is_some_and(|exp| now_secs >= exp) {
+            if let Some(sess) = guard.sessions.get_mut(&sess_id) {
+                sess.revoked_at_secs = Some(now_secs);
+            }
+            return Err(AuthError::SessionInvalid("account expired"));
+        }
         Ok((user, session_snapshot))
     }
 
@@ -1831,6 +2048,9 @@ impl AuthStore {
             revoked_at_secs: None,
         };
         let summary = summarize_session(&record);
+        if guard.sessions.len() >= AUTO_PRUNE_SESSION_THRESHOLD {
+            prune_expired_sessions_locked(&mut guard, now_secs);
+        }
         guard.sessions_by_hash.insert(token_hash, record.id.clone());
         guard.sessions.insert(record.id.clone(), record);
         Ok(IssuedSession {
@@ -1900,6 +2120,14 @@ impl AuthStore {
             .filter(|s| s.user_id == user_id)
             .map(summarize_session)
             .collect()
+    }
+
+    /// Removes sessions that have been expired or revoked for at least
+    /// [`SESSION_PRUNE_GRACE_SECS`] from both `sessions` and `sessions_by_hash`.
+    /// Returns the number of pruned session records.
+    pub fn prune_expired_sessions(&self, now_secs: i64) -> usize {
+        let mut guard = self.lock();
+        prune_expired_sessions_locked(&mut guard, now_secs)
     }
 
     /// Disables accounts inactive for at least `inactive_days` (default 45,
@@ -2371,5 +2599,288 @@ mod tests {
             Some("csrf456")
         );
         assert_eq!(extract_cookie_from_headers(&headers, "missing"), None);
+    }
+
+    #[test]
+    fn authenticate_session_rejects_and_revokes_expired_account() {
+        let store = AuthStore::with_params(Argon2Params::for_tests());
+        let summary = store
+            .create_user(
+                test_uuid(30),
+                "t1".to_owned(),
+                "temp-admin".to_owned(),
+                "temp@example.com".to_owned(),
+                "Temp Admin".to_owned(),
+                "super-long-expiry-passphrase",
+                false,
+                false,
+            )
+            .unwrap();
+        let mut user = store.get_user(&summary.id).unwrap();
+        user.expires_at_secs = Some(1_700_001_000);
+        store.upsert_hydrated_user(user);
+
+        let (_, issued) = store
+            .login_with_policy(
+                "t1",
+                "temp-admin",
+                "super-long-expiry-passphrase",
+                None,
+                "198.51.100.11",
+                "browser",
+                false,
+                false,
+                1800,
+                7200,
+                test_uuid(31),
+                1_700_000_000,
+            )
+            .unwrap();
+
+        // Valid before account expiry.
+        assert!(
+            store
+                .authenticate_session(
+                    &issued.raw_session_token,
+                    "198.51.100.11",
+                    "browser",
+                    SessionIpBinding::Exact,
+                    true,
+                    1800,
+                    1_700_000_999,
+                )
+                .is_ok()
+        );
+
+        // Rejected once account reaches expires_at_secs and session is revoked.
+        let err = store
+            .authenticate_session(
+                &issued.raw_session_token,
+                "198.51.100.11",
+                "browser",
+                SessionIpBinding::Exact,
+                true,
+                1800,
+                1_700_001_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, AuthError::SessionInvalid("account expired")));
+        let err2 = store
+            .authenticate_session(
+                &issued.raw_session_token,
+                "198.51.100.11",
+                "browser",
+                SessionIpBinding::Exact,
+                true,
+                1800,
+                1_700_000_500,
+            )
+            .unwrap_err();
+        assert!(matches!(err2, AuthError::SessionInvalid("session revoked")));
+    }
+
+    #[test]
+    fn oversized_password_rejected_before_argon2id() {
+        let store = AuthStore::with_params(Argon2Params::for_tests());
+        let hash = hash_password("valid-palisade-passphrase-1", Argon2Params::for_tests()).unwrap();
+        let huge = "a".repeat(MAX_PASSWORD_INPUT_BYTES + 1);
+        assert!(!verify_password(&huge, &hash));
+        assert!(hash_password(&huge, Argon2Params::for_tests()).is_err());
+        let err = store
+            .login_with_policy(
+                "t1",
+                "nobody",
+                &huge,
+                None,
+                "198.51.100.22",
+                "ua",
+                false,
+                false,
+                1800,
+                3600,
+                test_uuid(40),
+                1_700_000_000,
+            )
+            .unwrap_err();
+        assert_eq!(err, AuthError::InvalidCredentials);
+    }
+
+    #[test]
+    fn prune_expired_sessions_removes_old_and_keeps_active_and_recent_revoked() {
+        let store = AuthStore::with_params(Argon2Params::for_tests());
+        let user = store
+            .create_user(
+                test_uuid(41),
+                "t1".to_owned(),
+                "pruner".to_owned(),
+                "pruner@example.test".to_owned(),
+                "Pruner".to_owned(),
+                "super-long-prune-passphrase",
+                false,
+                false,
+            )
+            .unwrap();
+        let t0 = 1_700_000_000_i64;
+        let (_, s_expired) = store
+            .login_with_policy(
+                "t1",
+                "pruner",
+                "super-long-prune-passphrase",
+                None,
+                "198.51.100.30",
+                "ua",
+                false,
+                false,
+                600,
+                1200,
+                test_uuid(42),
+                t0,
+            )
+            .unwrap();
+        let (_, s_revoked_recent) = store
+            .login_with_policy(
+                "t1",
+                "pruner",
+                "super-long-prune-passphrase",
+                None,
+                "198.51.100.30",
+                "ua",
+                false,
+                false,
+                10_000,
+                20_000,
+                test_uuid(43),
+                t0 + 4_900,
+            )
+            .unwrap();
+        let (_, s_active) = store
+            .login_with_policy(
+                "t1",
+                "pruner",
+                "super-long-prune-passphrase",
+                None,
+                "198.51.100.30",
+                "ua",
+                false,
+                false,
+                10_000,
+                20_000,
+                test_uuid(44),
+                t0 + 5_000,
+            )
+            .unwrap();
+        assert!(store.revoke_session(&s_revoked_recent.summary.id, t0 + 4_950));
+
+        // At t0 + 5_000, `s_expired` has been expired past SESSION_PRUNE_GRACE_SECS
+        // (600 + 3600 = 4200 <= 5000), while `s_revoked_recent` is still inside grace
+        // and `s_active` is live.
+        let removed = store.prune_expired_sessions(t0 + 5_000);
+        assert_eq!(removed, 1);
+        let remaining = store.list_user_sessions(&user.id);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|s| s.id != s_expired.summary.id));
+        assert!(
+            store
+                .session_tenant_for_token(&s_expired.raw_session_token)
+                .is_none()
+        );
+        assert!(
+            store
+                .session_tenant_for_token(&s_active.raw_session_token)
+                .is_some()
+        );
+
+        // Once grace elapses past revocation too, `s_revoked_recent` is pruned.
+        let removed2 = store.prune_expired_sessions(t0 + 4_950 + SESSION_PRUNE_GRACE_SECS);
+        assert_eq!(removed2, 1);
+        assert_eq!(store.list_user_sessions(&user.id).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn login_with_policy_async_runs_on_blocking_pool() {
+        let store = std::sync::Arc::new(AuthStore::with_params(Argon2Params::for_tests()));
+        let user = store
+            .create_user_async(
+                test_uuid(45),
+                "t1".to_owned(),
+                "async-user".to_owned(),
+                "async@example.test".to_owned(),
+                "Async User".to_owned(),
+                "strong-async-passphrase-14+".to_owned(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let (logged_in, issued) = store
+            .login_with_policy_async(
+                "t1".to_owned(),
+                "async-user".to_owned(),
+                "strong-async-passphrase-14+".to_owned(),
+                None,
+                "198.51.100.31".to_owned(),
+                "ua".to_owned(),
+                false,
+                false,
+                1800,
+                3600,
+                test_uuid(46),
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(logged_in.id, user.id);
+        store
+            .step_up_session_async(
+                issued.summary.id,
+                "strong-async-passphrase-14+".to_owned(),
+                None,
+                1_700_000_120,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn prune_lockout_map_preserves_victim_against_lexicographic_flood_and_caps_locked_entries() {
+        let now = 1_700_000_000;
+        let mut map = BTreeMap::new();
+
+        // Victim "admin" is lexicographically smallest and has 5 recent failures.
+        let mut admin_bucket = LockoutBucket::default();
+        for i in 0..5 {
+            admin_bucket.record_failure(now - 50 + i, MAX_USER_FAILURES);
+        }
+        map.insert("admin".to_owned(), admin_bucket);
+
+        // Attacker floods 10,500 single-failure keys lexicographically greater than "admin".
+        for i in 0..10_500usize {
+            let mut b = LockoutBucket::default();
+            b.record_failure(now - 10, MAX_USER_FAILURES);
+            map.insert(format!("z{i:05}"), b);
+        }
+
+        prune_lockout_map(&mut map, now);
+        assert_eq!(map.len(), MAX_LOCKOUT_BUCKETS);
+        let kept = map
+            .get("admin")
+            .expect("victim lockout bucket must not be evicted by lexicographic spray");
+        assert_eq!(kept.failures.len(), 5);
+
+        // Even when > MAX_LOCKOUT_BUCKETS entries are actively locked, the map stays
+        // strictly bounded at MAX_LOCKOUT_BUCKETS by evicting soonest-expiring lockouts.
+        let mut locked_map = BTreeMap::new();
+        for i in 0..10_200usize {
+            let b = LockoutBucket {
+                locked_until_secs: now + 100 + i64::try_from(i).unwrap(),
+                lockout_count: 1,
+                ..LockoutBucket::default()
+            };
+            locked_map.insert(format!("locked-{i:05}"), b);
+        }
+        prune_lockout_map(&mut locked_map, now);
+        assert_eq!(locked_map.len(), MAX_LOCKOUT_BUCKETS);
+        assert!(!locked_map.contains_key("locked-00000"));
+        assert!(locked_map.contains_key("locked-10199"));
     }
 }

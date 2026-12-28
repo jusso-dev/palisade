@@ -595,7 +595,10 @@ async fn load_or_enrol_with_store(
     } else {
         None
     };
-    if let Some(identity) = store.prepare_enrol().map_err(StartError::Identity)? {
+    if let Some(identity) = store
+        .prepare_enrol_with_provider(provider)
+        .map_err(StartError::Identity)?
+    {
         store.finish_enrol().map_err(StartError::Identity)?;
         consume_bootstrap_tokens(&config.data_dir);
         return Ok((identity, store));
@@ -640,12 +643,21 @@ async fn load_or_enrol_with_store(
     };
     if template.is_some() {
         identity.clone_policy = Some(identity::ClonePolicy { head });
-        clone_policy::reserve(&config.data_dir, identity.device, store.protector.as_ref())
-            .map_err(StartError::Identity)?;
+        if let Err(err) =
+            clone_policy::reserve(&config.data_dir, identity.device, store.protector.as_ref())
+        {
+            if let Some(handle) = material.hardware_handle() {
+                let _ = provider.delete(handle);
+            }
+            return Err(StartError::Identity(err));
+        }
     }
-    store
-        .save_material(&identity, &material)
-        .map_err(StartError::Identity)?;
+    if let Err(err) = store.save_material(&identity, &material) {
+        if let Some(handle) = material.hardware_handle() {
+            let _ = provider.delete(handle);
+        }
+        return Err(StartError::Identity(err));
+    }
     // Persist issuance before the optional fetch. A crash leaves the same
     // credential and an emergency cache that can recover at normal check-in.
     if let Some(template) = template
@@ -817,10 +829,11 @@ fn context_with_environment(
         repo: repo::fileid_lib_version().map(|lib| {
             repo::RepoSync::new(
                 repo::Outbox::new(lib),
-                repo::policy::FileUploadPolicy::default(),
+                repo::policy::FileUploadPolicy::from_signed(None),
                 Box::new(repo::NoFiles) as Box<dyn repo::FileAccess>,
             )
         }),
+        pending_repo_commands: Vec::new(),
         inventory: None,
         pending_inventory_pull: None,
         inventory_worker: None,
@@ -862,9 +875,14 @@ fn context_with_environment(
         current_leaf_der: identity.chain.first().cloned(),
         client_cert: Some(shared_cert),
         pending_key: identity.pending_key.clone(),
+        key_provider: Arc::new(key_provider::PlatformKeyProvider {
+            require_hardware: config.require_hardware_key
+                || identity.key_protection == palisade_proto::comms::KeyProtection::Hardware,
+        }),
+        current_hardware_handle: identity.hardware_handle.clone(),
         renewal_store: renew_store.clone(),
-        on_renewed: Some(Box::new(move |chain, pkcs8| {
-            renew_store.update_certificate(chain, pkcs8)
+        on_renewed: Some(Box::new(move |chain, material| {
+            renew_store.update_certificate(chain, material)
         })),
         guard: None,
         on_server_time: None,

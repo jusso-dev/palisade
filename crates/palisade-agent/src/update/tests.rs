@@ -2612,4 +2612,81 @@ fn candidate_gate_requires_fresh_named_evidence_from_the_installed_version() {
     }
 }
 
+#[test]
+fn malformed_pinned_version_fails_closed_instead_of_tracking_latest() {
+    let f = fixture();
+    let m = manifest(&f, "0.2.0");
+    let signed = SignedManifest::sign(&m, &f.signer, &[f.kid]).unwrap();
+    let st = state();
+
+    for bad_pin in ["", "not-a-semver", "1.2", "1.2.3.4", " 0.2.0 "] {
+        for mode in [UpdateMode::Auto, UpdateMode::Manual] {
+            let settings = UpdateSettings {
+                mode,
+                target: UpdateTarget::Pinned {
+                    pinned_version: bad_pin.to_owned(),
+                },
+                ..UpdateSettings::default()
+            };
+            let policy = UpdatePolicy::from_settings(&settings);
+            assert_eq!(
+                policy.mode,
+                Mode::Off,
+                "invalid pinned_version {bad_pin:?} must fail closed to Mode::Off"
+            );
+            assert_eq!(
+                run_plan(
+                    &policy,
+                    &st,
+                    &f,
+                    &signed,
+                    &offer("0.2.0", 100),
+                    "0.1.0",
+                    false,
+                    Some(f.pointer),
+                ),
+                Err(Blocked::Off)
+            );
+            assert_eq!(
+                run_plan(
+                    &policy,
+                    &st,
+                    &f,
+                    &signed,
+                    &offer("0.2.0", 100),
+                    "0.1.0",
+                    true,
+                    Some(f.pointer),
+                ),
+                Err(Blocked::Off)
+            );
+        }
+    }
+
+    // A valid pinned_version retains Auto mode and exact version pinning.
+    let valid_settings = UpdateSettings {
+        mode: UpdateMode::Auto,
+        target: UpdateTarget::Pinned {
+            pinned_version: "0.2.0".to_owned(),
+        },
+        ..UpdateSettings::default()
+    };
+    let valid_policy = UpdatePolicy::from_settings(&valid_settings);
+    assert_eq!(valid_policy.mode, Mode::Auto);
+    assert_eq!(valid_policy.target, Target::Pinned(v("0.2.0")));
+    assert_eq!(
+        run_plan(
+            &valid_policy,
+            &st,
+            &f,
+            &signed,
+            &offer("0.2.0", 100),
+            "0.1.0",
+            false,
+            Some(f.pointer),
+        ),
+        Ok(Some(m))
+    );
+}
+
 mod store_rollback;

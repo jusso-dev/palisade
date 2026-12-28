@@ -3,15 +3,26 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use base64::Engine as _;
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
 use palisade_policy::build_trust::CertProfile;
 use ring::signature::{self, UnparsedPublicKey};
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::mgmt::identity::oidc::{CLOCK_SKEW_SECS, Jwk, Jwks, https_host};
+use crate::notify::channels::{Connector, TcpConnector, tls_connect};
+use crate::notify::egress::{ParsedUrl, Resolver, SystemResolver, parse_url};
+use crate::notify::{BoxFuture, NotifyError};
+use crate::webhooks::ssrf::SsrfPolicy;
 
 /// Maximum lifetime allowed for a fallback CI API token (24 hours).
 pub const MAX_FALLBACK_TOKEN_TTL_SECS: i64 = 24 * 60 * 60;
@@ -21,6 +32,31 @@ pub const REQUIRED_FALLBACK_SCOPE: &str = "signing:submit";
 
 /// Maximum compact JWS size accepted for workload OIDC tokens (64 KiB).
 const MAX_OIDC_TOKEN_BYTES: usize = 64 * 1024;
+
+/// Maximum accepted OIDC discovery or JWKS HTTP response body size (256 KiB).
+pub const MAX_OIDC_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Default TCP connect timeout per address for outbound OIDC JWKS requests.
+pub const DEFAULT_JWKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default total timeout bounding DNS, discovery, and JWKS HTTP fetch.
+pub const DEFAULT_JWKS_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default TTL for cached issuer JWKS documents (15 minutes).
+pub const DEFAULT_JWKS_CACHE_TTL_SECS: i64 = 15 * 60;
+
+/// Minimum cooldown between forced `kid`-miss JWKS refreshes per issuer (60 seconds),
+/// preventing attacker-controlled unknown `kid` amplification DoS.
+pub const DEFAULT_JWKS_REFRESH_COOLDOWN_SECS: i64 = 60;
+
+/// Maximum number of distinct issuers retained in the in-memory JWKS cache.
+pub const MAX_CACHED_ISSUERS: usize = 128;
+
+/// Maximum number of JWK entries accepted in a single issuer's JWKS response.
+pub const MAX_JWKS_KEYS_PER_ISSUER: usize = 64;
+
+/// `User-Agent` header sent on outbound OIDC discovery and JWKS fetches.
+pub const JWKS_USER_AGENT: &str = concat!("palisade-ci-oidc/", env!("CARGO_PKG_VERSION"));
 
 /// Maximum NumericDate accepted for JWT timestamp claims (year 9999).
 const MAX_NUMERIC_DATE: i64 = 253_402_300_799;
@@ -178,6 +214,699 @@ impl JwksResolver for InlineJwksResolver {
     }
 }
 
+/// Asynchronous seam for resolving the public JWKS of an OIDC workload provider.
+pub trait AsyncJwksResolver: Send + Sync {
+    /// Validates provider URLs (`issuer` and optional `jwks_uri`) against this
+    /// resolver's egress / SSRF policy.
+    fn validate_provider_urls(
+        &self,
+        _provider: &OidcProviderConfig,
+    ) -> Result<(), CiIdentityError> {
+        Ok(())
+    }
+
+    /// Resolves the public [`Jwks`] for `provider` at `now_secs`.
+    ///
+    /// When `required_kid` is absent from a cached JWKS or `force_refresh` is
+    /// `true`, implementations may re-fetch from the remote provider subject to
+    /// cooldown rate limiting.
+    fn resolve_async<'a>(
+        &'a self,
+        provider: &'a OidcProviderConfig,
+        required_kid: Option<&'a str>,
+        force_refresh: bool,
+        now_secs: i64,
+    ) -> BoxFuture<'a, Result<Jwks, CiIdentityError>>;
+}
+
+/// Adapter exposing any synchronous [`JwksResolver`] through [`AsyncJwksResolver`].
+#[derive(Clone)]
+pub struct SyncJwksAdapter {
+    inner: Arc<dyn JwksResolver>,
+}
+
+impl fmt::Debug for SyncJwksAdapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncJwksAdapter").finish_non_exhaustive()
+    }
+}
+
+impl SyncJwksAdapter {
+    /// Wraps a synchronous [`JwksResolver`].
+    #[must_use]
+    pub fn new(inner: Arc<dyn JwksResolver>) -> Self {
+        Self { inner }
+    }
+}
+
+impl AsyncJwksResolver for SyncJwksAdapter {
+    fn resolve_async<'a>(
+        &'a self,
+        provider: &'a OidcProviderConfig,
+        _required_kid: Option<&'a str>,
+        _force_refresh: bool,
+        _now_secs: i64,
+    ) -> BoxFuture<'a, Result<Jwks, CiIdentityError>> {
+        Box::pin(async move { self.inner.resolve(provider) })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct JwksCacheKey {
+    issuer: String,
+    jwks_uri: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedJwksEntry {
+    jwks: Jwks,
+    fetched_at_secs: i64,
+    last_refresh_attempt_secs: Option<i64>,
+}
+
+#[derive(Default)]
+struct JwksCacheState {
+    entries: BTreeMap<JwksCacheKey, CachedJwksEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcDiscoveryDocument {
+    issuer: String,
+    jwks_uri: String,
+}
+
+/// SSRF-guarded live HTTPS OIDC discovery and JWKS resolver with a bounded
+/// per-issuer cache and rate-limited `kid`-miss refresh cooldown.
+///
+/// For each remote fetch:
+/// 1. Validates the issuer URL (and explicit or discovered `jwks_uri`) against
+///    [`SsrfPolicy`] and HTTPS-only rules (no redirects followed).
+/// 2. Resolves DNS and pins the TCP connection to the checked IP addresses
+///    inside a single `total_timeout` budget.
+/// 3. Uses a process-cached OS root [`RootCertStore`] (skipping malformed OS
+///    certificates) and aborts the hyper connection driver via an RAII drop
+///    guard on cancellation or timeout.
+/// 4. Enforces a `256 KiB` response cap and `MAX_JWKS_KEYS_PER_ISSUER` limit.
+/// 5. Caches resolved key sets per `(issuer, jwks_uri)` with TTL and a 60s
+///    minimum cooldown between `kid`-miss refreshes.
+#[derive(Clone)]
+pub struct HttpsJwksResolver {
+    ssrf: SsrfPolicy,
+    allow_http: bool,
+    resolver: Arc<dyn Resolver>,
+    connector: Arc<dyn Connector>,
+    tls: Option<Arc<ClientConfig>>,
+    connect_timeout: Duration,
+    total_timeout: Duration,
+    max_response_bytes: usize,
+    cache_ttl_secs: i64,
+    refresh_cooldown_secs: i64,
+    max_cached_issuers: usize,
+    max_keys_per_issuer: usize,
+    cache: Arc<Mutex<JwksCacheState>>,
+}
+
+impl fmt::Debug for HttpsJwksResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpsJwksResolver")
+            .field("ssrf", &self.ssrf)
+            .field("allow_http", &self.allow_http)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("total_timeout", &self.total_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("refresh_cooldown_secs", &self.refresh_cooldown_secs)
+            .field("max_cached_issuers", &self.max_cached_issuers)
+            .field("max_keys_per_issuer", &self.max_keys_per_issuer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for HttpsJwksResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpsJwksResolver {
+    /// Creates a production resolver with HTTPS-only egress, default
+    /// [`SsrfPolicy`], OS root certificates, 5s connect / 15s total timeouts,
+    /// 256 KiB response limit, 15m cache TTL, and 60s `kid`-miss cooldown.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            ssrf: SsrfPolicy::default(),
+            allow_http: false,
+            resolver: Arc::new(SystemResolver),
+            connector: Arc::new(TcpConnector {
+                timeout: DEFAULT_JWKS_CONNECT_TIMEOUT,
+            }),
+            tls: None,
+            connect_timeout: DEFAULT_JWKS_CONNECT_TIMEOUT,
+            total_timeout: DEFAULT_JWKS_TOTAL_TIMEOUT,
+            max_response_bytes: MAX_OIDC_RESPONSE_BYTES,
+            cache_ttl_secs: DEFAULT_JWKS_CACHE_TTL_SECS,
+            refresh_cooldown_secs: DEFAULT_JWKS_REFRESH_COOLDOWN_SECS,
+            max_cached_issuers: MAX_CACHED_ISSUERS,
+            max_keys_per_issuer: MAX_JWKS_KEYS_PER_ISSUER,
+            cache: Arc::new(Mutex::new(JwksCacheState::default())),
+        }
+    }
+
+    /// Replaces the [`SsrfPolicy`] (e.g. administrator allowlist or test override).
+    #[must_use]
+    pub fn with_ssrf_policy(mut self, ssrf: SsrfPolicy) -> Self {
+        self.ssrf = ssrf;
+        self
+    }
+
+    /// Replaces the DNS [`Resolver`].
+    #[must_use]
+    pub fn with_resolver(mut self, resolver: Arc<dyn Resolver>) -> Self {
+        self.resolver = resolver;
+        self
+    }
+
+    /// Replaces the TCP [`Connector`].
+    #[must_use]
+    pub fn with_connector(mut self, connector: Arc<dyn Connector>) -> Self {
+        self.connector = connector;
+        self
+    }
+
+    /// Supplies a custom rustls [`ClientConfig`] (e.g. trusting a test CA).
+    #[must_use]
+    pub fn with_tls_config(mut self, tls: Arc<ClientConfig>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Overrides connect and total request timeouts.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, total_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.total_timeout = total_timeout;
+        self.connector = Arc::new(TcpConnector {
+            timeout: connect_timeout,
+        });
+        self
+    }
+
+    /// Overrides the maximum response body size in bytes.
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Overrides cache TTL and `kid`-miss refresh cooldown (in seconds).
+    #[must_use]
+    pub fn with_cache_policy(
+        mut self,
+        cache_ttl_secs: i64,
+        refresh_cooldown_secs: i64,
+        max_cached_issuers: usize,
+    ) -> Self {
+        self.cache_ttl_secs = cache_ttl_secs.max(1);
+        self.refresh_cooldown_secs = refresh_cooldown_secs.max(0);
+        self.max_cached_issuers = max_cached_issuers.max(1);
+        self
+    }
+
+    /// Overrides the maximum JWK count accepted per issuer.
+    #[must_use]
+    pub fn with_max_keys_per_issuer(mut self, max_keys: usize) -> Self {
+        self.max_keys_per_issuer = max_keys.max(1);
+        self
+    }
+
+    /// Permits plain `http://` URLs in test builds only.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_allow_http_for_tests(mut self, allow_http: bool) -> Self {
+        self.allow_http = allow_http;
+        self
+    }
+
+    /// Validates an OIDC issuer or JWKS URL against scheme and [`SsrfPolicy`] rules.
+    pub fn validate_url(&self, raw: &str) -> Result<ParsedUrl, CiIdentityError> {
+        validate_oidc_url(raw, &self.ssrf, self.allow_http)
+    }
+
+    /// Returns the number of cached issuer entries (for diagnostics/tests).
+    #[must_use]
+    pub fn cached_issuer_count(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    /// Validates an OIDC issuer URL (rejecting leading/trailing whitespace,
+    /// query components per OIDC Discovery 1.0 §3, non-HTTPS, and SSRF targets).
+    pub fn validate_issuer_url(&self, raw: &str) -> Result<ParsedUrl, CiIdentityError> {
+        validate_oidc_issuer_url(raw, &self.ssrf, self.allow_http)
+    }
+
+    async fn fetch_provider_jwks(
+        &self,
+        provider: &OidcProviderConfig,
+    ) -> Result<Jwks, CiIdentityError> {
+        // Always validate the pinned issuer URL (no whitespace/query, HTTPS & SSRF rules) first.
+        let _issuer_parsed = self.validate_issuer_url(&provider.issuer)?;
+
+        let jwks_url = if let Some(explicit_uri) = &provider.jwks_uri {
+            let _ = self.validate_url(explicit_uri)?;
+            explicit_uri.clone()
+        } else {
+            let discovery_url = format!(
+                "{}/.well-known/openid-configuration",
+                provider.issuer.trim_end_matches('/')
+            );
+            let discovery_body = self
+                .get_json_bytes(&discovery_url, "OIDC discovery")
+                .await?;
+            let doc: OidcDiscoveryDocument =
+                serde_json::from_slice(&discovery_body).map_err(|_| {
+                    CiIdentityError::JwksUnavailable(
+                        "OIDC discovery document is malformed JSON".to_owned(),
+                    )
+                })?;
+            if doc.issuer != provider.issuer {
+                return Err(CiIdentityError::JwksUnavailable(
+                    "OIDC discovery `issuer` does not match pinned provider issuer".to_owned(),
+                ));
+            }
+            // Re-validate discovered `jwks_uri` through HTTPS-only & SsrfPolicy!
+            let _ = self.validate_url(&doc.jwks_uri)?;
+            doc.jwks_uri
+        };
+
+        let jwks_body = self.get_json_bytes(&jwks_url, "OIDC JWKS").await?;
+        let jwks: Jwks = serde_json::from_slice(&jwks_body).map_err(|_| {
+            CiIdentityError::JwksUnavailable("OIDC JWKS response is malformed JSON".to_owned())
+        })?;
+        if jwks.keys.is_empty() {
+            return Err(CiIdentityError::JwksUnavailable(
+                "OIDC provider returned an empty JWKS key set".to_owned(),
+            ));
+        }
+        if jwks.keys.len() > self.max_keys_per_issuer {
+            return Err(CiIdentityError::JwksUnavailable(format!(
+                "OIDC JWKS key count {} exceeds maximum {}",
+                jwks.keys.len(),
+                self.max_keys_per_issuer
+            )));
+        }
+        Ok(jwks)
+    }
+
+    async fn get_json_bytes(&self, url: &str, label: &str) -> Result<Vec<u8>, CiIdentityError> {
+        let parsed = self.validate_url(url)?;
+        let target = self
+            .ssrf
+            .resolve(&parsed, self.resolver.as_ref())
+            .await
+            .map_err(|e| CiIdentityError::JwksUnavailable(format!("{label}: {e}")))?;
+
+        let io = self.connector.connect(&target).await.map_err(|e| {
+            CiIdentityError::JwksUnavailable(format!(
+                "{label}: cannot connect to `{}`: {e}",
+                target.host
+            ))
+        })?;
+
+        let io = if parsed.https {
+            let tls = match &self.tls {
+                Some(cfg) => Arc::clone(cfg),
+                None => default_oidc_tls_config()?,
+            };
+            tls_connect(&tls, &target.host, io)
+                .await
+                .map_err(|e| CiIdentityError::JwksUnavailable(format!("{label}: {e}")))?
+        } else {
+            io
+        };
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(|e| {
+                CiIdentityError::JwksUnavailable(format!("{label}: HTTP handshake failed: {e}"))
+            })?;
+
+        let request = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(parsed.path_and_query.as_str())
+            .header(hyper::header::HOST, parsed.authority())
+            .header(hyper::header::USER_AGENT, JWKS_USER_AGENT)
+            .header(hyper::header::ACCEPT, "application/json")
+            .header(hyper::header::CONNECTION, "close")
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| {
+                CiIdentityError::JwksUnavailable(format!("{label}: invalid HTTP request: {e}"))
+            })?;
+
+        let max_bytes = self.max_response_bytes;
+        let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+
+        let response = sender.send_request(request).await.map_err(|e| {
+            CiIdentityError::JwksUnavailable(format!("{label}: HTTP request failed: {e}"))
+        })?;
+        drop(sender);
+
+        let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(CiIdentityError::JwksUnavailable(format!(
+                "{label}: returned redirect HTTP {status}; redirects are refused"
+            )));
+        }
+        if status != 200 {
+            return Err(CiIdentityError::JwksUnavailable(format!(
+                "{label}: returned HTTP {status}"
+            )));
+        }
+
+        if let Some(cl) = response
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && cl > max_bytes
+        {
+            return Err(CiIdentityError::JwksUnavailable(format!(
+                "{label}: response Content-Length {cl} exceeds {max_bytes}-byte limit"
+            )));
+        }
+
+        let body = Limited::new(response.into_body(), max_bytes)
+            .collect()
+            .await
+            .map_err(|e| {
+                CiIdentityError::JwksUnavailable(format!(
+                    "{label}: response body failed or exceeded {max_bytes}-byte limit: {e}"
+                ))
+            })?
+            .to_bytes()
+            .to_vec();
+
+        if body.is_empty() {
+            return Err(CiIdentityError::JwksUnavailable(format!(
+                "{label}: returned empty response body"
+            )));
+        }
+        Ok(body)
+    }
+}
+
+impl AsyncJwksResolver for HttpsJwksResolver {
+    fn validate_provider_urls(&self, provider: &OidcProviderConfig) -> Result<(), CiIdentityError> {
+        let _ = self
+            .validate_issuer_url(&provider.issuer)
+            .map_err(|e| match e {
+                CiIdentityError::JwksUnavailable(m) => {
+                    CiIdentityError::InvalidProvider(format!("issuer: {m}"))
+                }
+                other => other,
+            })?;
+        if let Some(uri) = &provider.jwks_uri {
+            let _ = self.validate_url(uri).map_err(|e| match e {
+                CiIdentityError::JwksUnavailable(m) => {
+                    CiIdentityError::InvalidProvider(format!("jwks_uri: {m}"))
+                }
+                other => other,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn resolve_async<'a>(
+        &'a self,
+        provider: &'a OidcProviderConfig,
+        required_kid: Option<&'a str>,
+        force_refresh: bool,
+        now_secs: i64,
+    ) -> BoxFuture<'a, Result<Jwks, CiIdentityError>> {
+        Box::pin(async move {
+            if let Some(inline) = &provider.inline_jwks {
+                return Ok(inline.clone());
+            }
+
+            let cache_key = JwksCacheKey {
+                issuer: provider.issuer.clone(),
+                jwks_uri: provider.jwks_uri.clone(),
+            };
+
+            // Check in-memory cache synchronously without holding lock across `.await`.
+            {
+                let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(entry) = guard.entries.get_mut(&cache_key) {
+                    let is_fresh = now_secs >= entry.fetched_at_secs
+                        && now_secs.saturating_sub(entry.fetched_at_secs) < self.cache_ttl_secs;
+                    if is_fresh {
+                        let has_required_kid = required_kid.is_none_or(|kid| {
+                            entry
+                                .jwks
+                                .keys
+                                .iter()
+                                .any(|k| k.kid.as_deref() == Some(kid))
+                        });
+                        if !force_refresh && has_required_kid {
+                            return Ok(entry.jwks.clone());
+                        }
+                        // Missing `kid` or forced refresh: honour per-issuer cooldown
+                        // so unknown-`kid` probes cannot trigger outbound request floods.
+                        let in_cooldown = entry.last_refresh_attempt_secs.is_some_and(|last| {
+                            now_secs >= last
+                                && now_secs.saturating_sub(last) < self.refresh_cooldown_secs
+                        });
+                        if in_cooldown {
+                            return Ok(entry.jwks.clone());
+                        }
+                        entry.last_refresh_attempt_secs = Some(now_secs);
+                    }
+                }
+            }
+
+            let fresh =
+                tokio::time::timeout(self.total_timeout, self.fetch_provider_jwks(provider))
+                    .await
+                    .map_err(|_| {
+                        CiIdentityError::JwksUnavailable(format!(
+                            "OIDC JWKS fetch timed out after {}ms",
+                            self.total_timeout.as_millis()
+                        ))
+                    })??;
+
+            // Update bounded cache (evicting oldest entry when full).
+            {
+                let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                let prev_refresh = guard
+                    .entries
+                    .get(&cache_key)
+                    .and_then(|e| e.last_refresh_attempt_secs);
+                if !guard.entries.contains_key(&cache_key)
+                    && guard.entries.len() >= self.max_cached_issuers
+                    && let Some(oldest_key) = guard
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, e)| e.fetched_at_secs)
+                        .map(|(k, _)| k.clone())
+                {
+                    let _ = guard.entries.remove(&oldest_key);
+                }
+                guard.entries.insert(
+                    cache_key,
+                    CachedJwksEntry {
+                        jwks: fresh.clone(),
+                        fetched_at_secs: now_secs,
+                        last_refresh_attempt_secs: prev_refresh,
+                    },
+                );
+            }
+
+            Ok(fresh)
+        })
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Validates an OIDC URL (rejecting leading/trailing whitespace, syntax/scheme
+/// violations, and static [`SsrfPolicy`] blocks).
+pub fn validate_oidc_url(
+    raw: &str,
+    ssrf: &SsrfPolicy,
+    allow_http: bool,
+) -> Result<ParsedUrl, CiIdentityError> {
+    if raw.is_empty() {
+        return Err(CiIdentityError::JwksUnavailable(
+            "OIDC URL must not be empty".to_owned(),
+        ));
+    }
+    if raw != raw.trim() {
+        return Err(CiIdentityError::JwksUnavailable(
+            "OIDC URL must not contain leading or trailing whitespace".to_owned(),
+        ));
+    }
+    let _ = parse_url(raw, allow_http).map_err(|e| {
+        let msg = match e {
+            NotifyError::Egress(m) => m,
+            other => other.to_string(),
+        };
+        CiIdentityError::JwksUnavailable(msg)
+    })?;
+    ssrf.validate_url(raw, allow_http)
+        .map_err(|e| CiIdentityError::JwksUnavailable(e.to_string()))
+}
+
+/// Validates an OIDC issuer URL per OIDC Discovery 1.0 §3 (no whitespace, no
+/// query component, HTTPS-only unless explicitly allowed, and SSRF-checked).
+pub fn validate_oidc_issuer_url(
+    raw: &str,
+    ssrf: &SsrfPolicy,
+    allow_http: bool,
+) -> Result<ParsedUrl, CiIdentityError> {
+    let parsed = validate_oidc_url(raw, ssrf, allow_http)?;
+    if parsed.path_and_query.contains('?') {
+        return Err(CiIdentityError::JwksUnavailable(
+            "OIDC issuer URL must not contain a query component".to_owned(),
+        ));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn root_store_from_os_certs(
+    certs: impl IntoIterator<Item = rustls::pki_types::CertificateDer<'static>>,
+) -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    for cert in certs {
+        let _ = roots.add(cert);
+    }
+    roots
+}
+
+fn cached_os_root_store() -> &'static RootCertStore {
+    static OS_ROOTS: OnceLock<RootCertStore> = OnceLock::new();
+    OS_ROOTS
+        .get_or_init(|| root_store_from_os_certs(rustls_native_certs::load_native_certs().certs))
+}
+
+fn default_oidc_tls_config() -> Result<Arc<ClientConfig>, CiIdentityError> {
+    static DEFAULT_OIDC_TLS: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    DEFAULT_OIDC_TLS
+        .get_or_init(|| {
+            let roots = cached_os_root_store().clone();
+            if roots.is_empty() {
+                return Err("no trusted OS root certificates available for OIDC TLS".to_owned());
+            }
+            let provider = Arc::new(crate::tls::provider(crate::config::CryptoProfile::Default));
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("OIDC TLS policy rejected: {e}"))
+                .map(|b| Arc::new(b.with_root_certificates(roots).with_no_client_auth()))
+        })
+        .clone()
+        .map_err(CiIdentityError::JwksUnavailable)
+}
+
+/// Pre-validates a compact OIDC JWS envelope (provider enabled, token size,
+/// 3-segment structure, JOSE header `alg` + forbidden key-ref headers, and
+/// payload `iss`/`aud`/`exp`/`iat`/`nbf`) before any remote JWKS fetch,
+/// returning the header `kid` if present.
+pub(crate) fn extract_jwt_kid_if_valid_envelope(
+    token: &str,
+    provider: &OidcProviderConfig,
+    now_secs: i64,
+) -> Result<Option<String>, CiIdentityError> {
+    if !provider.enabled {
+        return Err(CiIdentityError::InvalidProvider(format!(
+            "OIDC provider `{}` is disabled",
+            provider.id
+        )));
+    }
+    if token.len() > MAX_OIDC_TOKEN_BYTES {
+        return Err(CiIdentityError::InvalidToken(
+            "OIDC token exceeds maximum size".to_owned(),
+        ));
+    }
+
+    let mut parts = token.split('.');
+    let (Some(header_b64), Some(payload_b64), Some(_sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(CiIdentityError::InvalidToken(
+            "token must be a 3-segment compact JWS".to_owned(),
+        ));
+    };
+
+    let header_bytes = decode_b64url(header_b64)?;
+    let header: JoseHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|_| CiIdentityError::InvalidToken("malformed JOSE header".to_owned()))?;
+    if header.crit.is_some() {
+        return Err(CiIdentityError::InvalidToken(
+            "critical JOSE header parameters are not supported".to_owned(),
+        ));
+    }
+    if header.jku.is_some() || header.jwk.is_some() || header.x5u.is_some() {
+        return Err(CiIdentityError::InvalidToken(
+            "embedded or remote key references in JOSE header are refused".to_owned(),
+        ));
+    }
+    if !is_allowed_alg(&header.alg) {
+        return Err(CiIdentityError::InvalidToken(format!(
+            "unsupported or forbidden JWS algorithm `{}`",
+            header.alg
+        )));
+    }
+
+    let payload_bytes = decode_b64url(payload_b64)?;
+    let claims: serde_json::Map<String, Value> = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| CiIdentityError::InvalidToken("malformed JWT payload".to_owned()))?;
+
+    let issuer = required_str(&claims, "iss")?;
+    if issuer != provider.issuer {
+        return Err(CiIdentityError::ClaimValidation(
+            "token `iss` does not match pinned provider issuer".to_owned(),
+        ));
+    }
+    let audience = extract_audience(&claims)?;
+    if !audience.iter().any(|a| a == &provider.audience) {
+        return Err(CiIdentityError::ClaimValidation(
+            "token `aud` does not include expected audience".to_owned(),
+        ));
+    }
+    let exp = required_num(&claims, "exp")?;
+    if now_secs > exp.saturating_add(CLOCK_SKEW_SECS) {
+        return Err(CiIdentityError::ClaimValidation(
+            "OIDC workload token is expired".to_owned(),
+        ));
+    }
+    let iat = optional_num(&claims, "iat")?.unwrap_or(now_secs);
+    if iat > now_secs.saturating_add(CLOCK_SKEW_SECS) {
+        return Err(CiIdentityError::ClaimValidation(
+            "OIDC workload token `iat` is in the future".to_owned(),
+        ));
+    }
+    if let Some(nbf) = optional_num(&claims, "nbf")?
+        && now_secs.saturating_add(CLOCK_SKEW_SECS) < nbf
+    {
+        return Err(CiIdentityError::ClaimValidation(
+            "OIDC workload token is not yet valid (`nbf`)".to_owned(),
+        ));
+    }
+
+    Ok(header.kid)
+}
+
 /// Claim-based mapping rule binding verified OIDC workload claims to a signing
 /// certificate profile, certificate ID, and target ring.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,12 +1026,20 @@ pub struct WorkloadClaims {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FallbackTokenSpec {
     /// Stable identifier of the scoped API token (never the raw secret).
+    /// Populated server-side from the verified bearer credential on HTTP submit.
+    #[serde(default)]
     pub token_id: String,
     /// Granted scopes (must contain `signing:submit`).
+    /// Populated server-side from the verified bearer credential on HTTP submit.
+    #[serde(default)]
     pub scopes: Vec<String>,
     /// UTC Unix seconds when the token was minted.
+    /// Populated server-side from the verified bearer credential on HTTP submit.
+    #[serde(default)]
     pub issued_at_secs: i64,
     /// UTC Unix seconds when the token expires (`expires_at - issued_at <= 86400`).
+    /// Populated server-side from the verified bearer credential on HTTP submit.
+    #[serde(default)]
     pub expires_at_secs: i64,
     /// Repository bound to this fallback token.
     pub repository: String,
@@ -659,6 +1396,11 @@ pub fn validate_fallback_token(
             "fallback CI API token must specify repository and git_ref".to_owned(),
         ));
     }
+    if spec.cert_id.trim().is_empty() || spec.target_ring.trim().is_empty() {
+        return Err(CiIdentityError::FallbackTokenRejected(
+            "fallback CI API token must specify cert_id and target_ring".to_owned(),
+        ));
+    }
     if spec.cert_profile.is_dev_only()
         && !palisade_policy::build_trust::is_dev_ring_name(&spec.target_ring)
     {
@@ -909,7 +1651,7 @@ fn optional_num(
     Ok(Some(val))
 }
 
-fn matches_any_pattern(patterns: &[String], value: &str) -> bool {
+pub(crate) fn matches_any_pattern(patterns: &[String], value: &str) -> bool {
     let val_norm = value.trim().to_ascii_lowercase();
     patterns
         .iter()

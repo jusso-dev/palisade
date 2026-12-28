@@ -4,7 +4,7 @@ use palisade_proto::{
     events::{HostId, TenantId, Timestamp, Uuid7},
     local::{AccessTier, CallerIdentity, Outcome, Request, UnlockOperation},
     pki::{
-        daily_code::{DailyCode, DeviceSecret},
+        daily_code::DeviceSecret,
         unlock::{Operation, UnlockToken},
     },
     policy_bundle::select::Load,
@@ -74,10 +74,8 @@ pub(crate) fn authorize(
         .ok_or(Outcome::Denied)?;
         let credential = if UnlockToken::from_text(code).is_ok() {
             BreakGlassCredential::UnlockToken(code)
-        } else if policy.daily_code_enabled && DailyCode::parse(code).is_ok() {
-            BreakGlassCredential::DailyCode(code)
         } else {
-            BreakGlassCredential::CliPassword(code)
+            BreakGlassCredential::AutoLocal(code)
         };
         guard
             .redeem_credential(credential, &device, secret.as_ref(), &policy, op)
@@ -109,27 +107,8 @@ pub(crate) fn redeem_ipc_unlock(
     let (device, secret, policy) = enrollment(now).ok_or(Outcome::Unavailable)?;
     let credential = if UnlockToken::from_text(token).is_ok() {
         BreakGlassCredential::UnlockToken(token)
-    } else if policy.stopcode_enabled
-        && policy
-            .stopcode_hash
-            .as_ref()
-            .is_some_and(|h| h.verify(token))
-    {
-        BreakGlassCredential::GroupStopCode(token)
-    } else if policy
-        .cli_password_hash
-        .as_ref()
-        .is_some_and(|h| h.verify(token))
-    {
-        BreakGlassCredential::CliPassword(token)
-    } else if policy.daily_code_enabled && secret.is_some() && DailyCode::parse(token).is_ok() {
-        BreakGlassCredential::DailyCode(token)
-    } else if policy.stopcode_enabled {
-        BreakGlassCredential::GroupStopCode(token)
-    } else if policy.cli_password_hash.is_some() {
-        BreakGlassCredential::CliPassword(token)
     } else {
-        BreakGlassCredential::DailyCode(token)
+        BreakGlassCredential::AutoLocal(token)
     };
     guard
         .redeem_credential(credential, &device, secret.as_ref(), &policy, op)
@@ -150,6 +129,7 @@ mod tests {
     use palisade_proto::pki::{
         KeyPurpose, KeyStatus, SignatureAlgorithm, Signer, SoftwareSigner, TrustSet, TrustedKey,
         Validity,
+        daily_code::DailyCode,
         secret_code::{Argon2Params, SecretCodeHash},
         unlock::{Claims, Operations},
     };
@@ -408,5 +388,27 @@ mod tests {
         .unwrap();
         assert_eq!(ok, "unlocked stop");
         assert!(guard.allows(Operation::Stop));
+
+        // Exhausting failed attempts triggers progressive lockout, rejecting even
+        // the valid credential while locked out.
+        let mut strict_policy = policy;
+        strict_policy.lockout.max_failures = 2;
+        for wrong in ["wrong-1", "wrong-2"] {
+            assert_eq!(
+                redeem_ipc_unlock(UnlockOperation::Stop, wrong, Some(&guard), |_| {
+                    Some((device.clone(), None, strict_policy.clone()))
+                }),
+                Err(Outcome::Denied)
+            );
+        }
+        assert_eq!(
+            redeem_ipc_unlock(
+                UnlockOperation::Stop,
+                "CliBreakGlass!99",
+                Some(&guard),
+                |_| Some((device.clone(), None, strict_policy.clone())),
+            ),
+            Err(Outcome::Denied)
+        );
     }
 }

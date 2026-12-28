@@ -16,6 +16,7 @@
 use std::io::Read;
 use std::path::Path;
 
+use palisade_core::bytes::{u16_le, u32_le};
 use serde::Serialize;
 
 use crate::hash::{AlgorithmSet, Digest, HashAlgorithm, hash_bytes};
@@ -26,10 +27,21 @@ use crate::pe::{self, ParseOptions};
 pub const DEFAULT_MAX_STUB_FILE_SIZE: u64 = 16 * 1024 * 1024;
 /// Maximum embedded script size extracted from the appended archive (4 MiB).
 pub const MAX_EMBEDDED_SCRIPT_SIZE: usize = 4 * 1024 * 1024;
-/// Maximum distance from the PE overlay start to search for `#!` or `PK\x03\x04`.
+/// Maximum distance from the PE overlay start (or immediately before a located ZIP)
+/// to search for `#!` or a fallback `PK\x03\x04`.
 const MAX_OVERLAY_SCAN: usize = 4096;
 /// Maximum length of a shebang line in bytes.
 const MAX_SHEBANG_BYTES: usize = 1024;
+/// Minimum length of a ZIP End of Central Directory (EOCD) record.
+const ZIP_EOCD_MIN_LEN: usize = 22;
+/// Maximum ZIP EOCD comment length (`u16::MAX`).
+const ZIP_MAX_COMMENT_LEN: usize = 65_535;
+/// Maximum backwards scan distance from EOF to locate the ZIP EOCD (`65535 + 22`).
+const ZIP_EOCD_SCAN_LIMIT: usize = ZIP_MAX_COMMENT_LEN + ZIP_EOCD_MIN_LEN;
+/// ZIP End of Central Directory signature (`PK\x05\x06`).
+const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
+/// ZIP Central Directory File Header signature (`PK\x01\x02`).
+const ZIP_CENTRAL_SIG: u32 = 0x0201_4b50;
 
 /// How the embedded Python script was stored in the launcher overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -115,6 +127,41 @@ pub fn inspect_python_stub(data: &[u8]) -> PythonStubReport {
         return PythonStubReport::not_a_stub();
     }
 
+    // Locate an appended ZIP archive backwards from EOF via ZIP EOCD (`PK\x05\x06`),
+    // matching how distlib/pip launchers locate their payload regardless of leading overlay padding.
+    if let Some(located) = locate_zip_from_eocd(data, overlay_start) {
+        match located {
+            LocatedZip::OverlayRelative { zip_start } => {
+                if let Some(zip_slice) = overlay.get(zip_start..) {
+                    let shebang = overlay.get(..zip_start).and_then(find_shebang_in_preceding);
+                    if let Some(report) =
+                        inspect_zip_candidate(zip_slice, shebang, overlay_range.offset)
+                    {
+                        return report;
+                    }
+                }
+            }
+            LocatedZip::FileRelative => {
+                if let Ok(archive) = Archive::parse_standard(data) {
+                    let min_local_in_overlay = archive
+                        .members
+                        .iter()
+                        .filter_map(|m| usize::try_from(m.local_offset).ok())
+                        .min()
+                        .and_then(|off| off.checked_sub(overlay_start));
+                    let shebang = min_local_in_overlay
+                        .and_then(|end| overlay.get(..end))
+                        .and_then(find_shebang_in_preceding);
+                    if let Some(report) =
+                        inspect_parsed_archive(&archive, shebang, overlay_range.offset)
+                    {
+                        return report;
+                    }
+                }
+            }
+        }
+    }
+
     let scan_len = overlay.len().min(MAX_OVERLAY_SCAN);
     let shebang_pos = overlay.get(..scan_len).and_then(|s| find_bytes(s, b"#!"));
     let (shebang, after_shebang) = if let Some(pos) = shebang_pos
@@ -125,98 +172,16 @@ pub fn inspect_python_stub(data: &[u8]) -> PythonStubReport {
         (None, overlay)
     };
 
-    // Check for an appended ZIP archive (`PK\x03\x04`) at or near `after_shebang`.
+    // Fallback check for a malformed/truncated ZIP (`PK\x03\x04`) near `after_shebang`.
     let zip_scan_len = after_shebang.len().min(MAX_OVERLAY_SCAN);
     if let Some(zip_pos) = after_shebang
         .get(..zip_scan_len)
         .and_then(|s| find_bytes(s, b"PK\x03\x04"))
         && let Some(zip_slice) = after_shebang.get(zip_pos..)
+        && let Some(report) =
+            inspect_zip_candidate(zip_slice, shebang.clone(), overlay_range.offset)
     {
-        let mut warnings = Vec::new();
-        match Archive::parse_standard(zip_slice) {
-            Ok(archive) => {
-                let entry = archive
-                    .members
-                    .iter()
-                    .find(|m| m.name.eq_ignore_ascii_case("__main__.py"))
-                    .or_else(|| {
-                        archive
-                            .members
-                            .iter()
-                            .find(|m| m.name.eq_ignore_ascii_case("__main__.pyc"))
-                    });
-                if let Some(member) = entry {
-                    let kind = if shebang.is_some() {
-                        PythonStubKind::DistlibZip
-                    } else {
-                        PythonStubKind::AppendedZip
-                    };
-                    if member.size > MAX_EMBEDDED_SCRIPT_SIZE as u64 {
-                        warnings.push(format!(
-                            "embedded {} exceeds {MAX_EMBEDDED_SCRIPT_SIZE} bytes",
-                            member.name
-                        ));
-                        return PythonStubReport {
-                            is_python_stub: true,
-                            stub_kind: Some(kind),
-                            overlay_offset: Some(overlay_range.offset),
-                            shebang,
-                            entry_name: Some(member.name.clone()),
-                            embedded_script: None,
-                            script_sha256: None,
-                            normalised_sha256: None,
-                            warnings,
-                        };
-                    }
-                    match archive.read(member) {
-                        Ok(script_bytes) => {
-                            let is_text = member.name.eq_ignore_ascii_case("__main__.py");
-                            let (raw_hash, norm_hash) = hash_embedded(&script_bytes, is_text);
-                            return PythonStubReport {
-                                is_python_stub: true,
-                                stub_kind: Some(kind),
-                                overlay_offset: Some(overlay_range.offset),
-                                shebang,
-                                entry_name: Some(member.name.clone()),
-                                embedded_script: Some(script_bytes),
-                                script_sha256: raw_hash,
-                                normalised_sha256: norm_hash,
-                                warnings,
-                            };
-                        }
-                        Err(e) => {
-                            warnings.push(format!("failed to read {}: {e}", member.name));
-                            return PythonStubReport {
-                                is_python_stub: true,
-                                stub_kind: Some(kind),
-                                overlay_offset: Some(overlay_range.offset),
-                                shebang,
-                                entry_name: Some(member.name.clone()),
-                                embedded_script: None,
-                                script_sha256: None,
-                                normalised_sha256: None,
-                                warnings,
-                            };
-                        }
-                    }
-                }
-            }
-            Err(e) if shebang.is_some() => {
-                warnings.push(format!("malformed appended launcher archive: {e}"));
-                return PythonStubReport {
-                    is_python_stub: true,
-                    stub_kind: Some(PythonStubKind::DistlibZip),
-                    overlay_offset: Some(overlay_range.offset),
-                    shebang,
-                    entry_name: None,
-                    embedded_script: None,
-                    script_sha256: None,
-                    normalised_sha256: None,
-                    warnings,
-                };
-            }
-            Err(_) => {}
-        }
+        return report;
     }
 
     // Fallback: shebang naming python followed directly by UTF-8 script text.
@@ -242,6 +207,182 @@ pub fn inspect_python_stub(data: &[u8]) -> PythonStubReport {
     }
 
     PythonStubReport::not_a_stub()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocatedZip {
+    /// Standard appended ZIP with offsets relative to `overlay[zip_start..]`.
+    OverlayRelative { zip_start: usize },
+    /// Appended ZIP whose central-directory / local offsets are relative to the start of the PE file.
+    FileRelative,
+}
+
+fn locate_zip_from_eocd(data: &[u8], overlay_start: usize) -> Option<LocatedZip> {
+    let overlay = data.get(overlay_start..)?;
+    if overlay.len() < ZIP_EOCD_MIN_LEN {
+        return None;
+    }
+    let min_pos = overlay.len().saturating_sub(ZIP_EOCD_SCAN_LIMIT);
+    let max_pos = overlay.len() - ZIP_EOCD_MIN_LEN;
+    for eocd in (min_pos..=max_pos).rev() {
+        if u32_le(overlay, eocd) != Some(ZIP_EOCD_SIG) {
+            continue;
+        }
+        let Some(comment_len) = u16_le(overlay, eocd + 20).map(usize::from) else {
+            continue;
+        };
+        if eocd
+            .checked_add(ZIP_EOCD_MIN_LEN)
+            .and_then(|end| end.checked_add(comment_len))
+            != Some(overlay.len())
+        {
+            continue;
+        }
+        let n_total = u16_le(overlay, eocd + 10).unwrap_or(0);
+        let Some(cd_size) = u32_le(overlay, eocd + 12).and_then(|v| usize::try_from(v).ok()) else {
+            continue;
+        };
+        let Some(cd_off) = u32_le(overlay, eocd + 16).and_then(|v| usize::try_from(v).ok()) else {
+            continue;
+        };
+        let Some(actual_cd) = eocd.checked_sub(cd_size) else {
+            continue;
+        };
+        // Avoid false `PK\x05\x06` matches embedded inside a ZIP comment by checking
+        // the central-directory header signature when entries are present.
+        if n_total > 0 && u32_le(overlay, actual_cd) != Some(ZIP_CENTRAL_SIG) {
+            continue;
+        }
+        if let Some(zip_start) = actual_cd.checked_sub(cd_off) {
+            return Some(LocatedZip::OverlayRelative { zip_start });
+        }
+        if overlay_start.checked_add(actual_cd) == Some(cd_off) {
+            return Some(LocatedZip::FileRelative);
+        }
+    }
+    None
+}
+
+fn find_shebang_in_preceding(preceding: &[u8]) -> Option<String> {
+    if preceding.is_empty() {
+        return None;
+    }
+    // Check immediately before the ZIP archive first (bounded to MAX_OVERLAY_SCAN),
+    // matching how distlib/pip launchers scan backwards from the archive start.
+    let tail_start = preceding.len().saturating_sub(MAX_OVERLAY_SCAN);
+    if let Some(tail) = preceding.get(tail_start..) {
+        for pos in (0..tail.len().saturating_sub(1)).rev() {
+            if tail.get(pos..pos + 2) == Some(b"#!")
+                && let Some(slice) = tail.get(pos..)
+                && let (Some(interp), _) = parse_shebang(slice)
+            {
+                return Some(interp);
+            }
+        }
+    }
+    // Also check the beginning of the overlay if padding separates a leading shebang from the ZIP.
+    if tail_start > 0
+        && let Some(head) = preceding.get(..preceding.len().min(MAX_OVERLAY_SCAN))
+        && let Some(pos) = find_bytes(head, b"#!")
+        && let Some(slice) = preceding.get(pos..)
+        && let (Some(interp), _) = parse_shebang(slice)
+    {
+        return Some(interp);
+    }
+    None
+}
+
+fn inspect_zip_candidate(
+    zip_slice: &[u8],
+    shebang: Option<String>,
+    overlay_offset: u64,
+) -> Option<PythonStubReport> {
+    match Archive::parse_standard(zip_slice) {
+        Ok(archive) => inspect_parsed_archive(&archive, shebang, overlay_offset),
+        Err(e) if shebang.is_some() => Some(PythonStubReport {
+            is_python_stub: true,
+            stub_kind: Some(PythonStubKind::DistlibZip),
+            overlay_offset: Some(overlay_offset),
+            shebang,
+            entry_name: None,
+            embedded_script: None,
+            script_sha256: None,
+            normalised_sha256: None,
+            warnings: vec![format!("malformed appended launcher archive: {e}")],
+        }),
+        Err(_) => None,
+    }
+}
+
+fn inspect_parsed_archive(
+    archive: &Archive<'_>,
+    shebang: Option<String>,
+    overlay_offset: u64,
+) -> Option<PythonStubReport> {
+    let member = archive
+        .members
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case("__main__.py"))
+        .or_else(|| {
+            archive
+                .members
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case("__main__.pyc"))
+        })?;
+    let kind = if shebang.is_some() {
+        PythonStubKind::DistlibZip
+    } else {
+        PythonStubKind::AppendedZip
+    };
+    let mut warnings = Vec::new();
+    if member.size > MAX_EMBEDDED_SCRIPT_SIZE as u64 {
+        warnings.push(format!(
+            "embedded {} exceeds {MAX_EMBEDDED_SCRIPT_SIZE} bytes",
+            member.name
+        ));
+        return Some(PythonStubReport {
+            is_python_stub: true,
+            stub_kind: Some(kind),
+            overlay_offset: Some(overlay_offset),
+            shebang,
+            entry_name: Some(member.name.clone()),
+            embedded_script: None,
+            script_sha256: None,
+            normalised_sha256: None,
+            warnings,
+        });
+    }
+    match archive.read(member) {
+        Ok(script_bytes) => {
+            let is_text = member.name.eq_ignore_ascii_case("__main__.py");
+            let (raw_hash, norm_hash) = hash_embedded(&script_bytes, is_text);
+            Some(PythonStubReport {
+                is_python_stub: true,
+                stub_kind: Some(kind),
+                overlay_offset: Some(overlay_offset),
+                shebang,
+                entry_name: Some(member.name.clone()),
+                embedded_script: Some(script_bytes),
+                script_sha256: raw_hash,
+                normalised_sha256: norm_hash,
+                warnings,
+            })
+        }
+        Err(e) => {
+            warnings.push(format!("failed to read {}: {e}", member.name));
+            Some(PythonStubReport {
+                is_python_stub: true,
+                stub_kind: Some(kind),
+                overlay_offset: Some(overlay_offset),
+                shebang,
+                entry_name: Some(member.name.clone()),
+                embedded_script: None,
+                script_sha256: None,
+                normalised_sha256: None,
+                warnings,
+            })
+        }
+    }
 }
 
 /// Reads the regular file at `path` within `max_size` and inspects it for a Python launcher stub.
@@ -487,6 +628,67 @@ mod tests {
         );
     }
 
+    fn build_stored_zip_with_comment(
+        name: &str,
+        data: &[u8],
+        base_offset: u32,
+        comment: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let c = crc(data);
+        let sz = u32::try_from(data.len()).unwrap();
+        let nlen = u16::try_from(name.len()).unwrap();
+        // Local
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&c.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        let cd_off = base_offset + u32::try_from(out.len()).unwrap();
+        let cd_start_local = out.len();
+        // Central
+        out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&c.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&base_offset.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        let cd_sz = u32::try_from(out.len() - cd_start_local).unwrap();
+
+        // EOCD
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&cd_sz.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(comment.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(comment);
+        out
+    }
+
     #[test]
     fn non_pe_and_non_python_overlay_return_not_a_stub() {
         assert!(!inspect_python_stub(b"not a pe file").is_python_stub);
@@ -494,5 +696,90 @@ mod tests {
         let mut other = minimal_pe();
         other.extend_from_slice(b"arbitrary trailing bytes");
         assert!(!inspect_python_stub(&other).is_python_stub);
+    }
+
+    #[test]
+    fn detects_padded_overlay_beyond_4096_bytes_via_eocd() {
+        let script = b"import os\nprint('padded payload')\n";
+        let mut exe = minimal_pe();
+        // >4096 bytes of overlay padding before the shebang + ZIP cannot bypass detection.
+        exe.extend(std::iter::repeat_n(0x90u8, 12_000));
+        exe.extend_from_slice(b"#!\"C:\\Python312\\python.exe\"\r\n");
+        exe.extend_from_slice(&build_stored_zip("__main__.py", script));
+
+        let report = inspect_python_stub(&exe);
+        assert!(report.is_python_stub);
+        assert_eq!(report.stub_kind, Some(PythonStubKind::DistlibZip));
+        assert_eq!(report.overlay_offset, Some(0x400));
+        assert_eq!(report.shebang.as_deref(), Some(r"C:\Python312\python.exe"));
+        assert_eq!(report.entry_name.as_deref(), Some("__main__.py"));
+        assert_eq!(report.embedded_script.as_deref(), Some(script.as_slice()));
+        assert!(report.script_sha256.is_some());
+        assert!(report.normalised_sha256.is_some());
+    }
+
+    #[test]
+    fn detects_padded_appended_zip_without_shebang_and_with_eocd_comment() {
+        let script = b"print('no shebang + comment')\n";
+        let mut exe = minimal_pe();
+        exe.extend(std::iter::repeat_n(0x00u8, 8_192));
+        // Include a 4096-byte ZIP comment containing benign noise.
+        let comment = vec![b'C'; 4096];
+        exe.extend_from_slice(&build_stored_zip_with_comment(
+            "__main__.py",
+            script,
+            0,
+            &comment,
+        ));
+
+        let report = inspect_python_stub(&exe);
+        assert!(report.is_python_stub);
+        assert_eq!(report.stub_kind, Some(PythonStubKind::AppendedZip));
+        assert_eq!(report.shebang, None);
+        assert_eq!(report.entry_name.as_deref(), Some("__main__.py"));
+        assert_eq!(report.embedded_script.as_deref(), Some(script.as_slice()));
+    }
+
+    #[test]
+    fn detects_padded_overlay_with_file_relative_zip_offsets() {
+        let script = b"print('file relative offsets')\n";
+        let mut exe = minimal_pe();
+        exe.extend(std::iter::repeat_n(0x41u8, 8_192));
+        exe.extend_from_slice(b"#!C:\\Python312\\python.exe\n");
+        let zip_base = u32::try_from(exe.len()).unwrap();
+        exe.extend_from_slice(&build_stored_zip_with_comment(
+            "__main__.py",
+            script,
+            zip_base,
+            &[],
+        ));
+
+        let report = inspect_python_stub(&exe);
+        assert!(report.is_python_stub);
+        assert_eq!(report.stub_kind, Some(PythonStubKind::DistlibZip));
+        assert_eq!(report.shebang.as_deref(), Some(r"C:\Python312\python.exe"));
+        assert_eq!(report.embedded_script.as_deref(), Some(script.as_slice()));
+    }
+
+    #[test]
+    fn ignores_malformed_eocd_and_non_python_zip_safely() {
+        // Non-Python ZIP with >4096 bytes of overlay padding must still return not_a_stub.
+        let mut non_py = minimal_pe();
+        non_py.extend(std::iter::repeat_n(0x55u8, 8_192));
+        non_py.extend_from_slice(&build_stored_zip("readme.txt", b"hello world"));
+        assert!(!inspect_python_stub(&non_py).is_python_stub);
+
+        // Crafted EOCD with huge cd_off/cd_size must not underflow or panic.
+        let mut bogus_eocd = minimal_pe();
+        bogus_eocd.extend(std::iter::repeat_n(0x00u8, 5_000));
+        bogus_eocd.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        bogus_eocd.extend_from_slice(&0_u16.to_le_bytes());
+        bogus_eocd.extend_from_slice(&0_u16.to_le_bytes());
+        bogus_eocd.extend_from_slice(&1_u16.to_le_bytes());
+        bogus_eocd.extend_from_slice(&1_u16.to_le_bytes());
+        bogus_eocd.extend_from_slice(&u32::MAX.to_le_bytes());
+        bogus_eocd.extend_from_slice(&u32::MAX.to_le_bytes());
+        bogus_eocd.extend_from_slice(&0_u16.to_le_bytes());
+        assert!(!inspect_python_stub(&bogus_eocd).is_python_stub);
     }
 }

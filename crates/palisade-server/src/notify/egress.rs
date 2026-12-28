@@ -16,7 +16,7 @@
 //!    to the host name again, so a second DNS answer cannot move the
 //!    connection to an internal address after the check.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::{BoxFuture, NotifyError};
 
@@ -217,6 +217,60 @@ pub struct CheckedTarget {
     pub addrs: Vec<SocketAddr>,
 }
 
+fn is_always_blocked_v4(v4: Ipv4Addr) -> bool {
+    // Link-local 169.254.0.0/16 (includes metadata endpoints 169.254.169.254
+    // and 169.254.170.2) plus metadata endpoint 100.100.100.200.
+    v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200)
+}
+
+/// Whether `ip` is a link-local or cloud metadata address that is
+/// unconditionally blocked before any host or CIDR allowlist:
+///
+/// - IPv4 link-local (`169.254.0.0/16`, including `169.254.169.254` and
+///   `169.254.170.2`) and cloud metadata (`100.100.100.200`);
+/// - IPv6 link-local (`fe80::/10`) and IPv6 cloud metadata (`fd00:ec2::254`);
+/// - IPv6 addresses embedding an always-blocked IPv4 address via IPv4-mapped
+///   (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`), IPv4-translated
+///   (`::ffff:0:a.b.c.d/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), or
+///   6to4 (`2002::/16`).
+#[must_use]
+pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_always_blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
+            if (s0 & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            if v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_always_blocked_v4(v4);
+            }
+            let o = v6.octets();
+            let tail = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+            // Deprecated IPv4-compatible `::a.b.c.d`.
+            if [s0, s1, s2, s3, s4, s5] == [0; 6] && (s6 != 0 || s7 > 1) {
+                return is_always_blocked_v4(tail);
+            }
+            // IPv4-translated `::ffff:0:a.b.c.d/96` (RFC 2765 SIIT).
+            if [s0, s1, s2, s3] == [0; 4] && s4 == 0xffff && s5 == 0 {
+                return is_always_blocked_v4(tail);
+            }
+            // NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`.
+            if s0 == 0x0064 && s1 == 0xff9b && ([s2, s3, s4, s5] == [0; 4] || s2 == 0x0001) {
+                return is_always_blocked_v4(tail);
+            }
+            // 6to4 `2002:aabb:ccdd::/48`.
+            if s0 == 0x2002 {
+                return is_always_blocked_v4(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+            }
+            false
+        }
+    }
+}
+
 /// The outbound connection policy for notifications.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EgressPolicy {
@@ -289,6 +343,13 @@ impl EgressPolicy {
         if ips.is_empty() {
             return Err(NotifyError::retryable(format!(
                 "`{host}` resolved to no addresses"
+            )));
+        }
+        // Link-local and cloud metadata addresses are never allowed, even when
+        // the host is explicitly allowlisted.
+        if let Some(bad) = ips.iter().find(|ip| is_always_blocked_ip(**ip)) {
+            return Err(NotifyError::Egress(format!(
+                "`{host}` resolves to link-local or metadata address {bad}"
             )));
         }
         if !allowlisted && let Some(bad) = ips.iter().find(|ip| !crate::net::is_public(**ip)) {
@@ -444,6 +505,59 @@ pub(crate) mod tests {
         let r = StaticResolver::with(&[("relay.corp.internal", "10.1.2.3")]);
         let t = policy.check("relay.corp.internal", 587, &r).await.unwrap();
         assert_eq!(t.addrs, vec!["10.1.2.3:587".parse().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn allowlisted_hosts_cannot_reach_link_local_or_cloud_metadata() {
+        let cases = [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.1.5",
+            "100.100.100.200",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+            "::169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b::6464:64c8",
+            "2002:a9fe:a9fe::1",
+            "2002:6464:64c8::1",
+        ];
+        for ip in cases {
+            assert!(is_always_blocked_ip(ip.parse().unwrap()), "{ip}");
+            let policy = EgressPolicy {
+                allow_hosts: vec!["relay.corp.internal".into(), ip.to_owned()],
+                allow_http: false,
+            };
+            let r = StaticResolver::with(&[("relay.corp.internal", ip)]);
+            let err = policy
+                .check("relay.corp.internal", 443, &r)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, NotifyError::Egress(_)),
+                "allowlisted host resolving to {ip} must be refused: {err:?}"
+            );
+            let lit_err = policy.check(ip, 443, &r).await.unwrap_err();
+            assert!(
+                matches!(lit_err, NotifyError::Egress(_)),
+                "allowlisted literal {ip} must be refused: {lit_err:?}"
+            );
+        }
+        // Regular RFC 1918 and loopback addresses are NOT always-blocked so
+        // explicit allowlists still work for on-premises relays.
+        for ip in [
+            "10.1.2.3",
+            "192.168.1.10",
+            "127.0.0.1",
+            "100.64.0.1",
+            "fd00::1",
+        ] {
+            assert!(!is_always_blocked_ip(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     #[tokio::test]

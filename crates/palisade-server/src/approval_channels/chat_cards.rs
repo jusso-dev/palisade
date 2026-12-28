@@ -47,6 +47,12 @@ pub const LINK_CODE_TTL_SECS: i64 = 600;
 const REPLAY_PURGE_THRESHOLD: usize = 4096;
 /// Longest accepted chat user id.
 pub const MAX_CHAT_USER_ID_LEN: usize = 256;
+/// Largest accepted chat callback body, in bytes (64 KiB).
+pub const MAX_CALLBACK_BODY_LEN: usize = 64 * 1024;
+/// Most pending account-link codes kept per integration.
+pub const MAX_PENDING_LINKS_PER_INTEGRATION: usize = 256;
+/// Most pending account-link codes kept across all integrations.
+pub const MAX_PENDING_LINKS: usize = 4096;
 
 /// Chat card payload format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,8 +355,22 @@ pub fn sign_callback(secret: &[u8], timestamp: i64, body: &[u8]) -> String {
     format!("v1={}", hmac_hex(secret, timestamp, body))
 }
 
+/// Canonicalizes a callback signature tag (`v1=<hex>`, `sha256=<hex>`, or bare
+/// hex) to stripped lowercase hex so altered prefix/casing variants map to the
+/// same replay-cache key.
+fn canonical_signature_hex(signature: &str) -> String {
+    let sig = signature.trim();
+    let tag = sig
+        .strip_prefix("v1=")
+        .or_else(|| sig.strip_prefix("sha256="))
+        .unwrap_or(sig)
+        .trim();
+    tag.to_ascii_lowercase()
+}
+
 /// Verifies a callback signature (`v1=<hex>`, `sha256=<hex>` or bare hex)
-/// and timestamp. Does not record it; see [`ChatRegistry::accept_once`].
+/// and timestamp, returning the canonical lowercase-hex HMAC digest on success.
+/// Does not record it; see [`ChatRegistry::accept_once`].
 ///
 /// # Errors
 ///
@@ -361,17 +381,13 @@ pub fn verify_callback(
     body: &[u8],
     signature: &str,
     now_secs: i64,
-) -> Result<(), CallbackError> {
+) -> Result<String, CallbackError> {
     if now_secs.abs_diff(timestamp) > CALLBACK_WINDOW_SECS.unsigned_abs() {
         return Err(CallbackError::Stale);
     }
-    let sig = signature.trim();
-    let tag = sig
-        .strip_prefix("v1=")
-        .or_else(|| sig.strip_prefix("sha256="))
-        .unwrap_or(sig);
-    if hmac_verify_hex(secret, timestamp, body, tag) {
-        Ok(())
+    let canonical = canonical_signature_hex(signature);
+    if hmac_verify_hex(secret, timestamp, body, &canonical) {
+        Ok(canonical)
     } else {
         Err(CallbackError::BadSignature)
     }
@@ -458,7 +474,19 @@ impl ChatRegistry {
         crate::tls::fill_random(&mut raw)?;
         let code = super::hex(&raw);
         let mut pending = lock_tracked(&self.pending);
-        pending.retain(|_, p| p.exp > now_secs);
+        pending.retain(|_, p| {
+            p.exp > now_secs
+                && !(p.integration_id == integration_id && p.chat_user_id == chat_user_id)
+        });
+        let for_integration = pending
+            .values()
+            .filter(|p| p.integration_id == integration_id)
+            .count();
+        if for_integration >= MAX_PENDING_LINKS_PER_INTEGRATION
+            || pending.len() >= MAX_PENDING_LINKS
+        {
+            return Err("too many pending link codes; try again later".to_owned());
+        }
         pending.insert(
             sha256_hex(code.as_bytes()),
             PendingLink {
@@ -533,7 +561,7 @@ impl ChatRegistry {
     }
 
     /// Records a verified callback signature; refuses a second use inside
-    /// the replay window.
+    /// the replay window regardless of prefix (`v1=`/`sha256=`) or hex case.
     ///
     /// # Errors
     ///
@@ -544,7 +572,8 @@ impl ChatRegistry {
         signature: &str,
         now_secs: i64,
     ) -> Result<(), CallbackError> {
-        let key = sha256_hex(format!("{integration_id}\n{}", signature.trim()).as_bytes());
+        let canonical = canonical_signature_hex(signature);
+        let key = sha256_hex(format!("{integration_id}\n{canonical}").as_bytes());
         let mut seen = lock_tracked(&self.seen);
         if seen.len() >= REPLAY_PURGE_THRESHOLD {
             seen.retain(|_, exp| *exp > now_secs);

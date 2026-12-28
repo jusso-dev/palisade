@@ -43,28 +43,115 @@ pub fn shell_answer(elapsed: Duration, answer: Option<VerbVisibility>) -> VerbVi
     }
 }
 
+/// Validates that an extracted executable token from a `shell\open\command`
+/// value is structurally well-formed and free of path traversal, shell
+/// metacharacters, UNC/device prefixes, alternate data streams, or unbalanced
+/// environment-variable syntax.
+fn is_valid_handler_program(program: &str) -> bool {
+    if program.is_empty()
+        || program.trim() != program
+        || program.chars().any(char::is_control)
+        || program.ends_with('.')
+    {
+        return false;
+    }
+    // Reject UNC, extended-length, Win32 device, and NT object prefixes.
+    if program.starts_with(r"\\")
+        || program.starts_with("//")
+        || program.starts_with(r"\/")
+        || program.starts_with(r"/\")
+        || program.starts_with(r"\??\")
+        || program.starts_with("/??/")
+    {
+        return false;
+    }
+    // Reject ambiguous shell metacharacters, quotes, wildcards, and redirects.
+    if program.chars().any(|c| {
+        matches!(
+            c,
+            '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '`' | '!' | '?' | '*'
+        )
+    }) {
+        return false;
+    }
+    // Validate `%VAR%` environment references so stray `%` or `%1` cannot be
+    // smuggled inside a handler executable path.
+    let mut chars = program.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let mut var_len = 0usize;
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == '%' {
+                    closed = true;
+                    break;
+                }
+                if !(next.is_ascii_alphanumeric() || matches!(next, '_' | '(' | ')' | ' ')) {
+                    return false;
+                }
+                var_len += 1;
+            }
+            if !closed || var_len == 0 {
+                return false;
+            }
+        }
+    }
+    // Allow `:` only as a Windows drive prefix (`C:\...` or `C:/...`).
+    let bytes = program.as_bytes();
+    let rest = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        &program[2..]
+    } else {
+        program
+    };
+    if rest.contains(':') {
+        return false;
+    }
+    // Reject path traversal (`..`) across both slash forms.
+    if rest.split(['\\', '/']).any(|seg| seg == "..") {
+        return false;
+    }
+    true
+}
+
 /// The executable an `open` command runs, or that the file runs itself.
+///
+/// Fails closed to [`Association::Unknown`] on malformed quoting, path
+/// traversal (`..`), UNC/device prefixes, alternate data streams, or ambiguous
+/// shell metacharacters. Unquoted commands take only the first
+/// whitespace-delimited token rather than slicing at an embedded `.exe`
+/// substring, preventing `wscript.exe.com` and `wscript.exe\..\..\evil.exe`
+/// association-guard bypasses.
 #[must_use]
 pub fn parse_open_command(command: &str) -> Association<'_> {
     let command = command.trim();
-    if command.is_empty() {
+    if command.is_empty() || command.chars().any(char::is_control) {
         return Association::Unknown;
     }
-    let program = match command.strip_prefix('"') {
-        Some(rest) => rest.split('"').next().unwrap_or(rest),
-        None => {
-            let lower = command.to_ascii_lowercase();
-            match lower.find(".exe") {
-                Some(at) => &command[..at + 4],
-                None => command.split_whitespace().next().unwrap_or(command),
-            }
+    let program = if let Some(rest) = command.strip_prefix('"') {
+        let Some((quoted, tail)) = rest.split_once('"') else {
+            return Association::Unknown;
+        };
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            return Association::Unknown;
         }
+        quoted
+    } else {
+        let Some(token) = command.split_whitespace().next() else {
+            return Association::Unknown;
+        };
+        token
     };
     if program == "%1" {
-        Association::SelfExecuting
-    } else {
-        Association::Handler(program)
+        return Association::SelfExecuting;
     }
+    if !is_valid_handler_program(program) {
+        return Association::Unknown;
+    }
+    Association::Handler(program)
 }
 
 /// Reads a string value, or `None`.

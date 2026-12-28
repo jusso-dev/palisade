@@ -35,7 +35,7 @@ use palisade_proto::events::{
 };
 
 use super::journal::{Entry, Journal, Op};
-use super::principal::{Preserver, matches_principal};
+use super::principal::{Preserver, matches_principal, normalize_ephemeral_account_names};
 use super::sweep::{PrivilegeSink, privilege_event};
 use super::{AccountKind, LocalAccounts, LocalUser, Member};
 
@@ -61,6 +61,11 @@ pub trait ActorOracle: Send + Sync {
     fn palisade_elevated(&self, actor: &Actor) -> bool;
     /// Whether a support token currently allows privileged-group changes.
     fn support_token_active(&self) -> bool;
+    /// Exact bare names of local ephemeral accounts currently provisioned by
+    /// Palisade (empty when ephemeral-admin mode is disabled).
+    fn active_ephemeral_accounts(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// No elevation broker yet: nothing is elevated by Palisade.
@@ -125,8 +130,23 @@ fn decide(
         ProtectionMode::EveryoneExceptPreserved => match actor {
             Some(a) if oracle.palisade_elevated(a) => true,
             Some(a) => !actor_preserved(a, removal),
-            // No actor: keep a member that is itself preserved.
-            None => preserver.reason(member).is_none(),
+            // No actor: keep a member that is itself preserved or an active
+            // Palisade-provisioned machine-local ephemeral account.
+            None => {
+                if preserver.reason(member).is_some() {
+                    false
+                } else if member.kind == AccountKind::User {
+                    let oracle_ephemerals =
+                        normalize_ephemeral_account_names(oracle.active_ephemeral_accounts());
+                    !preserver.is_active_ephemeral_in(
+                        &member.sid,
+                        member.name.as_deref(),
+                        &oracle_ephemerals,
+                    )
+                } else {
+                    true
+                }
+            }
         },
     }
 }
@@ -331,7 +351,7 @@ impl Guard {
             }
         }
         if protection.protect_local_account_creation {
-            self.poll_users(accounts, protection, oracle, sink, None, at);
+            self.poll_users(accounts, protection, preserver, oracle, sink, None, at);
         }
         out
     }
@@ -413,10 +433,17 @@ impl Guard {
     /// Detects local users created since the last look and, when the mode
     /// says the creator may not create accounts, disables them. With no
     /// actor, only `everyone_except_preserved` disables.
+    ///
+    /// Only machine-local accounts matching the exact active ephemeral account
+    /// set provisioned by Palisade are exempted from disabling. Any account
+    /// whose disable call fails is omitted from `self.users` so the next poll
+    /// retries disabling it.
+    #[expect(clippy::too_many_arguments, reason = "the guard's whole context")]
     pub fn poll_users(
         &mut self,
         accounts: &dyn LocalAccounts,
         protection: &PrivilegedGroupProtection,
+        preserver: &Preserver<'_>,
         oracle: &dyn ActorOracle,
         sink: &dyn PrivilegeSink,
         actor: Option<&Actor>,
@@ -425,8 +452,9 @@ impl Guard {
         let Ok(users) = accounts.users() else {
             return Vec::new();
         };
-        let now: BTreeSet<String> = users.iter().map(|u| u.sid.clone()).collect();
-        let Some(known) = self.users.replace(now) else {
+        let mut next_known: BTreeSet<String> = users.iter().map(|u| u.sid.clone()).collect();
+        let Some(known) = self.users.take() else {
+            self.users = Some(next_known);
             return Vec::new();
         };
         let revert = !oracle.support_token_active()
@@ -437,13 +465,15 @@ impl Guard {
                     oracle.palisade_elevated(a) || a.user_sid.as_deref() != Some("S-1-5-18")
                 }),
             };
+        let oracle_ephemerals =
+            normalize_ephemeral_account_names(oracle.active_ephemeral_accounts());
+        let is_active_ephemeral = |u: &LocalUser| -> bool {
+            preserver.is_active_ephemeral(&u.sid, Some(&u.name))
+                || preserver.is_active_ephemeral_in(&u.sid, Some(&u.name), &oracle_ephemerals)
+        };
         let mut disabled = Vec::new();
         for u in users.into_iter().filter(|u| !known.contains(&u.sid)) {
-            if !revert
-                || u.name
-                    .to_ascii_lowercase()
-                    .starts_with(super::EPHEMERAL_ACCOUNT_PREFIX)
-            {
+            if !revert || is_active_ephemeral(&u) {
                 continue;
             }
             let result = accounts.set_enabled(&u.sid, false);
@@ -467,8 +497,12 @@ impl Guard {
             }
             if result.is_ok() {
                 disabled.push(u);
+            } else {
+                // Keep retrying on subsequent polls until the account is actually disabled.
+                next_known.remove(&u.sid);
             }
         }
+        self.users = Some(next_known);
         disabled
     }
 }

@@ -29,11 +29,13 @@
 
 use std::fmt;
 
+use palisade_proto::approvals::elevation_cr_crypto::ed25519_generate_pkcs8;
 use palisade_proto::pki::{
     Domain, KeyPurpose, Kid, PublicKey, SignatureAlgorithm, Signer as _, SoftwareSigner,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Default tenant maximum grant duration: 30 days.
 pub const DEFAULT_MAX_GRANT_DURATION_SECS: u64 = 30 * 86_400;
@@ -777,6 +779,8 @@ pub enum GrantError {
     WindowExpired,
     /// Self-elevation is disabled or request exceeds self-elevation limits.
     SelfElevationDenied(String),
+    /// Requester attempted to approve their own pending elevation grant.
+    SelfApprovalNotAllowed,
     /// Internal cryptographic signing error.
     SigningFailed(String),
 }
@@ -801,6 +805,9 @@ impl fmt::Display for GrantError {
             }
             Self::WindowExpired => write!(f, "grant window has expired"),
             Self::SelfElevationDenied(m) => write!(f, "self-elevation denied: {m}"),
+            Self::SelfApprovalNotAllowed => {
+                write!(f, "requesters cannot approve their own elevation grant")
+            }
             Self::SigningFailed(m) => write!(f, "grant signing failed: {m}"),
         }
     }
@@ -854,24 +861,48 @@ impl fmt::Debug for GrantSigner {
 }
 
 impl GrantSigner {
+    /// Generates a fresh Ed25519 `PolicySigning` keypair in unencrypted PKCS#8
+    /// DER format suitable for encrypted persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::SigningFailed`] if CSPRNG key generation fails.
+    pub fn generate_pkcs8() -> Result<Zeroizing<Vec<u8>>, GrantError> {
+        ed25519_generate_pkcs8().map_err(|e| GrantError::SigningFailed(e.to_string()))
+    }
+
+    /// Imports an Ed25519 `PolicySigning` keypair from unencrypted PKCS#8 DER.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::SigningFailed`] if `pkcs8_der` is malformed.
+    pub fn from_pkcs8(pkcs8_der: &[u8]) -> Result<Self, GrantError> {
+        let mut signer = SoftwareSigner::new();
+        let kid = signer
+            .import_pkcs8(
+                KeyPurpose::PolicySigning,
+                SignatureAlgorithm::Ed25519,
+                pkcs8_der,
+            )
+            .map_err(|e| GrantError::SigningFailed(e.to_string()))?;
+        let public_key = signer
+            .public_key(&kid)
+            .ok_or_else(|| GrantError::SigningFailed("missing imported public key".to_owned()))?;
+        Ok(Self {
+            signer,
+            kid,
+            public_key,
+        })
+    }
+
     /// Generates a fresh Ed25519 `PolicySigning` keypair.
     ///
     /// # Errors
     ///
     /// Returns [`GrantError::SigningFailed`] if key generation fails.
     pub fn generate() -> Result<Self, GrantError> {
-        let mut signer = SoftwareSigner::new();
-        let kid = signer
-            .generate(KeyPurpose::PolicySigning, SignatureAlgorithm::Ed25519)
-            .map_err(|e| GrantError::SigningFailed(e.to_string()))?;
-        let public_key = signer
-            .public_key(&kid)
-            .ok_or_else(|| GrantError::SigningFailed("missing generated public key".to_owned()))?;
-        Ok(Self {
-            signer,
-            kid,
-            public_key,
-        })
+        let pkcs8 = Self::generate_pkcs8()?;
+        Self::from_pkcs8(&pkcs8)
     }
 
     /// Public verification key for agent caches.

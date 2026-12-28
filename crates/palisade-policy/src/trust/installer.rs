@@ -420,8 +420,8 @@ fn validate_installer_identity(
         }
     }
 
-    // Never-designate and svchost/script-host checks.
-    if let Some(base) = id.executable_basename() {
+    // Never-designate and svchost/script-host checks across BOTH `path` basename and `original_filename`.
+    for base in id.candidate_basenames() {
         if base.eq_ignore_ascii_case("svchost.exe") {
             let lib_ok = installer
                 .library_qualifier
@@ -946,6 +946,39 @@ mod tests {
             dd_issues
                 .iter()
                 .any(|i| i.code == "installer_direct_nonzero_depth")
+        );
+
+        // Pairing forbidden path with benign original_filename (and vice versa) MUST still be rejected!
+        let strict = InstallerValidationConfig {
+            strict_mode: true,
+            ..InstallerValidationConfig::default()
+        };
+        let mut disguised_cmd = valid_installer();
+        disguised_cmd.identity.path = Some(r"C:\Windows\System32\cmd.exe".to_owned());
+        disguised_cmd.identity.original_filename = Some("benign.exe".to_owned());
+        assert!(
+            validate_trusted_installer(&disguised_cmd, &strict, false)
+                .iter()
+                .any(|i| i.code == "installer_never_designate_script_host")
+        );
+
+        let mut disguised_orig_cmd = valid_installer();
+        disguised_orig_cmd.identity.path = Some(r"C:\Program Files\App\benign.exe".to_owned());
+        disguised_orig_cmd.identity.original_filename = Some("cmd.exe".to_owned());
+        assert!(
+            validate_trusted_installer(&disguised_orig_cmd, &strict, false)
+                .iter()
+                .any(|i| i.code == "installer_never_designate_script_host")
+        );
+
+        let mut disguised_svchost = valid_installer();
+        disguised_svchost.identity.path = Some(r"C:\Windows\System32\svchost.exe".to_owned());
+        disguised_svchost.identity.original_filename = Some("benign.exe".to_owned());
+        disguised_svchost.library_qualifier = None;
+        assert!(
+            validate_trusted_installer(&disguised_svchost, &strict, false)
+                .iter()
+                .any(|i| i.code == "installer_svchost_requires_library_qualifier")
         );
     }
 }

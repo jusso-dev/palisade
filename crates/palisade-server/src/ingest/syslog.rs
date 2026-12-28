@@ -531,41 +531,27 @@ async fn read_newline_delimited<R: AsyncBufRead + Unpin>(
     max_bytes: usize,
 ) -> Result<Vec<u8>, FrameError> {
     let mut out = Vec::new();
-    let mut oversized = false;
     loop {
         let buf = reader.fill_buf().await.map_err(|_| FrameError::Io)?;
         if buf.is_empty() {
-            if oversized {
-                return Err(FrameError::Oversized);
-            }
             if out.is_empty() {
                 return Err(FrameError::Eof);
             }
             break;
         }
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            if !oversized {
-                if out.len().saturating_add(pos) > max_bytes {
-                    oversized = true;
-                } else {
-                    out.extend_from_slice(&buf[..pos]);
-                }
-            }
-            reader.consume(pos + 1);
-            if oversized {
+            if out.len().saturating_add(pos) > max_bytes {
                 return Err(FrameError::Oversized);
             }
+            out.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
             break;
         }
         let n = buf.len();
-        if !oversized {
-            if out.len().saturating_add(n) > max_bytes {
-                oversized = true;
-                out.clear();
-            } else {
-                out.extend_from_slice(buf);
-            }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(FrameError::Oversized);
         }
+        out.extend_from_slice(buf);
         reader.consume(n);
     }
     while out.last() == Some(&b'\r') {
@@ -603,7 +589,12 @@ pub fn spawn_udp_listener(
                 recv = socket.recv_from(&mut buf) => {
                     match recv {
                         Ok((n, peer)) => {
-                            let _ = ingestor.ingest_frame(peer.ip(), &buf[..n]);
+                            let ing = Arc::clone(&ingestor);
+                            let frame = buf[..n].to_vec();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                ing.ingest_frame(peer.ip(), &frame)
+                            })
+                            .await;
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "udp syslog recv_from failed");
@@ -618,10 +609,28 @@ pub fn spawn_udp_listener(
     })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SyslogFileState {
+    file: std::fs::File,
     heads: BTreeMap<(TenantId, HostId), (u64, [u8; 32])>,
     broken: Option<String>,
+}
+
+fn open_append_restricted(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 /// Durable append-only JSONL [`EventStore`] for inbound syslog events (#207).
@@ -658,14 +667,12 @@ impl SyslogFileStore {
         if path.exists() {
             load_existing_syslog_chains(&path, &mut heads)?;
         }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        let file = open_append_restricted(&path)
             .map_err(|e| format!("cannot open syslog output file {}: {e}", path.display()))?;
         Ok(Self {
             path,
             state: Mutex::new(SyslogFileState {
+                file,
                 heads,
                 broken: None,
             }),
@@ -765,21 +772,18 @@ impl EventStore for SyslogFileStore {
             .to_canonical_json()
             .map_err(|e| format!("cannot canonicalise syslog event: {e}"))?;
         let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("cannot open {}: {e}", self.path.display()))?;
-        let before = file
+        let before = state
+            .file
             .metadata()
             .map_err(|e| format!("cannot stat {}: {e}", self.path.display()))?
             .len();
-        let write_result = file
+        let write_result = state
+            .file
             .write_all(canonical.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.flush());
+            .and_then(|()| state.file.write_all(b"\n"))
+            .and_then(|()| state.file.flush());
         if let Err(e) = write_result {
-            if let Err(rollback) = file.set_len(before) {
+            if let Err(rollback) = state.file.set_len(before) {
                 let msg = format!(
                     "syslog file {} corrupted after write error ({e}); rollback failed: {rollback}",
                     self.path.display()
@@ -1097,7 +1101,7 @@ pub async fn start_syslog_listeners(
 async fn serve_stream<R: AsyncBufRead + Unpin>(
     mut reader: R,
     peer_ip: IpAddr,
-    ingestor: &SyslogIngestor,
+    ingestor: &Arc<SyslogIngestor>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let max_bytes = ingestor.config.effective_max_bytes();
@@ -1117,7 +1121,9 @@ async fn serve_stream<R: AsyncBufRead + Unpin>(
         };
         match next {
             Ok(Ok(frame)) => {
-                let _ = ingestor.ingest_frame(peer_ip, &frame);
+                let ing = Arc::clone(ingestor);
+                let _ =
+                    tokio::task::spawn_blocking(move || ing.ingest_frame(peer_ip, &frame)).await;
             }
             Ok(Err(FrameError::Oversized)) => {
                 ingestor.stats.received.fetch_add(1, Ordering::Relaxed);
@@ -1863,11 +1869,56 @@ mod tests {
         assert!(report.is_intact(), "{report:?}");
 
         // Corrupt the JSONL file and confirm SyslogFileStore::open fails closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "syslog file must be restricted to 0600");
+        }
         let mut corrupt = contents;
         corrupt.push_str("{not-valid-json}\n");
         std::fs::write(&path, corrupt).unwrap();
         let err = SyslogFileStore::open(path).unwrap_err();
         assert!(err.contains("corrupt syslog event"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_newline_delimited_aborts_immediately_without_draining_endless_stream() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        /// Emits chunks of `'A'` forever (never sending `\n` or EOF) and counts reads.
+        struct EndlessStream {
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl tokio::io::AsyncRead for EndlessStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let fill = buf.remaining().min(64);
+                buf.put_slice(&vec![b'A'; fill]);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut reader = BufReader::with_capacity(
+            64,
+            EndlessStream {
+                reads: Arc::clone(&reads),
+            },
+        );
+        let err = read_framed_message(&mut reader, 100).await.unwrap_err();
+        assert_eq!(err, FrameError::Oversized);
+        // Aborted as soon as > 100 bytes were observed, instead of looping forever.
+        assert!(
+            reads.load(Ordering::Relaxed) <= 3,
+            "must abort immediately after exceeding max_bytes"
+        );
     }
 }

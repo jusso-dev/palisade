@@ -24,8 +24,9 @@ use palisade_proto::update::tuf::{
     DEFAULT_TIMESTAMP_LIFETIME_MICROS, EVENT_METADATA_STALE, MAX_TUF_ROOT_BYTES,
     MAX_TUF_SNAPSHOT_BYTES, MAX_TUF_TARGETS_BYTES, MAX_TUF_TIMESTAMP_BYTES, MetaFileRef,
     RoleDelegation, RootMetadata, RootRoles, SignedTufMetadata, SnapshotMetadata, TUF_SPEC_VERSION,
-    TargetEntry, TargetsMetadata, TimestampMetadata, TufChannel, TufClientState, TufError,
-    TufKeyPair, TufMetadataBundle, TufPlatform, TufRole, open_pinned_root, verify_root_chain,
+    TargetEntry, TargetsMetadata, TimestampMetadata, TufChannel, TufClientState,
+    TufDowngradeBinding, TufError, TufKeyPair, TufMetadataBundle, TufPlatform, TufRole,
+    open_pinned_root, verify_root_chain,
 };
 use palisade_proto::update::{
     AgentVersion, Arch, PackageDigests, UpdateError, UpdateManifest, UpdateOffer,
@@ -1052,7 +1053,11 @@ fn downgrade_requires_both_allow_downgrade_target_and_222_unlock_token() {
         )
         .unwrap();
 
-    let sign_token = |ops: Operations, target_device: HostId| -> UnlockToken {
+    let allow_target =
+        LocalTufRepo::target_entry("Palisade-0.2.0-x64.msi", SIGNED_MSI, "0.2.0", "0.1.0", true);
+    let target_binding_reason = TufDowngradeBinding::from_target(&allow_target).canonical_reason();
+
+    let sign_token = |ops: Operations, target_device: HostId, reason: String| -> UnlockToken {
         let claims = Claims {
             kid: unlock_kid,
             device: target_device,
@@ -1063,17 +1068,31 @@ fn downgrade_requires_both_allow_downgrade_target_and_222_unlock_token() {
             nonce: [7; 16],
             issuer: uuid7(9),
             single_use: true,
-            reason: "emergency rollback".to_owned(),
+            reason,
             ticket: Some("INC-226".to_owned()),
         };
         UnlockToken::sign(claims, &signer).unwrap()
     };
 
-    let downgrade_token = sign_token(Operations::new(&[Operation::Downgrade]).unwrap(), device);
-    let wrong_op_token = sign_token(Operations::new(&[Operation::Maintenance]).unwrap(), device);
+    let downgrade_token = sign_token(
+        Operations::new(&[Operation::Downgrade]).unwrap(),
+        device,
+        target_binding_reason.clone(),
+    );
+    let unbound_token = sign_token(
+        Operations::new(&[Operation::Downgrade]).unwrap(),
+        device,
+        "emergency rollback".to_owned(),
+    );
+    let wrong_op_token = sign_token(
+        Operations::new(&[Operation::Maintenance]).unwrap(),
+        device,
+        target_binding_reason.clone(),
+    );
     let wrong_device_token = sign_token(
         Operations::new(&[Operation::Downgrade]).unwrap(),
         HostId(uuid7(0x99)),
+        target_binding_reason,
     );
 
     let offer = make_offer("0.2.0");
@@ -1197,7 +1216,28 @@ fn downgrade_requires_both_allow_downgrade_target_and_222_unlock_token() {
         Err(TufBlocked::Policy(Blocked::Refused(UpdateError::Downgrade)))
     );
 
-    // Case 5: allow_downgrade = true AND valid #222 Downgrade token -> ACCEPTED!
+    // Case 4b: allow_downgrade = true, token unbound to target release -> REFUSED.
+    let mut client4b = TufClientState::new(repo.root_doc.clone()).unwrap();
+    let input4b = make_plan_input(
+        &offer,
+        "0.3.0",
+        allow_bundle,
+        ts(1),
+        Some(&trust_set),
+        Some(&unbound_token),
+    );
+    assert_eq!(
+        plan_tuf(
+            &auto_policy(),
+            &device_state(),
+            &mut client4b,
+            &input4b,
+            &mut sink
+        ),
+        Err(TufBlocked::Policy(Blocked::Refused(UpdateError::Downgrade)))
+    );
+
+    // Case 5: allow_downgrade = true AND valid target-bound #222 Downgrade token -> ACCEPTED!
     let mut client5 = TufClientState::new(repo.root_doc.clone()).unwrap();
     let input5 = make_plan_input(
         &offer,
@@ -1217,4 +1257,187 @@ fn downgrade_requires_both_allow_downgrade_target_and_222_unlock_token() {
     .unwrap()
     .expect("dual-authorised downgrade must succeed");
     assert_eq!(planned.target.version, ver("0.2.0"));
+
+    // Case 6: replaying the exact same single-use downgrade token MUST be refused!
+    assert_eq!(
+        plan_tuf(
+            &auto_policy(),
+            &device_state(),
+            &mut client5,
+            &input5,
+            &mut sink
+        ),
+        Err(TufBlocked::Policy(Blocked::Refused(UpdateError::Downgrade)))
+    );
+}
+
+#[test]
+fn targets_metadata_cannot_widen_root_publisher_pins_or_use_traversal_names() {
+    let repo = LocalTufRepo::new(SignatureAlgorithm::EcdsaP384Sha384);
+    let wrong_root_pin = Sha256Hex::from_bytes([0xde; 32]);
+    let all_pub: Vec<_> = repo
+        .root_keys
+        .iter()
+        .chain([&repo.targets_key, &repo.snapshot_key, &repo.timestamp_key])
+        .map(|k| k.public_key().clone())
+        .collect();
+    let root_kids: Vec<_> = repo.root_keys.iter().map(TufKeyPair::kid).collect();
+    let roles = RootRoles {
+        root: RoleDelegation::new(&root_kids, 2).unwrap(),
+        targets: RoleDelegation::new(&[repo.targets_key.kid()], 1).unwrap(),
+        snapshot: RoleDelegation::new(&[repo.snapshot_key.kid()], 1).unwrap(),
+        timestamp: RoleDelegation::new(&[repo.timestamp_key.kid()], 1).unwrap(),
+    };
+    let pinned_root =
+        RootMetadata::new(1, ts(0), ts(365), &all_pub, roles, vec![wrong_root_pin]).unwrap();
+
+    // A compromised `targets` key attempts to append the MSI's leaf SPKI pin to bypass `root`.
+    let mut attacker_target = LocalTufRepo::target_entry(
+        "Palisade-0.2.0-x64.msi",
+        SIGNED_MSI,
+        "0.2.0",
+        "0.1.0",
+        false,
+    );
+    attacker_target.publisher_spki_pins = BoundedVec::new(vec![repo.publisher_spki]).unwrap();
+    assert_eq!(
+        attacker_target.effective_publisher_spki_pins(&pinned_root, &[]),
+        Some(Vec::new())
+    );
+    assert!(matches!(
+        attacker_target.verify_package_bytes(SIGNED_MSI, &pinned_root, &[]),
+        Err(TufError::PublisherPin(
+            PublisherPinError::PinMismatch { .. }
+        ))
+    ));
+
+    // Narrowing a multi-pin root down to one valid pin succeeds.
+    let multi_pin_root = RootMetadata::new(
+        1,
+        ts(0),
+        ts(365),
+        &all_pub,
+        pinned_root.roles.clone(),
+        vec![wrong_root_pin, repo.publisher_spki],
+    )
+    .unwrap();
+    assert_eq!(
+        attacker_target.effective_publisher_spki_pins(&multi_pin_root, &[]),
+        Some(vec![repo.publisher_spki])
+    );
+    assert!(
+        attacker_target
+            .verify_package_bytes(SIGNED_MSI, &multi_pin_root, &[])
+            .is_ok()
+    );
+
+    // Path traversal or separator target names are rejected by TargetsMetadata::validate.
+    for bad_name in [
+        "../evil.msi",
+        "sub/evil.msi",
+        r"sub\evil.msi",
+        "C:evil.msi",
+        ".hidden.msi",
+    ] {
+        let bad_targets = TargetsMetadata {
+            spec_version: TUF_SPEC_VERSION,
+            role: TufRole::Targets,
+            version: 1,
+            issued_at: ts(0),
+            expires_at: ts(90),
+            targets: BoundedVec::new(vec![LocalTufRepo::target_entry(
+                bad_name, SIGNED_MSI, "0.2.0", "0.1.0", false,
+            )])
+            .unwrap(),
+        };
+        assert_eq!(
+            bad_targets.validate(),
+            Err(TufError::Malformed(TufRole::Targets)),
+            "expected {bad_name:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn tuf_5_3_11_timestamp_and_snapshot_key_rotation_resets_versions_cleanly() {
+    let mut repo = LocalTufRepo::new(SignatureAlgorithm::EcdsaP384Sha384);
+    let target = LocalTufRepo::target_entry(
+        "Palisade-0.2.0-x64.msi",
+        SIGNED_MSI,
+        "0.2.0",
+        "0.1.0",
+        false,
+    );
+    // Advance client to high timestamp/snapshot versions (targets v2, snapshot v50, timestamp v100).
+    let high = repo.publish(2, 50, 100, vec![target.clone()], ts(0), ts(7));
+    let mut client = TufClientState::new(repo.root_doc.clone()).unwrap();
+    client
+        .verify_and_advance(
+            &TufMetadataBundle {
+                root_chain: &[],
+                timestamp: &high.timestamp_bytes,
+                snapshot: &high.snapshot_bytes,
+                targets: &high.targets_bytes,
+            },
+            ts(1),
+            SkewTolerance::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(client.timestamp_version, 100);
+    assert_eq!(client.snapshot_version, 50);
+
+    // Rotate compromised online timestamp and snapshot keys in root v2.
+    let new_snapshot = TufKeyPair::generate(SignatureAlgorithm::EcdsaP384Sha384).unwrap();
+    let new_timestamp = TufKeyPair::generate(SignatureAlgorithm::EcdsaP384Sha384).unwrap();
+    let v2_pub: Vec<_> = repo
+        .root_keys
+        .iter()
+        .chain([&repo.targets_key, &new_snapshot, &new_timestamp])
+        .map(|k| k.public_key().clone())
+        .collect();
+    let root_kids: Vec<_> = repo.root_keys.iter().map(TufKeyPair::kid).collect();
+    let v2_roles = RootRoles {
+        root: RoleDelegation::new(&root_kids, 2).unwrap(),
+        targets: RoleDelegation::new(&[repo.targets_key.kid()], 1).unwrap(),
+        snapshot: RoleDelegation::new(&[new_snapshot.kid()], 1).unwrap(),
+        timestamp: RoleDelegation::new(&[new_timestamp.kid()], 1).unwrap(),
+    };
+    let root_v2 = RootMetadata::new(
+        2,
+        ts(1),
+        ts(365),
+        &v2_pub,
+        v2_roles,
+        vec![repo.publisher_spki],
+    )
+    .unwrap();
+    let root_v2_bytes = SignedTufMetadata::sign(
+        TufRole::Root,
+        &root_v2,
+        &[&repo.root_keys[0], &repo.root_keys[1]],
+    )
+    .unwrap()
+    .encode(TufRole::Root)
+    .unwrap();
+
+    // New online keys start fresh at snapshot v1 / timestamp v1 (targets stays monotonic at v3).
+    repo.snapshot_key = new_snapshot;
+    repo.timestamp_key = new_timestamp;
+    let recovered = repo.publish(3, 1, 1, vec![target], ts(1), ts(8));
+    let verified = client
+        .verify_and_advance(
+            &TufMetadataBundle {
+                root_chain: &[root_v2_bytes.as_slice()],
+                timestamp: &recovered.timestamp_bytes,
+                snapshot: &recovered.snapshot_bytes,
+                targets: &recovered.targets_bytes,
+            },
+            ts(2),
+            SkewTolerance::DEFAULT,
+        )
+        .expect("TUF §5.3.11 must reset timestamp/snapshot version tracking on key rotation");
+    assert_eq!(verified.root.version, 2);
+    assert_eq!(verified.snapshot.version, 1);
+    assert_eq!(verified.timestamp.version, 1);
+    assert_eq!(verified.targets.version, 3);
 }

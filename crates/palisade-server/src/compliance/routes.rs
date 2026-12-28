@@ -12,7 +12,7 @@
 //! Every route needs `compliance.export_evidence` (the `compliance:export`
 //! capability), which is a sensitive permission.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -25,18 +25,28 @@ use base64::engine::general_purpose::STANDARD;
 use palisade_proto::evidence_pack::{PackSigner, sha256};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use super::evidence::{
-    Attestation, AttestationDocument, EvidenceInputs, MAX_ATTESTATION_BYTES, PackRequest,
-    build_pack, load_pack, save_pack, valid_document_name,
+    Attestation, AttestationDocument, EvidenceInputs, MAX_ATTESTATION_BYTES, MAX_PACKS_PER_TENANT,
+    PackRequest, build_pack, load_pack, save_pack, valid_document_name,
 };
 use super::evidence_catalogue::{Evaluator, Outcome, control_by_id};
 use crate::mgmt::MgmtState;
+use crate::mgmt::api::{JobStatus, MAX_ACTIVE_JOBS_PER_TENANT};
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::routes::{
     RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
     problem_resp,
 };
+
+/// Maximum concurrent evidence-pack ZIP/signing tasks across the server.
+const MAX_CONCURRENT_PACK_BUILDS: usize = 4;
+
+fn pack_build_semaphore() -> Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    Arc::clone(SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PACK_BUILDS))))
+}
 
 /// The permission every evidence route requires.
 pub const EXPORT_PERMISSION: &str = "compliance.export_evidence";
@@ -95,6 +105,26 @@ async fn generate_pack(
         Ok(p) => p,
         Err(e) => return validation(e.to_string()),
     };
+    let existing_packs = state.evidence.active_pack_count(&tenant, now);
+    let active_pack_jobs = state
+        .jobs
+        .list(&tenant)
+        .into_iter()
+        .filter(|j| {
+            j.job_type == "evidence_pack"
+                && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+        })
+        .count();
+    if existing_packs.saturating_add(active_pack_jobs) >= MAX_PACKS_PER_TENANT {
+        return problem_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too-many-requests",
+            "Evidence pack limit reached",
+            format!(
+                "tenant already has the maximum of {MAX_PACKS_PER_TENANT} unexpired or pending evidence packs"
+            ),
+        );
+    }
     let pack_id = match next_id_or_500(&state) {
         Ok(id) => id.to_string(),
         Err(r) => return *r,
@@ -102,6 +132,23 @@ async fn generate_pack(
     let job_id = match next_id_or_500(&state) {
         Ok(id) => id,
         Err(r) => return *r,
+    };
+    let Some(job) = state.jobs.try_enqueue(
+        job_id,
+        tenant.clone(),
+        "evidence_pack".to_owned(),
+        principal.id.clone(),
+        now,
+        MAX_ACTIVE_JOBS_PER_TENANT,
+    ) else {
+        return problem_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too-many-requests",
+            "Too many active jobs",
+            format!(
+                "tenant already has the maximum of {MAX_ACTIVE_JOBS_PER_TENANT} active background jobs"
+            ),
+        );
     };
     if let Err(r) = audit_action_required(
         &state,
@@ -124,27 +171,33 @@ async fn generate_pack(
     )
     .await
     {
+        state
+            .jobs
+            .fail(&job.id, "audit persistence failed".to_owned(), now);
         return *r;
     }
 
-    let job = state.jobs.enqueue(
-        job_id,
-        tenant.clone(),
-        "evidence_pack".to_owned(),
-        principal.id.clone(),
-        now,
-    );
     let bg = state.clone();
     let bg_job = job.id.clone();
     let created_by = principal.id.clone();
     tokio::spawn(async move {
+        let Ok(permit) = pack_build_semaphore().acquire_owned().await else {
+            bg.jobs.fail(
+                &bg_job,
+                "evidence pack worker pool unavailable".to_owned(),
+                bg.now_secs(),
+            );
+            return;
+        };
         if bg.jobs.mark_running(&bg_job, 10).is_none() {
+            drop(permit);
             return;
         }
         let inputs = EvidenceInputs::snapshot(&bg, &tenant);
         let worker = bg.clone();
         let task_params = params.clone();
         let built = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let signer = worker.evidence.signer().map(|s| PackSigner {
                 signer: s.signer.as_ref(),
                 kid: s.kid,
@@ -309,6 +362,17 @@ async fn create_attestation(
             content: Arc::new(content),
         });
     }
+    if let Err(e) = state
+        .evidence
+        .check_attestation_quota(&principal.acting_tenant, total)
+    {
+        return problem_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too-many-requests",
+            "Attestation quota exceeded",
+            e.to_string(),
+        );
+    }
     let id = match next_id_or_500(&state) {
         Ok(id) => id.to_string(),
         Err(r) => return *r,
@@ -344,7 +408,14 @@ async fn create_attestation(
     {
         return *r;
     }
-    state.evidence.add_attestation(attestation.clone());
+    if let Err(e) = state.evidence.try_add_attestation(attestation.clone()) {
+        return problem_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too-many-requests",
+            "Attestation quota exceeded",
+            e.to_string(),
+        );
+    }
     (StatusCode::CREATED, axum::Json(attestation)).into_response()
 }
 
@@ -613,6 +684,116 @@ mod tests {
                 .jobs
                 .list(&state.root_tenant_id.to_string())
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_pack_and_attestation_enforce_job_pack_and_byte_quotas() {
+        use crate::compliance::evidence::{
+            EvidenceQuotaError, MAX_ATTESTATIONS_PER_TENANT, MAX_TENANT_ATTESTATION_BYTES,
+        };
+
+        let state = MgmtState::for_tests();
+        let tenant = state.root_tenant_id.to_string();
+        let app = crate::mgmt::routes::router(state.clone());
+        let auth = token(&state, &[EXPORT_PERMISSION]);
+
+        // 1. Active job cap: filling MAX_ACTIVE_JOBS_PER_TENANT active jobs rejects new packs with 429.
+        for _ in 0..MAX_ACTIVE_JOBS_PER_TENANT {
+            state.jobs.enqueue(
+                state.next_id(),
+                tenant.clone(),
+                "export".to_owned(),
+                "seeder".to_owned(),
+                state.now_secs(),
+            );
+        }
+        let (st_jobs, _, _) = call(
+            &app,
+            "POST",
+            "/api/v1/compliance/evidence-packs",
+            &auth,
+            json!({}),
+        )
+        .await;
+        assert_eq!(st_jobs, StatusCode::TOO_MANY_REQUESTS);
+
+        // 2. Per-tenant attestation byte quota rejects excess uploads with 429.
+        let chunk = Arc::new(vec![0u8; MAX_ATTESTATION_BYTES]);
+        let chunks_needed = MAX_TENANT_ATTESTATION_BYTES / MAX_ATTESTATION_BYTES;
+        for i in 0..chunks_needed {
+            state
+                .evidence
+                .try_add_attestation(Attestation {
+                    id: format!("att-bytes-{i}"),
+                    tenant_id: tenant.clone(),
+                    ism_id: "ISM-1906".to_owned(),
+                    outcome: Outcome::Effective,
+                    attester_id: "tester".to_owned(),
+                    attester: "Tester".to_owned(),
+                    statement: "quota fill".to_owned(),
+                    attested_at_secs: state.now_secs(),
+                    documents: vec![AttestationDocument {
+                        name: "doc.bin".to_owned(),
+                        sha256: "00".repeat(32),
+                        size: u64::try_from(chunk.len()).unwrap(),
+                        content: Arc::clone(&chunk),
+                    }],
+                })
+                .unwrap();
+        }
+        let (st_bytes, _, _) = call(
+            &app,
+            "POST",
+            "/api/v1/compliance/attestations",
+            &auth,
+            json!({
+                "ism_id": "ISM-1906",
+                "outcome": "Effective",
+                "statement": "over byte cap",
+                "documents": [{"name": "extra.txt", "content_base64": STANDARD.encode(b"x")}],
+            }),
+        )
+        .await;
+        assert_eq!(st_bytes, StatusCode::TOO_MANY_REQUESTS);
+
+        // 3. Per-tenant attestation count quota on a second tenant.
+        let other = "tenant-count-cap";
+        for i in 0..MAX_ATTESTATIONS_PER_TENANT {
+            state
+                .evidence
+                .try_add_attestation(Attestation {
+                    id: format!("att-cnt-{i}"),
+                    tenant_id: other.to_owned(),
+                    ism_id: "ISM-1906".to_owned(),
+                    outcome: Outcome::Effective,
+                    attester_id: "tester".to_owned(),
+                    attester: "Tester".to_owned(),
+                    statement: "ok".to_owned(),
+                    attested_at_secs: state.now_secs(),
+                    documents: Vec::new(),
+                })
+                .unwrap();
+        }
+        let err = state
+            .evidence
+            .try_add_attestation(Attestation {
+                id: "att-cnt-over".to_owned(),
+                tenant_id: other.to_owned(),
+                ism_id: "ISM-1906".to_owned(),
+                outcome: Outcome::Effective,
+                attester_id: "tester".to_owned(),
+                attester: "Tester".to_owned(),
+                statement: "over".to_owned(),
+                attested_at_secs: state.now_secs(),
+                documents: Vec::new(),
+            })
+            .unwrap_err();
+        assert_eq!(
+            err,
+            EvidenceQuotaError::TooManyAttestations {
+                max: MAX_ATTESTATIONS_PER_TENANT
+            }
         );
     }
 }

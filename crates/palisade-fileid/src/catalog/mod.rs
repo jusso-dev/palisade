@@ -40,6 +40,8 @@ use crate::hash::{AlgorithmSet, Digest, HashAlgorithm, hash_bytes};
 
 /// Maximum catalog file size read (64 MiB).
 pub const MAX_CATALOG_SIZE: u64 = 64 * 1024 * 1024;
+/// Maximum trailing zero-padding bytes tolerated after a catalog's DER envelope.
+pub const MAX_TRAILING_ZERO_PADDING: usize = 8;
 
 /// Why a catalog file could not be read or decoded.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -75,7 +77,7 @@ pub enum CatalogWarning {
 /// A parsed catalog file with its decoded CTL and signature report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
-    /// SHA-256 digest of the whole catalog file.
+    /// SHA-256 digest of the signed DER catalog envelope (excluding bounded zero padding).
     pub id: Digest,
     /// File size in bytes.
     pub size: u64,
@@ -137,8 +139,16 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<Catalog, CatalogError> {
         .and_then(|tlv| asn1::validate_strict(&tlv))
         .map_err(|e| CatalogError::Envelope(e.into()))?;
 
+    let signed_len = bytes.len().saturating_sub(trailing.len());
+    let signed_der = bytes.get(..signed_len).unwrap_or(bytes);
     let mut warnings = Vec::new();
     if !trailing.is_empty() {
+        if trailing.len() > MAX_TRAILING_ZERO_PADDING || trailing.iter().any(|&b| b != 0) {
+            return Err(CatalogError::Envelope(SignatureError::Asn1(asn1::err(
+                asn1::Asn1ErrorKind::TrailingData,
+                signed_len,
+            ))));
+        }
         warnings.push(CatalogWarning::TrailingData {
             len: trailing.len(),
         });
@@ -165,7 +175,7 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<Catalog, CatalogError> {
         image_status: AuthenticodeStatus::Conformant,
         warnings: Vec::new(),
     };
-    let id = hash_bytes(bytes, AlgorithmSet::SHA256)
+    let id = hash_bytes(signed_der, AlgorithmSet::SHA256)
         .get(HashAlgorithm::Sha256)
         .cloned()
         .ok_or(CatalogError::TooLarge(size))?;

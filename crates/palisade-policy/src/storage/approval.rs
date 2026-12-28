@@ -50,6 +50,8 @@ pub struct StorageAccessRequest {
 pub enum ApprovalError {
     /// The device reports no serial, so a grant cannot be pinned to it.
     NoSerial,
+    /// The device serial is too long or contains wildcard/control characters.
+    BadSerial,
     /// A required text field is empty or too long.
     BadText(&'static str),
     /// The duration is outside [`MIN_GRANT_SECS`]..=[`MAX_GRANT_SECS`].
@@ -67,6 +69,9 @@ impl core::fmt::Display for ApprovalError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::NoSerial => f.write_str("the device reports no serial number"),
+            Self::BadSerial => {
+                f.write_str("the device serial is too long or contains disallowed characters")
+            }
             Self::BadText(field) => write!(f, "`{field}` is empty or too long"),
             Self::BadDuration => write!(
                 f,
@@ -94,13 +99,18 @@ impl StorageAccessRequest {
     ///
     /// The first problem found.
     pub fn validate(&self) -> Result<(), ApprovalError> {
-        if self
+        let serial = self
             .device
             .serial
             .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ApprovalError::NoSerial)?;
+        if serial.len() > MAX_STORAGE_TEXT
+            || serial.chars().any(|c| {
+                matches!(c, '*' | '?') || c.is_control() || crate::validate::is_bidi_control(c)
+            })
         {
-            return Err(ApprovalError::NoSerial);
+            return Err(ApprovalError::BadSerial);
         }
         for (field, value) in [
             ("id", &self.id),
@@ -183,7 +193,14 @@ pub fn grant_policy(
         .checked_add(duration)
         .and_then(Timestamp::checked)
         .ok_or(ApprovalError::BadExpiry)?;
-    let serial = req.device.serial.clone().ok_or(ApprovalError::NoSerial)?;
+    let serial = req
+        .device
+        .serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ApprovalError::NoSerial)?
+        .to_owned();
     Ok(StoragePolicy {
         id: format!("grant:{}", req.id),
         name: format!("Approved by {} for request {}", decision.approver, req.id),
@@ -194,7 +211,8 @@ pub fn grant_policy(
         devices: DeviceScope::Selected(vec![DevicePattern {
             vendor_id: req.device.vendor_id,
             product_id: req.device.product_id,
-            serial: Some(escape_wildcards(&serial)),
+            serial: Some(serial),
+            exact_serial: true,
             instance_id_pattern: None,
             friendly_name_pattern: None,
         }]),
@@ -211,16 +229,6 @@ pub fn grant_policy(
         priority: GRANT_PRIORITY,
         mode: StoragePolicyMode::Enforce,
     })
-}
-
-/// A serial containing `*` or `?` would turn into a wildcard; such serials
-/// are replaced by `?` at those positions only, which still matches the
-/// exact device and nothing wider than one character per position.
-fn escape_wildcards(serial: &str) -> String {
-    serial
-        .chars()
-        .map(|c| if c == '*' { '?' } else { c })
-        .collect()
 }
 
 /// Whether `access` is one a request for `asked` would cover (for the tray).

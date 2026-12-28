@@ -61,6 +61,12 @@ impl Party {
 pub struct HandleRequest {
     /// The process opening or duplicating the handle.
     pub caller: Party,
+    /// For handle duplications (`OB_OPERATION_HANDLE_DUPLICATE`), the process
+    /// receiving the duplicated handle (`None` for handle creation or when the
+    /// recipient is unknown). Both `caller` and `duplicate_target` are checked
+    /// so a trusted or protected process duplicating a handle into an untrusted
+    /// recipient still has protected rights stripped.
+    pub duplicate_target: Option<Party>,
     /// The process the object is (or, for a thread, belongs to).
     pub target: Party,
     /// Whether the object is a thread.
@@ -110,30 +116,29 @@ fn is_protected(tags: u32) -> bool {
     tags & (PROCESS_TAG_PROTECTED | PROCESS_TAG_POLICY_PROTECTED) != 0
 }
 
-/// Decides one handle pre-operation. See the module docs for the order.
-#[must_use]
-pub fn evaluate(
+fn evaluate_actor(
+    actor: Party,
     req: &HandleRequest,
     rules: &[MemoryAccessRule],
-    break_glass_active: bool,
-) -> HandleDecision {
-    let desired = req.desired_access;
-    if req.kernel_handle || req.caller.pid == req.target.pid {
-        return HandleDecision::unchanged(desired);
+    strip: &mut u32,
+    report: &mut u32,
+    first_rule: &mut Option<u32>,
+) {
+    if actor.pid == req.target.pid {
+        return;
     }
-    let mut strip = 0;
-    let mut report = 0;
-    let mut first_rule = None;
-
-    if is_protected(req.target.tags) && req.caller.tags & PROCESS_TAG_TRUSTED == 0 {
+    let desired = req.desired_access;
+    if is_protected(req.target.tags) && actor.tags & PROCESS_TAG_TRUSTED == 0 {
         let mask = if req.thread_object {
             access::PROTECTED_THREAD_STRIP_MASK
         } else {
             access::PROTECTED_PROCESS_STRIP_MASK
         };
         if desired & mask != 0 {
-            strip |= desired & mask;
-            first_rule = Some(BUILTIN_RULE_INDEX);
+            *strip |= desired & mask;
+            if first_rule.is_none() {
+                *first_rule = Some(BUILTIN_RULE_INDEX);
+            }
         }
     }
 
@@ -148,7 +153,7 @@ pub fn evaluate(
             || hit == 0
             || !rule
                 .source
-                .matches(req.caller.tags, req.caller.image_file_id.as_ref())
+                .matches(actor.tags, actor.image_file_id.as_ref())
             || !rule
                 .target
                 .matches(req.target.tags, req.target.image_file_id.as_ref())
@@ -156,13 +161,51 @@ pub fn evaluate(
             continue;
         }
         match MemoryAccessAction::from_raw(rule.action) {
-            Some(MemoryAccessAction::Strip) => strip |= hit,
-            Some(MemoryAccessAction::Report) => report |= hit,
+            Some(MemoryAccessAction::Strip) => *strip |= hit,
+            Some(MemoryAccessAction::Report) => *report |= hit,
             None => continue,
         }
         if first_rule.is_none() {
-            first_rule = u32::try_from(index).ok();
+            *first_rule = u32::try_from(index).ok();
         }
+    }
+}
+
+/// Decides one handle pre-operation. See the module docs for the order.
+#[must_use]
+pub fn evaluate(
+    req: &HandleRequest,
+    rules: &[MemoryAccessRule],
+    break_glass_active: bool,
+) -> HandleDecision {
+    let desired = req.desired_access;
+    if req.kernel_handle {
+        return HandleDecision::unchanged(desired);
+    }
+    let mut strip = 0;
+    let mut report = 0;
+    let mut first_rule = None;
+
+    evaluate_actor(
+        req.caller,
+        req,
+        rules,
+        &mut strip,
+        &mut report,
+        &mut first_rule,
+    );
+    if req.duplicate
+        && let Some(recipient) = req.duplicate_target
+        && recipient != req.caller
+    {
+        evaluate_actor(
+            recipient,
+            req,
+            rules,
+            &mut strip,
+            &mut report,
+            &mut first_rule,
+        );
     }
 
     if break_glass_active && first_rule.is_some() {
@@ -285,6 +328,7 @@ mod tests {
     fn open(caller: Party, target: Party, desired: u32) -> HandleRequest {
         HandleRequest {
             caller,
+            duplicate_target: None,
             target,
             thread_object: false,
             duplicate: false,
@@ -297,7 +341,18 @@ mod tests {
     fn untrusted_caller_loses_terminate_and_write_rights() {
         let d = evaluate(&open(ADMIN_SHELL, AGENT, ALL_ACCESS), &[], false);
         assert_eq!(d.stripped_access, access::PROTECTED_PROCESS_STRIP_MASK);
-        assert_eq!(d.granted_access & access::PROCESS_TERMINATE, 0);
+        for right in [
+            access::PROCESS_TERMINATE,
+            access::PROCESS_VM_READ,
+            access::PROCESS_VM_WRITE,
+            access::PROCESS_CREATE_PROCESS,
+            access::PROCESS_SET_QUOTA,
+            access::PROCESS_SET_LIMITED_INFORMATION,
+            access::WRITE_DAC,
+            access::WRITE_OWNER,
+        ] {
+            assert_eq!(d.granted_access & right, 0, "right {right:#x} not stripped");
+        }
         assert_ne!(
             d.granted_access & access::PROCESS_QUERY_LIMITED_INFORMATION,
             0
@@ -323,6 +378,21 @@ mod tests {
         req.duplicate = true;
         let d = evaluate(&req, &[], false);
         assert_eq!(d.stripped_access, access::PROTECTED_THREAD_STRIP_MASK);
+        for right in [
+            access::THREAD_SET_THREAD_TOKEN,
+            access::THREAD_SET_INFORMATION,
+            access::THREAD_IMPERSONATE,
+            access::THREAD_DIRECT_IMPERSONATION,
+            access::THREAD_SET_LIMITED_INFORMATION,
+            access::WRITE_DAC,
+            access::WRITE_OWNER,
+        ] {
+            assert_eq!(
+                d.granted_access & right,
+                0,
+                "thread right {right:#x} not stripped"
+            );
+        }
         let rec = record(&req, &d, 3);
         assert_ne!(rec.flags & HANDLE_FLAG_THREAD_OBJECT, 0);
         assert_ne!(rec.flags & HANDLE_FLAG_DUPLICATE, 0);
@@ -350,6 +420,41 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_into_untrusted_recipient_strips_protected_rights() {
+        let tray = Party {
+            pid: 950,
+            start_key: 95,
+            tags: PROCESS_TAG_TRUSTED | PROCESS_TAG_PROTECTED,
+            image_file_id: Some([8; 16]),
+        };
+        // A trusted caller duplicating an agent handle into an untrusted recipient must lose
+        // protected rights.
+        let mut dup_from_trusted = open(tray, AGENT, ALL_ACCESS);
+        dup_from_trusted.duplicate = true;
+        dup_from_trusted.duplicate_target = Some(ADMIN_SHELL);
+        let d = evaluate(&dup_from_trusted, &[], false);
+        assert_eq!(d.stripped_access, access::PROTECTED_PROCESS_STRIP_MASK);
+        assert_eq!(d.granted_access & access::PROCESS_TERMINATE, 0);
+
+        // Even the protected process duplicating its own handle into an untrusted recipient
+        // must lose protected rights.
+        let mut dup_from_self = open(AGENT, AGENT, ALL_ACCESS);
+        dup_from_self.duplicate = true;
+        dup_from_self.duplicate_target = Some(ADMIN_SHELL);
+        let d_self = evaluate(&dup_from_self, &[], false);
+        assert_eq!(d_self.stripped_access, access::PROTECTED_PROCESS_STRIP_MASK);
+
+        // Duplicating between two trusted processes keeps its rights.
+        let mut dup_trusted = open(AGENT, AGENT, ALL_ACCESS);
+        dup_trusted.duplicate = true;
+        dup_trusted.duplicate_target = Some(tray);
+        assert_eq!(
+            evaluate(&dup_trusted, &[], false).granted_access,
+            ALL_ACCESS
+        );
+    }
+
+    #[test]
     fn break_glass_suspends_stripping_but_still_reports() {
         let d = evaluate(&open(ADMIN_SHELL, AGENT, ALL_ACCESS), &[], true);
         assert_eq!(d.granted_access, ALL_ACCESS);
@@ -373,7 +478,7 @@ mod tests {
                 source: ProcessSelector::not_tags(PROCESS_TAG_TRUSTED),
                 target: ProcessSelector::image([3; 16]),
                 objects: RULE_OBJECT_PROCESS,
-                rights_mask: access::PROCESS_VM_READ,
+                rights_mask: access::PROCESS_QUERY_LIMITED_INFORMATION | access::PROCESS_VM_READ,
                 action: MemoryAccessAction::Report as u32,
                 reserved: 0,
             },
@@ -390,14 +495,20 @@ mod tests {
             &open(
                 ADMIN_SHELL,
                 browser,
-                access::PROCESS_VM_READ | access::PROCESS_VM_WRITE,
+                access::PROCESS_QUERY_LIMITED_INFORMATION
+                    | access::PROCESS_VM_READ
+                    | access::PROCESS_VM_WRITE,
             ),
             &rules,
             false,
         );
-        // Built-in (policy-protected) strips VM_WRITE, rule 0 reports VM_READ.
-        assert_eq!(d.stripped_access, access::PROCESS_VM_WRITE);
-        assert_eq!(d.reported_access, access::PROCESS_VM_READ);
+        // Built-in (policy-protected) strips VM_READ and VM_WRITE; rule 0 reports
+        // the unstripped PROCESS_QUERY_LIMITED_INFORMATION right.
+        assert_eq!(
+            d.stripped_access,
+            access::PROCESS_VM_READ | access::PROCESS_VM_WRITE
+        );
+        assert_eq!(d.reported_access, access::PROCESS_QUERY_LIMITED_INFORMATION);
         assert_eq!(d.rule_index, Some(BUILTIN_RULE_INDEX));
 
         // A report-only match on an unprotected target.

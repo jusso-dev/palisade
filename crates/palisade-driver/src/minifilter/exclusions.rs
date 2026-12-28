@@ -317,10 +317,13 @@ pub struct TrustedAgentEntry {
 }
 
 impl TrustedAgentEntry {
-    /// Creates a trusted agent entry. Returns `None` if `signer` is empty or too long.
+    /// Creates a trusted agent entry.
+    ///
+    /// Returns `None` if `signer` is empty or too long, or if both `pid == 0`
+    /// and `image_file_id == [0; 16]` (which would create a signer-only wildcard).
     #[must_use]
     pub fn new(pid: u32, start_key: u64, image_file_id: [u8; 16], signer: &str) -> Option<Self> {
-        if signer.trim().is_empty() {
+        if signer.trim().is_empty() || (pid == 0 && image_file_id == [0u8; 16]) {
             return None;
         }
         let signer = FixedStr::from_str_checked(signer)?;
@@ -341,6 +344,9 @@ impl TrustedAgentEntry {
         image_file_id: [u8; 16],
         signer: Option<&str>,
     ) -> bool {
+        if self.pid == 0 && self.image_file_id == [0u8; 16] {
+            return false;
+        }
         let Some(caller_signer) = signer else {
             return false;
         };
@@ -380,8 +386,12 @@ impl TrustedAgentList {
         }
     }
 
-    /// Adds a trusted agent entry. Returns `false` if full.
+    /// Adds a trusted agent entry. Returns `false` if full or if the entry is
+    /// an invalid signer-only wildcard (`pid == 0` and `image_file_id == [0; 16]`).
     pub fn add(&mut self, entry: TrustedAgentEntry) -> bool {
+        if entry.pid == 0 && entry.image_file_id == [0u8; 16] {
+            return false;
+        }
         if let Some(slot) = self.entries.get_mut(self.len) {
             *slot = Some(entry);
             self.len += 1;

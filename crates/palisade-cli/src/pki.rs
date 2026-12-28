@@ -19,9 +19,11 @@ use clap::{Args, Subcommand, ValueEnum};
 use palisade_proto::events::{Sha256Hex, Timestamp};
 use palisade_proto::pki::issue::{CaCertificate, RevocationReason, Revoked, revocation_list};
 use palisade_proto::pki::sealed_key::decode_header;
+use palisade_proto::pki::trust_set::MAX_ENVELOPE_LEN;
 use palisade_proto::pki::{
-    Clock as _, FileSigner, KeyPurpose, KeyStatus, KeyType, Kid, PublicKey, SignatureAlgorithm,
-    SignedTrustSet, Signer, SystemClock, TrustSet, TrustedKey, UpdateRootPointer, Validity,
+    Clock as _, Domain, FileSigner, KeyPurpose, KeyStatus, KeyType, Kid, PublicKey,
+    SignatureAlgorithm, SignedTrustSet, Signer, SystemClock, TrustSet, TrustedKey,
+    UpdateRootPointer, Validity,
 };
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -300,6 +302,12 @@ pub struct EmergencyRotateArgs {
     /// `trust_version` defaults to `previous + 1`.
     #[arg(long)]
     pub previous_trust_set: Option<PathBuf>,
+    /// Offline-trusted `trust-set` or `root-ca` public key or certificate
+    /// (DER or PEM) used to verify `--previous-trust-set` when it was signed
+    /// by an online trust-set key rather than the offline root CA key.
+    /// Repeatable.
+    #[arg(long = "previous-trust-key", requires = "previous_trust_set")]
+    pub previous_trust_keys: Vec<PathBuf>,
     /// Explicit monotonic `trust_version` for the replacement trust set.
     #[arg(long)]
     pub trust_version: Option<u64>,
@@ -847,13 +855,20 @@ fn emergency_rotate(args: &EmergencyRotateArgs) -> Result<(), String> {
 
     let previous_set = match &args.previous_trust_set {
         Some(path) => {
-            let bytes = fs::read(path)
+            let bytes = crate::local_file::read_bounded(path, MAX_ENVELOPE_LEN as u64)
                 .map_err(|e| format!("cannot read previous trust set {}: {e}", path.display()))?;
-            let envelope = SignedTrustSet::decode(&bytes)
-                .map_err(|e| format!("invalid previous trust set envelope: {e}"))?;
-            let set = TrustSet::decode(envelope.payload())
-                .map_err(|e| format!("invalid previous trust set payload: {e}"))?;
-            Some(set)
+            let mut trusted_verifiers = vec![root_cert.public_key().clone()];
+            for key_path in &args.previous_trust_keys {
+                let pk = read_public_key_or_cert(key_path)?;
+                if pk.key_type() != KeyType::P384 {
+                    return Err(format!(
+                        "--previous-trust-key {} must be a P-384 key",
+                        key_path.display()
+                    ));
+                }
+                trusted_verifiers.push(pk);
+            }
+            Some(verify_previous_trust_set(&bytes, &trusted_verifiers)?)
         }
         None => None,
     };
@@ -1345,10 +1360,64 @@ fn ensure_absent(paths: &[&Path]) -> Result<(), String> {
     Ok(())
 }
 
+/// Decodes and cryptographically verifies a previous `SignedTrustSet` envelope
+/// in [`Domain::TrustSet`] against offline-trusted verifier public keys (the
+/// offline root CA key plus any explicitly supplied `--previous-trust-key`).
+fn verify_previous_trust_set(
+    bytes: &[u8],
+    trusted_verifiers: &[PublicKey],
+) -> Result<TrustSet, String> {
+    let envelope = SignedTrustSet::decode(bytes)
+        .map_err(|e| format!("invalid previous trust set envelope: {e}"))?;
+    let mut verified = false;
+    for sig in envelope.signatures() {
+        let Some(key) = trusted_verifiers.iter().find(|k| k.kid() == sig.kid()) else {
+            continue;
+        };
+        if !key.verify(
+            sig.algorithm(),
+            Domain::TrustSet,
+            envelope.payload(),
+            sig.bytes(),
+        ) {
+            return Err(format!(
+                "previous trust set has an invalid signature for trusted key {}",
+                sig.kid()
+            ));
+        }
+        verified = true;
+    }
+    if !verified {
+        return Err(
+            "previous trust set is not signed by the offline root CA or any --previous-trust-key"
+                .to_owned(),
+        );
+    }
+    TrustSet::decode(envelope.payload())
+        .map_err(|e| format!("invalid previous trust set payload: {e}"))
+}
+
 /// Creates a new file without overwriting an existing one; secret files are
-/// created with owner-only permissions (`0600`) on Unix.
+/// created with owner-only permissions (`0600` on Unix, owner-only DACL on
+/// Windows).
 fn write_new(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
     use std::io::Write as _;
+    #[cfg(windows)]
+    if secret {
+        use palisade_fileid::file_security::{create_file_with_sddl, process_user_sid};
+        let sid = process_user_sid().map_err(|e| {
+            format!(
+                "cannot determine process user SID for {}: {e}",
+                path.display()
+            )
+        })?;
+        let sddl = format!("O:{sid}D:P(A;;FA;;;{sid})");
+        let mut file = create_file_with_sddl(path, &sddl)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        return file
+            .write_all(bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()));
+    }
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1356,10 +1425,77 @@ fn write_new(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = secret;
     options
         .open(path)
         .and_then(|mut f| f.write_all(bytes))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_proto::pki::SoftwareSigner;
+
+    fn sample_trust_set(root_pk: &PublicKey, now: Timestamp) -> TrustSet {
+        let mut set = TrustSet::new(1, now, &[SignatureAlgorithm::EcdsaP384Sha384]).unwrap();
+        let validity = validity_from_days(now, 365).unwrap();
+        let root_tk = TrustedKey::new(
+            root_pk.clone(),
+            KeyPurpose::RootCa,
+            SignatureAlgorithm::EcdsaP384Sha384,
+            KeyStatus::Active,
+            validity,
+        )
+        .unwrap();
+        set.add_trust_key(root_tk).unwrap();
+        set.add_server_pin(root_pk.spki_sha256()).unwrap();
+        set
+    }
+
+    #[test]
+    fn previous_trust_set_requires_valid_signature_from_trusted_key() {
+        let now = resolve_now(Some("2026-12-01T00:00:00Z")).unwrap();
+        let mut root_signer = SoftwareSigner::new();
+        let root_kid = root_signer
+            .generate(KeyPurpose::RootCa, SignatureAlgorithm::EcdsaP384Sha384)
+            .unwrap();
+        let root_pk = root_signer.public_key(&root_kid).unwrap();
+
+        let mut online_signer = SoftwareSigner::new();
+        let online_kid = online_signer
+            .generate(KeyPurpose::TrustSet, SignatureAlgorithm::EcdsaP384Sha384)
+            .unwrap();
+        let online_pk = online_signer.public_key(&online_kid).unwrap();
+
+        let set = sample_trust_set(&root_pk, now);
+
+        // 1. Root-signed envelope verifies against root_pk.
+        let root_signed = SignedTrustSet::sign(&set, &root_signer, &[root_kid])
+            .unwrap()
+            .encode();
+        let verified =
+            verify_previous_trust_set(&root_signed, std::slice::from_ref(&root_pk)).unwrap();
+        assert_eq!(verified.trust_version(), 1);
+
+        // 2. Tampering with a signature byte is rejected.
+        let mut tampered_sig = root_signed.clone();
+        *tampered_sig.last_mut().unwrap() ^= 0xFF;
+        let err =
+            verify_previous_trust_set(&tampered_sig, std::slice::from_ref(&root_pk)).unwrap_err();
+        assert!(err.contains("invalid signature"), "{err}");
+
+        // 3. Online-signed envelope is rejected when only root_pk is trusted...
+        let online_signed = SignedTrustSet::sign(&set, &online_signer, &[online_kid])
+            .unwrap()
+            .encode();
+        let err =
+            verify_previous_trust_set(&online_signed, std::slice::from_ref(&root_pk)).unwrap_err();
+        assert!(err.contains("not signed by"), "{err}");
+
+        // 4. ...but accepted when online_pk is explicitly supplied via --previous-trust-key.
+        let verified = verify_previous_trust_set(&online_signed, &[root_pk, online_pk]).unwrap();
+        assert_eq!(verified.trust_version(), 1);
+    }
 }

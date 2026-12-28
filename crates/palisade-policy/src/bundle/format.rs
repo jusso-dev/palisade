@@ -830,7 +830,7 @@ impl PolicyBundle {
     pub fn validate(
         &self,
     ) -> Result<crate::validate::ValidatedPolicy, Vec<crate::validate::ValidationError>> {
-        self.body.document.clone().validate()
+        self.body.document.clone().validate_bundle()
     }
 
     /// SHA-256 of the canonical bytes ([`bundle_hash`]).

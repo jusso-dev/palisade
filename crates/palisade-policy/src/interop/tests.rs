@@ -2383,6 +2383,10 @@ fn legacy_edge_cases_are_mapped_or_reported() {
 
     let cn = rule("CN and O");
     assert!(
+        !cn.enabled,
+        "publisher allow dropping O/C from DN widens scope and must import disabled"
+    );
+    assert!(
         criteria(&cn.match_)
             .iter()
             .any(|c| c.operator == Operator::VersionLe)

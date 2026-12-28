@@ -763,3 +763,177 @@ fn a_deny_naming_an_account_holds_when_only_the_sid_is_known() {
     assert!(denied(Some("corp\\BOB")));
     assert!(!denied(Some("CORP\\alice")));
 }
+
+#[test]
+fn ipv4_mapped_ipv6_and_double_slash_paths_cannot_bypass_url_prefix_denies() {
+    let ip_deny = CompiledWebPolicy::compile(&policy(vec![rule(
+        "deny-ip",
+        WebAction::Deny,
+        MatchKind::UrlPrefix,
+        "http://10.0.0.1/admin",
+    )]))
+    .unwrap();
+    assert_eq!(
+        decide(&ip_deny, "http://[::ffff:10.0.0.1]/admin").verdict,
+        WebVerdict::Deny
+    );
+    assert_eq!(
+        decide(&ip_deny, "http://[::ffff:10.0.0.1]/admin/settings").verdict,
+        WebVerdict::Deny
+    );
+
+    let path_deny = CompiledWebPolicy::compile(&policy(vec![rule(
+        "deny-admin",
+        WebAction::Deny,
+        MatchKind::UrlPrefix,
+        "https://example.com/admin",
+    )]))
+    .unwrap();
+    assert_eq!(
+        decide(&path_deny, "https://example.com//admin").verdict,
+        WebVerdict::Deny
+    );
+    assert_eq!(
+        decide(&path_deny, "https://example.com/public//../admin/panel").verdict,
+        WebVerdict::Deny
+    );
+}
+
+#[test]
+fn repeated_slashes_widen_only_rules_that_restrict() {
+    let verdict = |action, prefix: &str, default, url: &str| {
+        let mut p = policy(vec![rule("r", action, MatchKind::UrlPrefix, prefix)]);
+        p.default = default;
+        decide(&CompiledWebPolicy::compile(&p).unwrap(), url).verdict
+    };
+    // A server may keep something else at `/public//docs`.
+    let allow = |url| {
+        verdict(
+            WebAction::Allow,
+            "https://example.com/public/docs",
+            WebDefault::Deny,
+            url,
+        )
+    };
+    assert_eq!(
+        allow("https://example.com/public/docs/a"),
+        WebVerdict::Allow
+    );
+    assert_eq!(
+        allow("https://example.com/public//docs/a"),
+        WebVerdict::Deny
+    );
+    // The browser asks for `/support/request`; other spellings that a server
+    // may resolve to the denied path are denied too.
+    for url in [
+        "https://example.com/support//../request",
+        "https://example.com/support///../request",
+        "https://example.com/support//request/1",
+        "https://example.com/x/..//support/request",
+    ] {
+        assert_eq!(
+            verdict(
+                WebAction::Deny,
+                "https://example.com/support/request",
+                WebDefault::Allow,
+                url
+            ),
+            WebVerdict::Deny,
+            "{url}"
+        );
+    }
+    // A prefix written with a repeated slash still denies the merged path.
+    assert_eq!(
+        verdict(
+            WebAction::Deny,
+            "https://example.com/a//b",
+            WebDefault::Allow,
+            "https://example.com/a/b"
+        ),
+        WebVerdict::Deny
+    );
+}
+
+#[test]
+fn a_custom_category_matches_repeated_slashes_only_for_a_rule_that_restricts() {
+    let verdict = |action, default| {
+        let mut p = policy(vec![rule("r", action, MatchKind::Category, "internal")]);
+        p.default = default;
+        p.tag_lists
+            .insert("list".to_owned(), vec!["example.com/admin/x".to_owned()]);
+        p.custom_categories
+            .insert("internal".to_owned(), vec!["list".to_owned()]);
+        let compiled = CompiledWebPolicy::compile(&p).unwrap();
+        decide(&compiled, "https://example.com/admin//x").verdict
+    };
+    assert_eq!(
+        verdict(WebAction::Deny, WebDefault::Allow),
+        WebVerdict::Deny
+    );
+    assert_eq!(
+        verdict(WebAction::Allow, WebDefault::Deny),
+        WebVerdict::Deny
+    );
+}
+
+#[test]
+fn repeated_slashes_match_restricting_url_regex_but_not_allow_regex() {
+    let deny_admin = CompiledWebPolicy::compile(&policy(vec![rule(
+        "deny-admin-re",
+        WebAction::Deny,
+        MatchKind::UrlRegex,
+        r"^https://example\.com/admin/",
+    )]))
+    .unwrap();
+    for url in [
+        "https://example.com/admin/panel",
+        "https://example.com//admin/panel",
+        "https://example.com/public//../admin/panel",
+        "https://example.com/public///../admin/panel",
+    ] {
+        assert_eq!(decide(&deny_admin, url).verdict, WebVerdict::Deny, "{url}");
+    }
+
+    let deny_nested = CompiledWebPolicy::compile(&policy(vec![rule(
+        "deny-nested-re",
+        WebAction::Deny,
+        MatchKind::UrlRegex,
+        r"^https://example\.com:8443/app/admin/\?x=1$",
+    )]))
+    .unwrap();
+    assert_eq!(
+        decide(&deny_nested, "https://example.com:8443/app//admin/?x=1").verdict,
+        WebVerdict::Deny
+    );
+
+    let mut redirect = rule(
+        "redir-admin-re",
+        WebAction::Redirect,
+        MatchKind::UrlRegex,
+        r"^https://example\.com/app/admin/",
+    );
+    redirect.redirect_url = Some("https://intranet.example/blocked".into());
+    let redir_policy = CompiledWebPolicy::compile(&policy(vec![redirect])).unwrap();
+    assert_eq!(
+        decide(&redir_policy, "https://example.com/app//admin/panel").verdict,
+        WebVerdict::Redirect(Some("https://intranet.example/blocked".into()))
+    );
+
+    // Non-restricting Allow regex must NOT widen via merged_paths().
+    let mut allow_p = policy(vec![rule(
+        "allow-docs-re",
+        WebAction::Allow,
+        MatchKind::UrlRegex,
+        r"^https://example\.com/public/docs/",
+    )]);
+    allow_p.default = WebDefault::Deny;
+    let allow_compiled = CompiledWebPolicy::compile(&allow_p).unwrap();
+    assert_eq!(
+        decide(&allow_compiled, "https://example.com/public/docs/page").verdict,
+        WebVerdict::Allow
+    );
+    assert_eq!(
+        decide(&allow_compiled, "https://example.com/public//docs/page").verdict,
+        WebVerdict::Deny
+    );
+}

@@ -285,12 +285,13 @@ fn full_cross_mechanism_coverage_matrix_proves_blocklist_always_wins() {
         valid_until: None,
         scope: RelaxationScope::default(),
     };
-    let policy_susp = PolicySuspension::new(
+    let mut policy_susp = PolicySuspension::new(
         "policy-susp-1",
         vec!["S-1-5-21-1000-2000-3000-500".to_owned()],
         3600,
         false,
     );
+    policy_susp.active_until = Some(Timestamp(now.0 + 3600));
     let kill_switch = ModuleKillSwitch {
         id: "kill-switch-1".to_owned(),
         module: KillSwitchModule::ScriptControl,

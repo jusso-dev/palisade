@@ -337,3 +337,57 @@ fn the_cmdline_reaches_messages_only_when_the_rule_opts_in() {
             .contains("tool.exe --flag")
     );
 }
+
+#[tokio::test]
+async fn flush_digests_isolates_tenants_and_distinct_windows() {
+    let mut r1 = rule("alerts-t1", Trigger::MinSeverity(Severity::Low));
+    r1.channels = vec!["chat".into()];
+    r1.recipient_limit_per_hour = 1;
+    let mut r2 = rule("alerts-t2", Trigger::MinSeverity(Severity::Low));
+    r2.scope.tenant_id = "t2".into();
+    r2.channels = vec!["chat".into()];
+    r2.recipient_limit_per_hour = 1;
+    let h = harness(vec![r1, r2]);
+    let start = NOW - NOW.rem_euclid(HOUR_SECS);
+    let close = start + HOUR_SECS;
+
+    // Two tenants share the same channel name ("chat"), recipient ("channel:chat"),
+    // and closing digest window (start, HOUR_SECS).
+    for tenant in ["t1", "t2"] {
+        for i in 0..3 {
+            let e = NotificationEvent::new(format!("ev-{i}"), EventType::Alert, tenant, start + i)
+                .with_severity(Severity::High)
+                .field("alert.title", format!("{tenant} Alert {i}"));
+            h.centre.publish(&e, start + i).unwrap();
+        }
+    }
+    // Also insert an overlapping daily-window held entry for t1 closing at the same timestamp.
+    let daily_start = close - 24 * HOUR_SECS;
+    let mut daily_entry = h.outbox.list("t1", Some(Status::Queued))[0].clone();
+    daily_entry.id = 0;
+    daily_entry.event_id = "ev-daily-0".into();
+    daily_entry.digest_window = Some((daily_start, 24 * HOUR_SECS));
+    assert!(h.outbox.insert(daily_entry).is_some());
+
+    // Deliver immediate rows (1 per tenant).
+    assert_eq!(h.centre.deliver_due(start + 10).await.sent, 2);
+
+    // Flush at window close: must emit 3 digests (t1 hourly, t1 daily, t2 hourly)
+    // with zero collisions and leave nothing stuck in digest_ready.
+    assert_eq!(h.centre.flush_digests(close), 3);
+    assert!(h.outbox.digest_ready(close).is_empty());
+
+    assert_eq!(h.centre.deliver_due(close).await.sent, 3);
+    // Both t1 and t2 have their held rows folded into digests.
+    let t1_suppressed = h.outbox.list("t1", Some(Status::Suppressed));
+    let t2_suppressed = h.outbox.list("t2", Some(Status::Suppressed));
+    assert_eq!(t1_suppressed.len(), 3);
+    assert_eq!(t2_suppressed.len(), 2);
+    assert!(t1_suppressed.iter().all(|e| e.folded_into.is_some()));
+    assert!(t2_suppressed.iter().all(|e| e.folded_into.is_some()));
+    // t1 hourly and t1 daily folded into two distinct digest rows.
+    let mut t1_digest_ids: Vec<u64> = t1_suppressed.iter().filter_map(|e| e.folded_into).collect();
+    t1_digest_ids.sort_unstable();
+    t1_digest_ids.dedup();
+    assert_eq!(t1_digest_ids.len(), 2);
+}

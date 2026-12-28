@@ -995,11 +995,18 @@ impl<'p> Evaluator<'p> {
                     .filter(|r| r.rule.id != winner.rule.id)
                     .map(|r| r.reference)
                     .collect();
-                return (
+                let mut decision =
                     self.decide(winner, trace_id)
-                        .with_context(overridden, annotations, Vec::new()),
-                    Some(winner),
-                );
+                        .with_context(overridden, annotations, Vec::new());
+                if n == 0 {
+                    let mandatory_overridden = mandatory
+                        .iter()
+                        .filter(|r| r.rule.id != winner.rule.id)
+                        .map(|r| r.reference)
+                        .collect();
+                    decision = decision.with_mandatory_overridden(mandatory_overridden);
+                }
+                return (decision, Some(winner));
             }
         }
 

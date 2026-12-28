@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::model::{Date, Timestamp};
 
+use super::model::path_under_root;
 use super::*;
 
 fn ts(secs: i64) -> Timestamp {
@@ -1198,6 +1199,177 @@ fn serde_roundtrip_and_defaults_for_dev_folders_policy() {
     short_req.file_path = r"C:\Users".to_owned();
     assert_eq!(
         eval.evaluate(&short_req),
+        DevFolderDecision::Deny {
+            dev_folder_id: None,
+            reason: DevFolderDenyReason::NoMatchingDevFolder,
+        }
+    );
+}
+
+#[test]
+fn dev_folder_traversal_device_prefix_and_ads_bypasses_are_blocked() {
+    let policy = sample_policy();
+    let eval = DevFolderEvaluator::new(&policy);
+
+    // 1. Root escape via `..` must never match the dev folder.
+    for escape in [
+        r"C:\Users\dev1\source\repos\..\..\Downloads\evil.exe",
+        r"C:\Users\dev1\source\repos\..\..\..\Users\alice\Downloads\evil.exe",
+        r"C:\Users\dev1\source\repos\..\..\..\..\..\evil.exe",
+        r"\\?\GLOBALROOT\??\C:\Users\dev1\source\repos\..\..\Downloads\evil.exe",
+        r"C:\Users\dev1\source\repos\..::$INDEX_ALLOCATION\..\Downloads\evil.exe",
+    ] {
+        let mut req = sample_exec_request();
+        req.file_path = escape.to_owned();
+        assert_eq!(
+            eval.evaluate(&req),
+            DevFolderDecision::Deny {
+                dev_folder_id: None,
+                reason: DevFolderDenyReason::NoMatchingDevFolder,
+            },
+            "expected escape rejection for {escape}"
+        );
+    }
+
+    // Direct path_under_root checks for root escape and escape above root.
+    assert!(!path_under_root(
+        r"C:\dev",
+        r"C:\dev\..\Users\alice\Downloads\evil.exe"
+    ));
+    assert!(!path_under_root(r"C:\dev", r"C:\dev\..\..\evil.exe"));
+    assert!(!path_under_root(r"C:\dev\..\..\x", r"C:\dev\app.exe"));
+    assert!(path_under_root(
+        r"C:\dev",
+        r"\\?\GLOBALROOT\??\C:\dev\sub\.\app.exe::$DATA"
+    ));
+
+    // 2. Exclude patterns cannot be bypassed via `..`, device prefixes, or ADS.
+    for excluded_bypass in [
+        r"C:\Users\dev1\source\repos\app\sub\..\Downloads\drop.exe",
+        r"\\?\C:\Users\dev1\source\repos\app\Downloads\drop.exe::$DATA",
+        r"\GLOBAL??\C:\Users\dev1\source\repos\app\Downloads\drop.exe:alt",
+        r"\\?\GLOBALROOT\DosDevices\C:\Users\dev1\source\repos\app\bad.scr::$DATA",
+        r"\DosDevices\Global\C:\Users\dev1\source\repos\app\bad.scr:stream:$DATA",
+    ] {
+        let mut req = sample_exec_request();
+        req.file_path = excluded_bypass.to_owned();
+        assert!(
+            matches!(
+                eval.evaluate(&req),
+                DevFolderDecision::Deny {
+                    reason: DevFolderDenyReason::ExcludedByPattern { .. },
+                    ..
+                }
+            ),
+            "expected ExcludedByPattern for {excluded_bypass}"
+        );
+    }
+
+    // 3. `MsiNeverAllowed` cannot be bypassed via ADS, trailing dots/spaces, drive-relative paths, or device prefixes.
+    for msi_path in [
+        r"C:\Users\dev1\source\repos\bad.msi::$DATA",
+        r"C:\Users\dev1\source\repos\bad.msi:payload",
+        r"C:\Users\dev1\source\repos\bad.msi:payload:$DATA",
+        r"C:\Users\dev1\source\repos\bad.msi. ",
+        r"C:\Users\dev1\source\repos\bad.msi::$DATA\.",
+        r"\\?\GLOBALROOT\??\C:\Users\dev1\source\repos\bad.msi::$DATA",
+        r"\\?\GLOBALROOT\a\..\??\C:\Users\dev1\source\repos\bad.msi::$DATA",
+        r"C:bad.msi",
+        r"C:bad.msi::$DATA",
+        r"C:sub\bad.msi::$DATA",
+        r"bad.msi::$DATA",
+    ] {
+        assert_eq!(
+            AllowedType::from_path(msi_path),
+            AllowedType::Msi,
+            "expected Msi for {msi_path}"
+        );
+        // Even if the caller supplied a non-MSI file_type, evaluator denies MsiNeverAllowed.
+        let mut req = sample_exec_request();
+        req.file_path = msi_path.to_owned();
+        req.file_type = AllowedType::Other;
+        assert_eq!(
+            eval.evaluate(&req),
+            DevFolderDecision::Deny {
+                dev_folder_id: None,
+                reason: DevFolderDenyReason::MsiNeverAllowed,
+            },
+            "expected MsiNeverAllowed for {msi_path}"
+        );
+    }
+
+    // 4. UNC, denied roots, traversal-revealed NT prefixes, drive-relative paths, opaque devices, and canonicalization edge cases.
+    for unc in [
+        r"\??\UNC\fileserver\dev",
+        r"\GLOBAL??\UNC\fileserver\dev",
+        r"\DosDevices\UNC\fileserver\dev",
+        r"\\?\GLOBALROOT\??\UNC\fileserver\dev",
+        r"\\?\GLOBALROOT\GLOBAL??\UNC\fileserver\dev",
+        r"\\?\GLOBALROOT\DosDevices\UNC\fileserver\dev",
+        r"\\?\GLOBALROOT\a\..\??\UNC\fileserver\dev\app.exe",
+    ] {
+        assert!(is_unc_path(unc), "expected UNC for {unc}");
+    }
+    assert!(!is_unc_path(r"\\?\Volume{1234}\dev"));
+    assert!(!is_unc_path(r"\\?\GLOBALROOT\Device\HarddiskVolume3\dev"));
+    assert_eq!(
+        normalize_path(r"\\?\Volume{1234}\a\..\b"),
+        r"\\?\Volume{1234}\b"
+    );
+    assert_eq!(
+        normalize_path(r"\\?\GLOBALROOT\a\..\??\C:\Users\dev1\Downloads"),
+        r"C:\Users\dev1\Downloads"
+    );
+    assert_eq!(normalize_path(r"C:Downloads"), r"C:Downloads");
+    assert_eq!(normalize_path(r"C:sub\..\Downloads"), r"C:Downloads");
+    assert_eq!(normalize_path(r"\Downloads\..\Desktop"), r"\Desktop");
+    assert_eq!(normalize_path(r"\\server"), r"\\server");
+    assert_eq!(normalize_path(r"\\.\x"), r"\\?\x");
+    assert_eq!(normalize_path(r"\\..\x"), r"\\..\x");
+    assert_eq!(normalize_path(r"\\server\..\x"), r"\\server\..\x");
+    assert!(!glob_match(r"**\app.exe", r"C:\dev\..\..\app.exe"));
+    assert!(!glob_match(r"..\app.exe", r"C:\dev\app.exe"));
+    assert!(is_hardcoded_denied_root(r"C:\dev\..\Users\dev1\Downloads").is_some());
+    assert!(is_hardcoded_denied_root(r"\\?\C:\Users\dev1\Downloads::$INDEX_ALLOCATION").is_some());
+    assert!(is_hardcoded_denied_root(r"\\?\GLOBALROOT\a\..\??\C:\Users\dev1\Downloads").is_some());
+    assert!(is_hardcoded_denied_root(r"C:Downloads").is_some());
+    assert!(is_hardcoded_denied_root(r"C:Downloads\sub").is_some());
+    assert!(is_hardcoded_denied_root(r"C:DownloadsBackup\repo").is_none());
+    assert!(is_hardcoded_denied_root(r"%USERPROFILE%\source\..\Downloads").is_some());
+
+    // Evaluator rejects UNC candidate paths and roots with escapes above root (including via env_vars).
+    let mut unc_req = sample_exec_request();
+    unc_req.file_path = r"\\?\UNC\fileserver\dev\app.exe".to_owned();
+    assert_eq!(
+        eval.evaluate(&unc_req),
+        DevFolderDecision::Deny {
+            dev_folder_id: None,
+            reason: DevFolderDenyReason::NoMatchingDevFolder,
+        }
+    );
+
+    let mut bad_root_policy = sample_policy();
+    bad_root_policy.dev_folders[0].root = r"%USERPROFILE%\..\..\evil".to_owned();
+    let bad_eval = DevFolderEvaluator::new(&bad_root_policy);
+    assert_eq!(
+        bad_eval.evaluate(&sample_exec_request()),
+        DevFolderDecision::Deny {
+            dev_folder_id: None,
+            reason: DevFolderDenyReason::NoMatchingDevFolder,
+        }
+    );
+
+    // Escaping above drive root inside an expanded environment variable must not clamp to `C:`.
+    let mut env_escape_policy = sample_policy();
+    env_escape_policy.dev_folders[0].root = "%USERPROFILE%".to_owned();
+    let env_escape_eval = DevFolderEvaluator::new(&env_escape_policy);
+    let mut env_escape_req = sample_exec_request();
+    env_escape_req.env_vars.insert(
+        "USERPROFILE".to_owned(),
+        r"C:\Users\dev1\..\..\..".to_owned(),
+    );
+    assert_eq!(
+        env_escape_eval.evaluate(&env_escape_req),
         DevFolderDecision::Deny {
             dev_folder_id: None,
             reason: DevFolderDenyReason::NoMatchingDevFolder,

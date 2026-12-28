@@ -855,3 +855,309 @@ fn content_rename_move_prompt_cancel_and_registry_access() {
     );
     assert!(evts.iter().any(|e| e.field("registry_key").is_some()));
 }
+
+#[test]
+fn overlapping_dacl_grants_recompute_from_canonical_baseline_without_leaking() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("palisade-dacl-overlap-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let journal_path = temp_dir.join("dacl-overlap.jsonl");
+
+    let scm = setup_scm();
+    let baseline = scm.get_service_dacl("Spooler").unwrap();
+    let sink = Arc::new(MemoryEventSink::default());
+    let clock = FakeClock::new(1_700_000_000);
+    let policy = ServiceControlPolicy {
+        rules: vec![spooler_rule(
+            ServiceRuleAction::AllowBrokered,
+            ServiceDeliveryMode::Dacl,
+        )],
+        protected_services: Vec::new(),
+    };
+
+    let sid_a = "S-1-5-21-1-2-3-1001";
+    let sid_b = "S-1-5-21-1-2-3-1002";
+
+    // Part 1: Grant A (t=0..60), then overlapping Grant B (t=20..80).
+    {
+        let journal = DaclRollbackJournal::open(&journal_path).unwrap();
+        let mut broker = ServiceBroker::new(
+            policy.clone(),
+            scm.clone(),
+            sink.clone(),
+            None,
+            clock.clone(),
+            journal,
+        );
+
+        let r1 = broker.execute(
+            &BrokeredServiceRequest {
+                service_name: "Spooler".to_owned(),
+                action: ServiceControlAction::Start,
+                config_changes: Vec::new(),
+                raw_config_fields: Vec::new(),
+                caller_is_admin: false,
+                user_name: Some(r"CORP\alice".to_owned()),
+                user_sid: Some(sid_a.to_owned()),
+            },
+            &[],
+        );
+        assert!(matches!(r1, ServiceBrokerResult::DaclGranted { .. }));
+
+        clock.advance(20);
+        let r2 = broker.execute(
+            &BrokeredServiceRequest {
+                service_name: "Spooler".to_owned(),
+                action: ServiceControlAction::Start,
+                config_changes: Vec::new(),
+                raw_config_fields: Vec::new(),
+                caller_is_admin: false,
+                user_name: Some(r"CORP\bob".to_owned()),
+                user_sid: Some(sid_b.to_owned()),
+            },
+            &[],
+        );
+        assert!(matches!(r2, ServiceBrokerResult::DaclGranted { .. }));
+        let live_both = scm.get_service_dacl("Spooler").unwrap();
+        assert!(live_both.contains(sid_a));
+        assert!(live_both.contains(sid_b));
+
+        // t=65: Grant A expires while Grant B is still active -> A must be revoked, B retained!
+        clock.advance(45);
+        let exp1 = broker.reconcile_expired();
+        assert_eq!(exp1.len(), 1);
+        assert!(exp1[0].result.is_ok());
+        let live_only_b = scm.get_service_dacl("Spooler").unwrap();
+        assert!(
+            !live_only_b.contains(sid_a),
+            "expired User A leaked: {live_only_b}"
+        );
+        assert!(
+            live_only_b.contains(sid_b),
+            "active User B dropped: {live_only_b}"
+        );
+        assert_eq!(broker.journal().active_grants().len(), 1);
+
+        // t=85: Grant B expires -> exact original baseline restored with zero leaks!
+        clock.advance(20);
+        let exp2 = broker.reconcile_expired();
+        assert_eq!(exp2.len(), 1);
+        assert!(exp2[0].result.is_ok());
+        assert_eq!(scm.get_service_dacl("Spooler").unwrap(), baseline);
+        assert!(broker.journal().active_grants().is_empty());
+    }
+
+    // Part 2: Overlapping grants followed by abrupt crash -> startup recovery restores exact baseline!
+    {
+        let journal = DaclRollbackJournal::open(&journal_path).unwrap();
+        let mut broker = ServiceBroker::new(
+            policy.clone(),
+            scm.clone(),
+            sink.clone(),
+            None,
+            clock.clone(),
+            journal,
+        );
+        for sid in [sid_a, sid_b] {
+            let res = broker.execute(
+                &BrokeredServiceRequest {
+                    service_name: "Spooler".to_owned(),
+                    action: ServiceControlAction::Start,
+                    config_changes: Vec::new(),
+                    raw_config_fields: Vec::new(),
+                    caller_is_admin: false,
+                    user_name: None,
+                    user_sid: Some(sid.to_owned()),
+                },
+                &[],
+            );
+            assert!(matches!(res, ServiceBrokerResult::DaclGranted { .. }));
+        }
+        assert_eq!(broker.journal().active_grants().len(), 2);
+    }
+
+    {
+        let reopened = DaclRollbackJournal::open(&journal_path).unwrap();
+        assert_eq!(reopened.active_grants().len(), 2);
+        let mut recovered = ServiceBroker::new(policy, scm.clone(), sink, None, clock, reopened);
+        let outcomes = recovered.recover_on_startup();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|o| o.result.is_ok()));
+        assert_eq!(scm.get_service_dacl("Spooler").unwrap(), baseline);
+        assert!(recovered.journal().active_grants().is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn dacl_sddl_rejects_invalid_sids_and_preserves_sacl_section() {
+    use service_broker::try_append_temp_start_stop_ace;
+
+    let base_with_sacl =
+        "O:SYG:SYD:P(A;;CCLCSWRPWPDTLOCRRC;;;SY)S:AI(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)";
+    let valid_sid = "S-1-5-21-1-2-3-1001";
+    let spliced = try_append_temp_start_stop_ace(base_with_sacl, valid_sid).unwrap();
+    assert_eq!(
+        spliced,
+        "O:SYG:SYD:P(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;RPWP;;;S-1-5-21-1-2-3-1001)S:AI(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)"
+    );
+
+    // SDDL with SACL only inserts D: before S:.
+    let sacl_only = "S:(AU;FA;GA;;;WD)";
+    assert_eq!(
+        try_append_temp_start_stop_ace(sacl_only, valid_sid).unwrap(),
+        "D:(A;;RPWP;;;S-1-5-21-1-2-3-1001)S:(AU;FA;GA;;;WD)"
+    );
+
+    // Injection payloads and non-canonical SIDs are rejected.
+    for bad_sid in [
+        "",
+        "WD",
+        "BA",
+        "S-1-5-21-1-2-3-1001)(A;;GA;;;WD",
+        "S-1-5-21-1-2-3-1001;evil",
+        "s-1-5-21-1-2-3-1001",
+        " S-1-5-21-1-2-3-1001",
+        "S-1-5-21-1-2-3-1001\n",
+    ] {
+        assert!(
+            try_append_temp_start_stop_ace(base_with_sacl, bad_sid).is_err(),
+            "expected invalid SID error for {bad_sid:?}"
+        );
+    }
+
+    // Malformed SDDL with unbalanced parentheses is rejected.
+    assert!(try_append_temp_start_stop_ace("D:(A;;RPWP;;;SY", valid_sid).is_err());
+
+    // ServiceBroker refuses invalid user_sid in DACL mode without modifying SCM or journal.
+    let scm = setup_scm();
+    let original = scm.get_service_dacl("Spooler").unwrap();
+    let sink = Arc::new(MemoryEventSink::default());
+    let policy = ServiceControlPolicy {
+        rules: vec![spooler_rule(
+            ServiceRuleAction::AllowBrokered,
+            ServiceDeliveryMode::Dacl,
+        )],
+        protected_services: Vec::new(),
+    };
+    let mut broker = ServiceBroker::new(
+        policy,
+        scm.clone(),
+        sink,
+        None,
+        FakeClock::new(1_700_000_000),
+        DaclRollbackJournal::in_memory(),
+    );
+    let res = broker.execute(
+        &BrokeredServiceRequest {
+            service_name: "Spooler".to_owned(),
+            action: ServiceControlAction::Start,
+            config_changes: Vec::new(),
+            raw_config_fields: Vec::new(),
+            caller_is_admin: false,
+            user_name: Some(r"CORP\mallory".to_owned()),
+            user_sid: Some("S-1-5-21-1-2-3-1001)(A;;GA;;;WD".to_owned()),
+        },
+        &[],
+    );
+    assert!(matches!(res, ServiceBrokerResult::Failed { .. }));
+    assert_eq!(scm.get_service_dacl("Spooler").unwrap(), original);
+    assert!(broker.journal().active_grants().is_empty());
+}
+
+#[test]
+fn native_command_interception_evaluates_all_commands_and_blocks_sdset_and_delete() {
+    let scm = setup_scm();
+    let sink = Arc::new(MemoryEventSink::default());
+    let policy = ServiceControlPolicy {
+        rules: vec![spooler_rule(
+            ServiceRuleAction::AllowBrokered,
+            ServiceDeliveryMode::Brokered,
+        )],
+        protected_services: vec!["CorpVault".to_owned()],
+    };
+    let broker = ServiceBroker::new(
+        policy,
+        scm,
+        sink.clone(),
+        None,
+        FakeClock::new(1_700_000_000),
+        DaclRollbackJournal::in_memory(),
+    );
+
+    // 1. Chained PowerShell command: first command (Spooler) is allowed, second
+    //    (PalisadeAgent) must NOT be skipped — whole command blocks as SelfProtected!
+    let chained = broker
+        .intercept_native_command(
+            r#"powershell.exe -Command "Start-Service Spooler; Stop-Service PalisadeAgent""#,
+            false,
+            Some(r"CORP\alice"),
+            Some("S-1-5-21-1-2-3-1001"),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(chained.verdict, ServiceControlVerdict::Block);
+    assert_eq!(chained.reason, ServiceDecisionReason::SelfProtected);
+    assert!(chained.enforced_for_admins);
+
+    // 2. Comma-separated PowerShell targets: Spooler + PalisadeAgent -> Block!
+    let comma = broker
+        .intercept_native_command(
+            r#"pwsh -Command "Stop-Service -Name Spooler,PalisadeAgent""#,
+            false,
+            Some(r"CORP\alice"),
+            Some("S-1-5-21-1-2-3-1001"),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(comma.verdict, ServiceControlVerdict::Block);
+    assert_eq!(comma.reason, ServiceDecisionReason::SelfProtected);
+
+    // 3. `sc sdset` on PalisadeAgent -> Block (SelfProtected, enforced_for_admins).
+    let sdset_self = broker
+        .intercept_native_command(
+            "sc.exe sdset PalisadeAgent D:(A;;GA;;;WD)",
+            true,
+            Some(r"CORP\admin"),
+            Some("S-1-5-21-1-2-3-500"),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(sdset_self.verdict, ServiceControlVerdict::Block);
+    assert_eq!(sdset_self.reason, ServiceDecisionReason::SelfProtected);
+    assert!(sdset_self.enforced_for_admins);
+
+    // 4. `sc delete` on tenant-protected CorpVault -> Block (TenantProtected).
+    let del_tenant = broker
+        .intercept_native_command(
+            "sc delete CorpVault",
+            true,
+            Some(r"CORP\admin"),
+            Some("S-1-5-21-1-2-3-500"),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(del_tenant.verdict, ServiceControlVerdict::Block);
+    assert_eq!(del_tenant.reason, ServiceDecisionReason::TenantProtected);
+    assert!(del_tenant.enforced_for_admins);
+
+    // 5. PowerShell `Remove-Service` on Spooler -> Block (never returns None!).
+    let rem = broker
+        .intercept_native_command(
+            r#"powershell -Command "Remove-Service Spooler""#,
+            false,
+            Some(r"CORP\alice"),
+            Some("S-1-5-21-1-2-3-1001"),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rem.verdict, ServiceControlVerdict::Block);
+
+    let evts = sink.events();
+    assert!(evts.iter().any(|e| e.field("action") == Some("change_dacl")
+        && e.field("service_name") == Some("PalisadeAgent")));
+    assert!(evts.iter().any(
+        |e| e.field("action") == Some("delete") && e.field("service_name") == Some("CorpVault")
+    ));
+}

@@ -150,7 +150,9 @@ impl CertificateMatch {
             Self::Sha256Thumbprint(t) => cert.sha256_thumbprint.eq_ignore_ascii_case(t),
             Self::TbsHash(h) => tbs_matches(cert, h),
             Self::IssuerSerial { issuer, serial } => {
-                cert.issuer.der == *issuer && cert.serial.eq_ignore_ascii_case(serial)
+                cert.issuer.der == *issuer
+                    && x509::canonicalize_serial_str(&cert.serial)
+                        == x509::canonicalize_serial_str(serial)
             }
         }
     }
@@ -741,8 +743,9 @@ impl Crl {
                         }
                     }
                     oid::CRL_NUMBER => {
-                        crl_number =
-                            Some(x509::hex(asn1::integer_bytes(&value.inner(tag::INTEGER)?)?));
+                        crl_number = Some(x509::canonical_serial_hex(asn1::integer_bytes(
+                            &value.inner(tag::INTEGER)?,
+                        )?));
                     }
                     other if critical => {
                         return Err(CrlError::UnhandledCriticalExtension(ObjectId::from_der(
@@ -779,10 +782,10 @@ impl Crl {
         &self.entries
     }
 
-    /// Iterator of CRL entries matching `serial` (case-insensitive hex).
+    /// Iterator of CRL entries matching `serial` (canonicalized hex, case-insensitive).
     pub fn entries_for(&self, serial: &str) -> impl Iterator<Item = &CrlEntry> {
         self.by_serial
-            .get(&serial.to_ascii_lowercase())
+            .get(&x509::canonicalize_serial_str(serial))
             .into_iter()
             .flatten()
             .filter_map(|i| self.entries.get(*i))
@@ -801,7 +804,7 @@ impl Crl {
 
 fn parse_entry(entry: &asn1::Tlv<'_>, version: u8) -> Result<CrlEntry, CrlError> {
     let mut e = entry.reader();
-    let serial = x509::hex(asn1::integer_bytes(&e.read(tag::INTEGER)?)?);
+    let serial = x509::canonical_serial_hex(asn1::integer_bytes(&e.read(tag::INTEGER)?)?);
     let revocation_date = asn1::time(&e.read_any()?)?;
     let (mut reason, mut invalidity_date) = (RevocationReason::Unspecified, None);
     if let Some(list) = e.read_optional(tag::SEQUENCE)? {
@@ -1012,5 +1015,74 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(Crl::from_der(&crl_with(&many, false)).is_ok());
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn serial_canonicalization_matches_across_crl_and_issuer_serial() {
+        let alg = tlv(
+            tag::SEQUENCE,
+            &[tlv(tag::OID, oid::SHA256_WITH_RSA), vec![0x05, 0x00]].concat(),
+        );
+        let name = tlv(
+            tag::SEQUENCE,
+            &tlv(
+                tag::SET,
+                &tlv(
+                    tag::SEQUENCE,
+                    &[tlv(tag::OID, oid::AT_COMMON_NAME), tlv(0x0c, b"ca")].concat(),
+                ),
+            ),
+        );
+        let time = tlv(tag::UTC_TIME, b"240101000000Z");
+        let make_crl = |serial_bytes: &[u8]| {
+            let tbs = [
+                tlv(tag::INTEGER, &[1]),
+                alg.clone(),
+                name.clone(),
+                time.clone(),
+                time.clone(),
+                tlv(
+                    tag::SEQUENCE,
+                    &tlv(
+                        tag::SEQUENCE,
+                        &[tlv(tag::INTEGER, serial_bytes), time.clone()].concat(),
+                    ),
+                ),
+            ]
+            .concat();
+            tlv(
+                tag::SEQUENCE,
+                &[
+                    tlv(tag::SEQUENCE, &tbs),
+                    alg.clone(),
+                    tlv(tag::BIT_STRING, &[0, 1, 2]),
+                ]
+                .concat(),
+            )
+        };
+        for encoded in [&[0x00, 0x80, 0xab][..], &[0x00, 0x00, 0x80, 0xab]] {
+            let c = Crl::from_der(&make_crl(encoded)).unwrap();
+            assert_eq!(c.entries()[0].serial, "80ab");
+            for query in ["80ab", "80AB", "0080ab", "000080AB"] {
+                assert_eq!(c.entries_for(query).count(), 1, "{query}");
+            }
+        }
+        let zero_crl = Crl::from_der(&make_crl(&[0x00, 0x00])).unwrap();
+        assert_eq!(zero_crl.entries()[0].serial, "00");
+        assert_eq!(zero_crl.entries_for("00").count(), 1);
+        assert_eq!(zero_crl.entries_for("0000").count(), 1);
+
+        // IssuerSerial matches canonical unsigned hex even when input carries DER 0x00 padding.
+        let leaf =
+            CertSummary::from_der(include_bytes!("../../tests/fixtures/ocsp/leaf.der")).unwrap();
+        let mut padded_leaf = leaf.clone();
+        padded_leaf.serial = "0080ab".to_owned();
+        for rule_serial in ["80ab", "80AB", "0080ab", "000080ab"] {
+            let matcher = CertificateMatch::IssuerSerial {
+                issuer: padded_leaf.issuer.der.clone(),
+                serial: rule_serial.to_owned(),
+            };
+            assert!(matcher.matches(&padded_leaf), "{rule_serial}");
+        }
     }
 }

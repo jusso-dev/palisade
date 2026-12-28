@@ -228,10 +228,12 @@ async fn create_source(
         Ok(r) => r,
         Err(r) => return *r,
     };
-    let id = req
-        .id
-        .clone()
-        .unwrap_or_else(|| state.next_id().to_string());
+    if req.id.is_some() {
+        return map_error(GitOpsError::Validation(
+            "source id is server-generated and must not be supplied by callers".to_owned(),
+        ));
+    }
+    let id = state.next_id().to_string();
     let now = state.now_secs();
     let created_view = match state
         .gitops

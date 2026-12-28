@@ -38,6 +38,26 @@ pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// The `User-Agent` sent with notifications.
 pub const USER_AGENT: &str = concat!("palisade-notify/", env!("CARGO_PKG_VERSION"));
 
+/// HTTP/1.1 transport and framing headers owned by [`HyperTransport`] that
+/// callers may never inject through [`HttpRequest::headers`].
+const RESERVED_TRANSPORT_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "proxy-authorization",
+    "keep-alive",
+];
+
+fn is_reserved_transport_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    RESERVED_TRANSPORT_HEADERS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(trimmed))
+}
+
 /// A bidirectional byte stream.
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -235,6 +255,14 @@ impl HyperTransport {
     }
 
     async fn exchange(&self, req: HttpRequest) -> Result<HttpResponse, NotifyError> {
+        for (k, _) in &req.headers {
+            if is_reserved_transport_header(k) {
+                return Err(NotifyError::permanent(format!(
+                    "reserved HTTP transport header `{}` is not allowed",
+                    k.trim()
+                )));
+            }
+        }
         let io = self.connector.connect(&req.target).await.map_err(|e| {
             NotifyError::retryable(format!("cannot connect to `{}`: {e}", req.target.host))
         })?;
@@ -332,6 +360,115 @@ mod tests {
     #[test]
     fn a_tls_config_needs_some_root() {
         assert!(tls_client_config(false, &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn hyper_transport_rejects_reserved_http1_transport_headers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingConnector(AtomicUsize);
+        impl Connector for CountingConnector {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a CheckedTarget,
+            ) -> BoxFuture<'a, std::io::Result<Box<dyn Io>>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "must not connect when headers are invalid",
+                    ))
+                })
+            }
+        }
+
+        let connector = Arc::new(CountingConnector(AtomicUsize::new(0)));
+        let tls = tls_client_config(false, &[test_mock::ca_der()]).unwrap();
+        let transport = HyperTransport::new(connector.clone(), tls);
+        let url =
+            super::super::egress::parse_url("https://hooks.example.com/notify", false).unwrap();
+        let target = CheckedTarget {
+            host: "hooks.example.com".to_owned(),
+            addrs: vec!["93.184.216.34:443".parse().unwrap()],
+        };
+
+        for header_name in [
+            "Host",
+            "host",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "TE",
+            "Upgrade",
+            "Proxy-Authorization",
+            "Keep-Alive",
+            "  transfer-encoding  ",
+        ] {
+            let err = transport
+                .send(HttpRequest {
+                    method: hyper::Method::POST,
+                    url: url.clone(),
+                    target: target.clone(),
+                    headers: vec![(header_name.to_owned(), "evil".to_owned())],
+                    content_type: "application/json".to_owned(),
+                    body: b"{}".to_vec(),
+                })
+                .await
+                .unwrap_err();
+            assert!(!err.is_retryable(), "{header_name}: {err:?}");
+            assert!(
+                err.to_string().contains("reserved HTTP transport header"),
+                "{header_name}: {err}"
+            );
+        }
+        assert_eq!(
+            connector.0.load(Ordering::SeqCst),
+            0,
+            "reserved headers must fail before opening a connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn hyper_transport_allows_non_reserved_headers() {
+        struct MockConn(Arc<test_mock::DuplexHttpServer>);
+        impl Connector for MockConn {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a CheckedTarget,
+            ) -> BoxFuture<'a, std::io::Result<Box<dyn Io>>> {
+                let server = Arc::clone(&self.0);
+                Box::pin(async move { Ok(server.connect()) })
+            }
+        }
+
+        let server = test_mock::DuplexHttpServer::start(vec![(200, "ok".into())]);
+        let tls = tls_client_config(false, &[server.ca_der()]).unwrap();
+        let transport = HyperTransport::new(Arc::new(MockConn(Arc::clone(&server))), tls);
+        let url = super::super::egress::parse_url(
+            &format!("https://{}/notify", test_mock::MOCK_HOST),
+            false,
+        )
+        .unwrap();
+        let target = CheckedTarget {
+            host: test_mock::MOCK_HOST.to_owned(),
+            addrs: vec!["93.184.216.34:443".parse().unwrap()],
+        };
+
+        let resp = transport
+            .send(HttpRequest {
+                method: hyper::Method::POST,
+                url,
+                target,
+                headers: vec![("X-Custom-Token".to_owned(), "abc123".to_owned())],
+                content_type: "application/json".to_owned(),
+                body: b"{}".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].header("x-custom-token").as_deref(), Some("abc123"));
     }
 }
 

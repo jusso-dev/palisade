@@ -444,3 +444,61 @@ fn a_tampered_package_is_invalid_not_rejected() {
         )
     );
 }
+
+#[test]
+fn self_signed_zip_bomb_is_rejected_by_expansion_budget() {
+    // 160 * 64 KiB = 10 MiB uncompressed from ~68 KiB compressed (~155:1):
+    // under the general 16 MiB headroom, but rejected by the self-signed 4 MiB + 16x cap.
+    let blocks = 160;
+    let (raw_bomb, bomb_sizes) = deflate_zero_blocks(blocks);
+    let style = ZipStyle {
+        raw_deflate: Some(("assets/bomb.bin".into(), raw_bomb)),
+        ..ZipStyle::packaging_tool()
+    };
+    let mut pkg = AppxBuilder::package();
+    pkg.files.push(File {
+        name: "assets/bomb.bin".into(),
+        data: vec![0_u8; blocks * 65536],
+        deflate: true,
+    });
+    let mut files = unsigned(&pkg);
+    // Patch block sizes in AppxBlockMap.xml for assets\bomb.bin to match the real LZ77 stream.
+    let bm = files
+        .iter_mut()
+        .find(|f| f.name == "AppxBlockMap.xml")
+        .unwrap();
+    let xml = String::from_utf8(bm.data.clone()).unwrap();
+    let start = xml.find("Name=\"assets\\bomb.bin\"").unwrap();
+    let end = start + xml[start..].find("</File>").unwrap();
+    let mut patched = String::new();
+    let mut idx = 0;
+    for (i, part) in xml[start..end].split("<Block ").enumerate() {
+        if i == 0 {
+            patched.push_str(part);
+            continue;
+        }
+        let h_at = part.find("Hash=").unwrap();
+        let h_end = h_at + part[h_at + 6..].find('"').unwrap() + 7;
+        let close = part.find("/>").unwrap();
+        patched.push_str(&format!(
+            "<Block {} Size=\"{}\"{}",
+            &part[h_at..h_end],
+            bomb_sizes[idx],
+            &part[close..]
+        ));
+        idx += 1;
+    }
+    assert_eq!(idx, blocks);
+    bm.data = format!("{}{patched}{}", &xml[..start], &xml[end..]).into_bytes();
+
+    let signed = PackageSigner::new(SIGNER_CN).sign(&files, &style, false);
+    let id = parse_package(&signed).unwrap();
+    let sig = id.signature.as_ref().unwrap();
+    assert!(!id.signature_valid());
+    assert_eq!(
+        sig.issue,
+        Some(PackageSignatureIssue::BlockMap(
+            BlockMapError::ExpansionLimit
+        ))
+    );
+}

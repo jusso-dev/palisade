@@ -864,6 +864,9 @@ async fn dual_control_blocks_quick_approve_until_the_second_approval() {
         RecordedApproval {
             actor_id: alice.clone(),
             actor_type: ActorType::User,
+            user_sid: None,
+            user_upn: None,
+            email: None,
             channel: DecidedVia::Console,
             at_unix_secs: h.state.now_secs(),
             comment: None,
@@ -1341,6 +1344,117 @@ async fn inbound_service_approver_without_permission_is_refused() {
 }
 
 #[tokio::test]
+async fn inbound_webhook_enforces_grant_ceiling_and_rejects_break_glass_and_expired_approver() {
+    let h = Harness::new();
+    let admin_id = h.user("admin", "admin@corp.example", "Super Admin");
+    let svc_id = h.user("svc-itsm", "svc@corp.example", "Request Manager");
+
+    // 1. A token with only integration.manage cannot bind a Request Manager or Super Admin
+    //    as service_approver_id (grant ceiling violation).
+    let low_priv = h
+        .state
+        .api_tokens
+        .issue(
+            crate::token::CreateTokenRequest {
+                tenant: palisade_proto::events::TenantId(h.state.root_tenant_id),
+                env: "test".to_owned(),
+                scopes: vec![
+                    "integration.manage".to_owned(),
+                    "integration.view".to_owned(),
+                ],
+                description: "low priv integration admin".to_owned(),
+                created_by: "tester".to_owned(),
+                expires_at: None,
+            },
+            h.state.clock.now(),
+        )
+        .unwrap();
+    let payload = json!({
+        "name": "escalating-hook",
+        "spec": {
+            "kind": "inbound_webhook",
+            "service_approver_id": admin_id,
+            "mapping": serde_json::to_value(mapping()).unwrap(),
+        },
+    })
+    .to_string();
+    let res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/approvals/channels/integrations")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", low_priv.token.expose()),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 2. Break-glass and expired users cannot be bound as service_approver_id even by Super Admin.
+    let bg = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            h.tenant.clone(),
+            "bg-svc".to_owned(),
+            "bg@corp.example".to_owned(),
+            "Break Glass".to_owned(),
+            PASSWORD,
+            true,
+            false,
+        )
+        .unwrap();
+    let s = h.login("admin").await;
+    let (st, body) = h
+        .as_user(
+            &s,
+            "POST",
+            "/api/v1/approvals/channels/integrations",
+            Some(json!({
+                "name": "bg-hook",
+                "spec": {
+                    "kind": "inbound_webhook",
+                    "service_approver_id": bg.id,
+                    "mapping": serde_json::to_value(mapping()).unwrap(),
+                },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // 3. Binding a valid service user succeeds, and expiring that user blocks subsequent callbacks.
+    let (iid, secret) = inbound_integration(&h, &svc_id).await;
+    let mut svc_user = h.state.auth.get_user(&svc_id).unwrap();
+    svc_user.expires_at_secs = Some(h.state.now_secs() - 1);
+    h.state.auth.upsert_hydrated_user(svc_user);
+
+    let req = h.request("default", None);
+    let now = h.state.now_secs();
+    let cb = json!({ "approval": { "request": req.id, "state": "approved" } }).to_string();
+    let (st, _, out) = h
+        .signed(
+            &format!("/api/v1/approvals/channels/inbound/{iid}"),
+            &[
+                (
+                    "x-palisade-signature",
+                    inbound_webhook::sign(secret.as_bytes(), now, cb.as_bytes()),
+                ),
+                ("idempotency-key", "expired-1".to_owned()),
+            ],
+            cb.as_bytes(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(h.status(&req.id).status, RequestStatus::Pending);
+}
+
+#[tokio::test]
 async fn config_api_round_trips_and_validates() {
     let h = Harness::new();
     h.user("admin", "admin@corp.example", "Super Admin");
@@ -1385,4 +1499,443 @@ fn channel_kinds_map_to_decided_via() {
     );
     assert_eq!(LinkAction::Approve.outcome(), ChannelOutcome::Approve);
     assert_eq!(LinkAction::Reject.outcome(), ChannelOutcome::Reject);
+}
+
+#[test]
+fn inbound_verify_rejects_duplicate_timestamps() {
+    let secret = b"inbound-test-secret";
+    let body = br#"{"approval":{"request":"r1","state":"approved"}}"#;
+    let sig = inbound_webhook::sign(secret, T0, body);
+    assert_eq!(
+        inbound_webhook::verify(secret, Some(&sig), body, T0),
+        Ok(T0)
+    );
+
+    let dup_same = format!("t={T0},{sig}");
+    assert_eq!(
+        inbound_webhook::verify(secret, Some(&dup_same), body, T0),
+        Err(SignatureError::Malformed)
+    );
+    let dup_stale_first = format!("t=1,{sig}");
+    assert_eq!(
+        inbound_webhook::verify(secret, Some(&dup_stale_first), body, T0),
+        Err(SignatureError::Malformed)
+    );
+}
+
+#[test]
+fn inbound_registry_enforces_hard_cap_for_completed_and_inflight_keys() {
+    let reg = InboundRegistry::default();
+    let per_cap = inbound_webhook::MAX_IDEMPOTENCY_KEYS_PER_INTEGRATION;
+    let per_cap_secs = i64::try_from(per_cap).unwrap();
+
+    // Seed Integration A with an active idempotency key that must survive B's flood.
+    assert_eq!(
+        reg.claim("int-a", "a-keep", "da", T0),
+        IdempotencyClaim::Fresh
+    );
+    reg.complete("int-a", "a-keep", "da", 200, json!({ "owner": "a" }), T0);
+
+    // Integration B fills its per-integration cap with unexpired completed entries
+    // (b-0 expires soonest).
+    for i in 0..per_cap {
+        let offset = i64::try_from(i).unwrap();
+        let k = format!("b-{i}");
+        assert_eq!(
+            reg.claim("int-b", &k, "d", T0 + offset),
+            IdempotencyClaim::Fresh
+        );
+        reg.complete("int-b", &k, "d", 200, json!({ "n": i }), T0 + offset);
+    }
+    // Existing key still replays even at full per-integration capacity.
+    assert!(matches!(
+        reg.claim("int-b", "b-0", "d", T0 + per_cap_secs),
+        IdempotencyClaim::Replay(_)
+    ));
+
+    // Integration B exceeding its cap evicts its own soonest-to-expire entries,
+    // leaving Integration A's key untouched.
+    for extra in 0..3 {
+        let k = format!("extra-{extra}");
+        assert_eq!(
+            reg.claim("int-b", &k, "d", T0 + per_cap_secs + extra),
+            IdempotencyClaim::Fresh
+        );
+        reg.complete(
+            "int-b",
+            &k,
+            "d",
+            200,
+            json!({ "extra": extra }),
+            T0 + per_cap_secs + extra,
+        );
+    }
+    for evicted in 0..3 {
+        assert_eq!(
+            reg.claim(
+                "int-b",
+                &format!("b-{evicted}"),
+                "d",
+                T0 + per_cap_secs + 10
+            ),
+            IdempotencyClaim::Fresh
+        );
+        reg.release("int-b", &format!("b-{evicted}"));
+    }
+    assert!(matches!(
+        reg.claim("int-b", "extra-2", "d", T0 + per_cap_secs + 10),
+        IdempotencyClaim::Replay(_)
+    ));
+    assert!(
+        matches!(
+            reg.claim("int-a", "a-keep", "da", T0 + per_cap_secs + 10),
+            IdempotencyClaim::Replay(_)
+        ),
+        "Integration B flooding past its cap must not evict Integration A"
+    );
+
+    // If an integration fills its own cap with active in-flight claims, new keys
+    // for that integration are refused, another integration still succeeds, and
+    // abandoned in-flight claims expire after INFLIGHT_TTL_SECS and self-heal.
+    let inflight = InboundRegistry::default();
+    for i in 0..per_cap {
+        assert_eq!(
+            inflight.claim("int-b", &format!("in-{i}"), "d", T0),
+            IdempotencyClaim::Fresh
+        );
+    }
+    assert_eq!(
+        inflight.claim("int-b", "overflow", "d", T0),
+        IdempotencyClaim::InFlight
+    );
+    assert_eq!(
+        inflight.claim("int-a", "a-1", "d", T0),
+        IdempotencyClaim::Fresh
+    );
+    inflight.release("int-b", "in-0");
+    assert_eq!(
+        inflight.claim("int-b", "overflow", "d", T0),
+        IdempotencyClaim::Fresh
+    );
+    let after_ttl = T0 + inbound_webhook::INFLIGHT_TTL_SECS;
+    assert_eq!(
+        inflight.claim("int-b", "in-1", "d", after_ttl),
+        IdempotencyClaim::Fresh
+    );
+    assert_eq!(
+        inflight.claim("int-b", "brand-new", "d", after_ttl),
+        IdempotencyClaim::Fresh
+    );
+
+    // Legacy `null` persisted in-flight rows deserialize cleanly and self-heal as expired,
+    // while existing completed rows deserialize and replay identically.
+    let legacy = InboundRegistry::default();
+    let legacy_key =
+        crate::mgmt::tracked::Key::to_text(&("int-a".to_owned(), "legacy-null".to_owned()));
+    let done_key =
+        crate::mgmt::tracked::Key::to_text(&("int-a".to_owned(), "legacy-done".to_owned()));
+    let done_body = serde_json::to_vec(&inbound_webhook::StoredResponse {
+        status: 200,
+        body: json!({ "ok": true }),
+        body_digest: "d-done".to_owned(),
+        exp: T0 + 3600,
+    })
+    .unwrap();
+    legacy
+        .parts()
+        .into_iter()
+        .find(|p| p.kind == "approval_callback")
+        .unwrap()
+        .objects
+        .replace(vec![
+            (legacy_key, Some(b"null".to_vec())),
+            (done_key, Some(done_body)),
+        ])
+        .unwrap();
+    assert_eq!(
+        legacy.claim("int-a", "legacy-null", "d", T0),
+        IdempotencyClaim::Fresh
+    );
+    assert!(matches!(
+        legacy.claim("int-a", "legacy-done", "d-done", T0),
+        IdempotencyClaim::Replay(r) if r.status == 200
+    ));
+}
+
+#[tokio::test]
+async fn chat_callback_canonicalizes_hmac_and_caps_body_and_pending() {
+    let secret = b"chat-secret";
+    let body = br#"{"type":"link_start","chat_user_id":"U1"}"#;
+    let sig = chat_cards::sign_callback(secret, T0, body);
+    let bare = sig.trim_start_matches("v1=");
+    let upper = bare.to_ascii_uppercase();
+
+    // All accepted formats canonicalize to the same lowercase hex digest.
+    let c1 = chat_cards::verify_callback(secret, T0, body, &sig, T0).unwrap();
+    let c2 = chat_cards::verify_callback(secret, T0, body, &format!("sha256={upper}"), T0).unwrap();
+    let c3 = chat_cards::verify_callback(secret, T0, body, &upper, T0).unwrap();
+    assert_eq!(c1, bare);
+    assert_eq!(c1, c2);
+    assert_eq!(c1, c3);
+
+    // Replay cache rejects prefix and case variations of the same verified HMAC.
+    let reg = chat_cards::ChatRegistry::default();
+    assert!(reg.accept_once("i1", &sig, T0).is_ok());
+    assert_eq!(
+        reg.accept_once("i1", &format!("sha256={bare}"), T0 + 1),
+        Err(chat_cards::CallbackError::Replay)
+    );
+    assert_eq!(
+        reg.accept_once("i1", &format!("v1={upper}"), T0 + 1),
+        Err(chat_cards::CallbackError::Replay)
+    );
+    assert_eq!(
+        reg.accept_once("i1", &upper, T0 + 1),
+        Err(chat_cards::CallbackError::Replay)
+    );
+
+    // Pending link map is capped per integration and deduplicates repeat users.
+    for i in 0..chat_cards::MAX_PENDING_LINKS_PER_INTEGRATION {
+        reg.start_link("i1", &format!("user-{i}"), T0).unwrap();
+    }
+    assert!(
+        reg.start_link("i1", "user-overflow", T0).is_err(),
+        "pending links must be capped per integration"
+    );
+    // Re-requesting a code for an existing user replaces their slot and succeeds.
+    assert!(reg.start_link("i1", "user-0", T0).is_ok());
+
+    // HTTP chat callback rejects oversized body (413) and altered-prefix/case replay (401).
+    let state = MgmtState::for_tests();
+    let app = crate::mgmt::routes::router(state.clone());
+    let tenant = state.root_tenant_id.to_string();
+    let now = state.now_secs();
+    let (integration, sec) = state
+        .approval_channels
+        .create_integration(
+            &tenant,
+            "chat-int-1".to_owned(),
+            IntegrationInput {
+                name: "Team Chat".to_owned(),
+                spec: IntegrationSpec::TeamChat {
+                    card_format: CardFormat::CardV1,
+                    notification_only: false,
+                },
+            },
+            now,
+        )
+        .unwrap();
+    let big = vec![b'x'; chat_cards::MAX_CALLBACK_BODY_LEN + 1];
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/approvals/channels/chat/{}/callback",
+                integration.id
+            ))
+            .body(Body::from(big))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let cb_body = br#"{"type":"link_start","chat_user_id":"U-replay"}"#;
+    let v1_sig = chat_cards::sign_callback(sec.as_bytes(), now, cb_body);
+    let sha_upper_sig = format!(
+        "sha256={}",
+        v1_sig.trim_start_matches("v1=").to_ascii_uppercase()
+    );
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/approvals/channels/chat/{}/callback",
+                integration.id
+            ))
+            .header(routes::TIMESTAMP_HEADER, now.to_string())
+            .header(inbound_webhook::SIGNATURE_HEADER, &v1_sig)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(cb_body.as_slice()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/approvals/channels/chat/{}/callback",
+                integration.id
+            ))
+            .header(routes::TIMESTAMP_HEADER, now.to_string())
+            .header(inbound_webhook::SIGNATURE_HEADER, &sha_upper_sig)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(cb_body.as_slice()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn push_subscription_blocks_ssrf_and_isolates_tenants() {
+    for bad in [
+        "https://127.0.0.1/push",
+        "https://[::1]/push",
+        "https://localhost/push",
+        "https://localhost./push",
+        "https://sub.localhost/push",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[fe80::1]/push",
+        "https://[fd00:ec2::254]/latest/meta-data",
+        "https://metadata.google.internal/computeMetadata",
+        "https://metadata.goog/computeMetadata",
+        "https://10.0.0.1/push",
+        "https://192.168.1.5/push",
+        "https://172.16.0.5/push",
+        "https://[::ffff:127.0.0.1]/push",
+        "https://2130706433/push",
+        "https://push.example/x\r\nHost: evil",
+        "https://push.example\\@127.0.0.1/x",
+        "https://push.example/x#frag",
+    ] {
+        assert!(
+            sub_input(bad).validate().is_err(),
+            "expected SSRF/control-char rejection for {bad:?}"
+        );
+    }
+
+    // Same user_id + endpoint across two tenants must get distinct IDs and never overwrite.
+    let reg = PushRegistry::default();
+    let ep = "https://push.example/sub/shared-device";
+    let sub_a = reg
+        .subscribe("tenant-a", "alice", sub_input(ep), T0)
+        .unwrap();
+    let sub_b = reg
+        .subscribe("tenant-b", "alice", sub_input(ep), T0 + 1)
+        .unwrap();
+    assert_ne!(sub_a.id, sub_b.id);
+    assert_eq!(reg.list("tenant-a", "alice").len(), 1);
+    assert_eq!(reg.list("tenant-b", "alice").len(), 1);
+    assert_eq!(reg.list("tenant-a", "alice")[0].id, sub_a.id);
+    assert_eq!(reg.list("tenant-b", "alice")[0].id, sub_b.id);
+}
+
+#[tokio::test]
+async fn inbound_webhook_replay_with_fresh_idempotency_key_rejected_without_eviction() {
+    // Unit-level InboundRegistry signed replay protection.
+    let reg = InboundRegistry::default();
+    assert_eq!(
+        reg.claim_signed("int-1", T0, "k1", "digest-a", T0),
+        IdempotencyClaim::Fresh
+    );
+    reg.complete("int-1", "k1", "digest-a", 200, json!({"ok": true}), T0);
+    // Retrying with the SAME key replays cleanly.
+    assert!(matches!(
+        reg.claim_signed("int-1", T0, "k1", "digest-a", T0 + 1),
+        IdempotencyClaim::Replay(r) if r.status == 200
+    ));
+    // Replaying the same signed (ts, digest) with fresh keys is rejected and never evicts k1.
+    for i in 0..(inbound_webhook::MAX_IDEMPOTENCY_KEYS_PER_INTEGRATION + 10) {
+        assert_eq!(
+            reg.claim_signed("int-1", T0, &format!("attacker-{i}"), "digest-a", T0 + 2),
+            IdempotencyClaim::SignatureReplay
+        );
+    }
+    assert!(matches!(
+        reg.claim_signed("int-1", T0, "k1", "digest-a", T0 + 3),
+        IdempotencyClaim::Replay(r) if r.status == 200
+    ));
+
+    // Transient 5xx release clears the replay entry so the caller can retry.
+    assert_eq!(
+        reg.claim_signed("int-1", T0 + 10, "k-retry", "digest-b", T0 + 10),
+        IdempotencyClaim::Fresh
+    );
+    reg.release_signed("int-1", T0 + 10, "k-retry", "digest-b");
+    assert_eq!(
+        reg.claim_signed("int-1", T0 + 10, "k-retry", "digest-b", T0 + 11),
+        IdempotencyClaim::Fresh
+    );
+
+    // HTTP-level check: replaying a captured signed request with a fresh Idempotency-Key returns 401.
+    let state = MgmtState::for_tests();
+    let app = crate::mgmt::routes::router(state.clone());
+    let tenant = state.root_tenant_id.to_string();
+    let now = state.now_secs();
+    let (integration, sec) = state
+        .approval_channels
+        .create_integration(
+            &tenant,
+            "inb-replay-1".to_owned(),
+            IntegrationInput {
+                name: "Inbound Replay Test".to_owned(),
+                spec: IntegrationSpec::InboundWebhook {
+                    service_approver_id: "svc-approver".to_owned(),
+                    mapping: mapping(),
+                },
+            },
+            now,
+        )
+        .unwrap();
+    let payload = br#"{"approval":{"request":"req-1","state":"requested"}}"#;
+    let sig = inbound_webhook::sign(sec.as_bytes(), now, payload);
+
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/approvals/channels/inbound/{}",
+                integration.id
+            ))
+            .header(inbound_webhook::SIGNATURE_HEADER, &sig)
+            .header(inbound_webhook::IDEMPOTENCY_HEADER, "idem-first")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.as_slice()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+
+    // Same Idempotency-Key replays cached 202.
+    let r_same = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/approvals/channels/inbound/{}",
+                integration.id
+            ))
+            .header(inbound_webhook::SIGNATURE_HEADER, &sig)
+            .header(inbound_webhook::IDEMPOTENCY_HEADER, "idem-first")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.as_slice()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_same.status(), StatusCode::ACCEPTED);
+    assert_eq!(r_same.headers().get("idempotent-replayed").unwrap(), "true");
+
+    // Replaying exact signed request with fresh Idempotency-Key returns 401 Unauthorized.
+    let r_replay = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/approvals/channels/inbound/{}",
+                integration.id
+            ))
+            .header(inbound_webhook::SIGNATURE_HEADER, &sig)
+            .header(inbound_webhook::IDEMPOTENCY_HEADER, "idem-attacker-fresh")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.as_slice()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_replay.status(), StatusCode::UNAUTHORIZED);
 }

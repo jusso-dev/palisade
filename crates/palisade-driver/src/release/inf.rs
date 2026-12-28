@@ -234,11 +234,11 @@ impl MinifilterInfConfig<'_> {
     ///
     /// Returns [`InfError`] if an identifier, altitude, or architecture list is invalid.
     pub fn validate(&self) -> Result<(), InfError> {
-        validate_safe_text(self.service_name)?;
-        validate_safe_text(self.binary_name)?;
-        validate_safe_text(self.catalog_file)?;
-        validate_safe_text(self.provider)?;
-        validate_safe_text(self.default_instance)?;
+        validate_filename_or_service_name(self.service_name)?;
+        validate_filename_or_service_name(self.binary_name)?;
+        validate_filename_or_service_name(self.catalog_file)?;
+        validate_display_string(self.provider)?;
+        validate_display_string(self.default_instance)?;
         validate_altitude(self.altitude)?;
         validate_arches(self.architectures)?;
         Ok(())
@@ -409,6 +409,20 @@ impl Default for ElamInfConfig<'static> {
 }
 
 impl ElamInfConfig<'_> {
+    /// Validates every field before rendering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InfError`] if an identifier or architecture list is invalid.
+    pub fn validate(&self) -> Result<(), InfError> {
+        validate_filename_or_service_name(self.service_name)?;
+        validate_filename_or_service_name(self.binary_name)?;
+        validate_filename_or_service_name(self.catalog_file)?;
+        validate_display_string(self.provider)?;
+        validate_arches(self.architectures)?;
+        Ok(())
+    }
+
     /// Renders a deterministic INF for the optional ELAM component.
     ///
     /// ELAM drivers always use `StartType = 0` (`SERVICE_BOOT_START`) and
@@ -418,11 +432,7 @@ impl ElamInfConfig<'_> {
     ///
     /// Returns [`InfError`] on invalid configuration or write failure.
     pub fn render(&self, out: &mut impl fmt::Write) -> Result<(), InfError> {
-        validate_safe_text(self.service_name)?;
-        validate_safe_text(self.binary_name)?;
-        validate_safe_text(self.catalog_file)?;
-        validate_safe_text(self.provider)?;
-        validate_arches(self.architectures)?;
+        self.validate()?;
 
         let (year, month, day) = unix_secs_to_ymd(self.source_date_epoch);
         writeln!(
@@ -650,6 +660,17 @@ impl SbomManifest<'_> {
     ///
     /// Returns [`fmt::Error`] if writing to `out` fails.
     pub fn render(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        if !is_valid_sbom_field(self.product)
+            || !is_valid_sbom_field(self.wdk_version)
+            || !is_valid_sbom_field(self.rust_toolchain)
+            || self
+                .artifacts
+                .iter()
+                .any(|item| !is_valid_sbom_field(item.path))
+        {
+            return Err(fmt::Error);
+        }
+
         writeln!(out, "format=palisade-driver-sbom-v1")?;
         writeln!(out, "product={}", self.product)?;
         writeln!(out, "version={}", self.version)?;
@@ -731,6 +752,11 @@ pub enum ReproducibilityIssue<'a> {
         /// Artefact path.
         path: &'a str,
     },
+    /// Artefact path appeared more than once within the same build artefact list.
+    DuplicatePath {
+        /// Duplicated artefact path.
+        path: &'a str,
+    },
 }
 
 /// Result of diffing two independent builds for bit-for-bit reproducibility.
@@ -780,26 +806,46 @@ pub fn diff_builds<'a>(
         total_issues: 0,
     };
 
-    for a in first {
-        match second.iter().find(|b| b.path == a.path) {
-            None => diff.push(ReproducibilityIssue::MissingInSecond { path: a.path }),
-            Some(b) => {
-                if a.arch != b.arch || a.kind != b.kind {
-                    diff.push(ReproducibilityIssue::MetadataMismatch { path: a.path });
-                } else if a.size_bytes != b.size_bytes {
-                    diff.push(ReproducibilityIssue::SizeMismatch {
-                        path: a.path,
-                        first_size: a.size_bytes,
-                        second_size: b.size_bytes,
-                    });
-                } else if a.sha256 != b.sha256 {
-                    diff.push(ReproducibilityIssue::HashMismatch { path: a.path });
-                }
+    for (i, a) in first.iter().enumerate() {
+        let prior_count = first
+            .get(..i)
+            .map_or(0, |prev| prev.iter().filter(|p| p.path == a.path).count());
+        if prior_count > 0 {
+            if prior_count == 1 {
+                diff.push(ReproducibilityIssue::DuplicatePath { path: a.path });
             }
+            continue;
+        }
+        let mut matched_any = false;
+        for b in second.iter().filter(|b| b.path == a.path) {
+            matched_any = true;
+            if a.arch != b.arch || a.kind != b.kind {
+                diff.push(ReproducibilityIssue::MetadataMismatch { path: a.path });
+            } else if a.size_bytes != b.size_bytes {
+                diff.push(ReproducibilityIssue::SizeMismatch {
+                    path: a.path,
+                    first_size: a.size_bytes,
+                    second_size: b.size_bytes,
+                });
+            } else if a.sha256 != b.sha256 {
+                diff.push(ReproducibilityIssue::HashMismatch { path: a.path });
+            }
+        }
+        if !matched_any {
+            diff.push(ReproducibilityIssue::MissingInSecond { path: a.path });
         }
     }
 
-    for b in second {
+    for (j, b) in second.iter().enumerate() {
+        let prior_count = second
+            .get(..j)
+            .map_or(0, |prev| prev.iter().filter(|p| p.path == b.path).count());
+        if prior_count > 0 {
+            if prior_count == 1 {
+                diff.push(ReproducibilityIssue::DuplicatePath { path: b.path });
+            }
+            continue;
+        }
         if !first.iter().any(|a| a.path == b.path) {
             diff.push(ReproducibilityIssue::UnexpectedInSecond { path: b.path });
         }
@@ -808,14 +854,39 @@ pub fn diff_builds<'a>(
     diff
 }
 
-fn validate_safe_text(s: &str) -> Result<(), InfError> {
+fn validate_filename_or_service_name(s: &str) -> Result<(), InfError> {
     if s.is_empty()
-        || s.bytes()
-            .any(|b| b < 0x20 || b == b'"' || b == b'\r' || b == b'\n' || b == b';')
+        || s.starts_with('.')
+        || s.starts_with('-')
+        || s.contains("..")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
     {
         return Err(InfError::InvalidIdentifier);
     }
     Ok(())
+}
+
+fn validate_display_string(s: &str) -> Result<(), InfError> {
+    if s.is_empty()
+        || s.contains("..")
+        || s.bytes().any(|b| {
+            b < 0x20
+                || b == 0x7F
+                || matches!(
+                    b,
+                    b'"' | b';' | b'[' | b']' | b',' | b'=' | b'%' | b'\\' | b'/'
+                )
+        })
+    {
+        return Err(InfError::InvalidIdentifier);
+    }
+    Ok(())
+}
+
+fn is_valid_sbom_field(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7F)
 }
 
 fn validate_altitude(altitude: &str) -> Result<(), InfError> {

@@ -101,10 +101,61 @@ fn unapproved_usb_stick_is_read_only_and_exe_write_is_denied() {
         &policies,
         &StorageSettings::default(),
         &rules,
-        &req(device, AccessKind::Read),
+        &req(device.clone(), AccessKind::Read),
     );
     assert!(volume.is_read_only());
     assert!(volume.needs_per_file, "the extension block is path-scoped");
+
+    // Static volume-wide policy does not require per-file checks.
+    let static_deny = policy("static-deny", StorageAction::Deny, StorageAccess::Read);
+    let vol_static = evaluate_volume(
+        &[static_deny],
+        &StorageSettings::default(),
+        &rules,
+        &req(device.clone(), AccessKind::Read),
+    );
+    assert!(!vol_static.needs_per_file);
+
+    // Expiring, scheduled, and user-scoped volume policies MUST set `needs_per_file`.
+    let mut expiring = policy("expiring", StorageAction::Permit, StorageAccess::Write);
+    expiring.expires_at = Some(Timestamp(NOW.0 + 300));
+    assert!(
+        evaluate_volume(
+            &[expiring],
+            &StorageSettings::default(),
+            &rules,
+            &req(device.clone(), AccessKind::Read),
+        )
+        .needs_per_file
+    );
+
+    let mut scheduled = policy("scheduled", StorageAction::Permit, StorageAccess::Write);
+    scheduled.schedule = Some(StorageSchedule {
+        days: vec![Weekday::Mon],
+        start_minute: 9 * 60,
+        end_minute: 17 * 60,
+    });
+    assert!(
+        evaluate_volume(
+            &[scheduled],
+            &StorageSettings::default(),
+            &rules,
+            &req(device.clone(), AccessKind::Read),
+        )
+        .needs_per_file
+    );
+
+    let mut user_scoped = policy("user-deny", StorageAction::Deny, StorageAccess::Read);
+    user_scoped.users = vec!["S-1-5-21-1-2-3-1001".to_owned()];
+    assert!(
+        evaluate_volume(
+            &[user_scoped],
+            &StorageSettings::default(),
+            &rules,
+            &req(device, AccessKind::Read),
+        )
+        .needs_per_file
+    );
 }
 
 #[test]
@@ -180,6 +231,112 @@ fn model_exception_list_falls_back_to_unapproved() {
     );
     assert_eq!(rules.resolve(&stick("test-42")).0, DeviceState::Unapproved);
     assert_eq!(rules.resolve(&stick("prod-42")).0, DeviceState::Approved);
+    // Whitespace-padded USB serials must not bypass `except_serials`.
+    assert_eq!(
+        rules.resolve(&stick(" x1 ")),
+        (DeviceState::Unapproved, StateSource::Model)
+    );
+    assert_eq!(
+        rules.resolve(&stick("\tTEST-42 ")).0,
+        DeviceState::Unapproved
+    );
+    // All-whitespace serial does not match exceptions and stays covered by the model rule.
+    assert_eq!(rules.resolve(&stick("   ")).0, DeviceState::Approved);
+}
+
+#[test]
+fn first_match_audit_policies_cannot_shadow_enforced_denies() {
+    let settings = StorageSettings {
+        precedence: StoragePrecedence::FirstMatch,
+        ..StorageSettings::default()
+    };
+    let approved_rules = DeviceRules {
+        serials: vec![SerialRule {
+            serial: "AA11".to_owned(),
+            vendor_id: None,
+            product_id: None,
+            state: DeviceState::Approved,
+        }],
+        ..DeviceRules::default()
+    };
+    let mut audit_permit = policy("audit-permit", StorageAction::Permit, StorageAccess::Write);
+    audit_permit.priority = 1;
+    audit_permit.mode = StoragePolicyMode::Audit;
+    let mut audit_deny = policy("audit-deny", StorageAction::Deny, StorageAccess::Write);
+    audit_deny.priority = 2;
+    audit_deny.mode = StoragePolicyMode::Audit;
+    let mut enforce_deny = policy("enforce-deny", StorageAction::Deny, StorageAccess::Write);
+    enforce_deny.priority = 10;
+    let mut enforce_permit = policy(
+        "enforce-permit",
+        StorageAction::Permit,
+        StorageAccess::Write,
+    );
+    enforce_permit.priority = 5;
+
+    let r_usb = req(stick("AA11"), AccessKind::Write);
+    let mut r_unc = req(DeviceIdentity::default(), AccessKind::Write);
+    r_unc.interface = StorageInterface::Unc;
+    let mut unc_audit_permit = audit_permit.clone();
+    unc_audit_permit.interfaces = vec![StorageInterface::Unc];
+    let mut unc_enforce_deny = enforce_deny.clone();
+    unc_enforce_deny.interfaces = vec![StorageInterface::Unc];
+
+    // Audit Permit ahead of Enforce Deny must NOT bypass Enforce Deny (USB and UNC).
+    let d = evaluate_storage(
+        &[audit_permit.clone(), enforce_deny.clone()],
+        &settings,
+        &approved_rules,
+        &r_usb,
+    );
+    assert_eq!(d.verdict, StorageVerdict::Deny);
+    assert_eq!(d.reason, StorageReason::Policy("enforce-deny".to_owned()));
+    let d_unc = evaluate_storage(
+        &[unc_audit_permit, unc_enforce_deny],
+        &settings,
+        &DeviceRules::default(),
+        &r_unc,
+    );
+    assert_eq!(d_unc.verdict, StorageVerdict::Deny);
+    assert_eq!(
+        d_unc.reason,
+        StorageReason::Policy("enforce-deny".to_owned())
+    );
+
+    // Audit Deny ahead of Enforce Deny must NOT downgrade Enforce Deny to Audit.
+    let d = evaluate_storage(
+        &[audit_deny.clone(), enforce_deny],
+        &settings,
+        &approved_rules,
+        &r_usb,
+    );
+    assert_eq!(d.verdict, StorageVerdict::Deny);
+    assert_eq!(d.reason, StorageReason::Policy("enforce-deny".to_owned()));
+
+    // When no Enforce policy matched, Audit Deny wins over higher-priority Audit Permit.
+    let d = evaluate_storage(
+        &[audit_permit.clone(), audit_deny.clone()],
+        &settings,
+        &approved_rules,
+        &r_usb,
+    );
+    assert_eq!(d.verdict, StorageVerdict::Audit);
+    assert_eq!(d.reason, StorageReason::Policy("audit-deny".to_owned()));
+
+    // An Enforce Permit ahead of no Enforce Deny decides over Audit Deny.
+    let d = evaluate_storage(
+        &[audit_deny, enforce_permit],
+        &settings,
+        &approved_rules,
+        &r_usb,
+    );
+    assert_eq!(d.verdict, StorageVerdict::Allow);
+    assert_eq!(d.reason, StorageReason::Policy("enforce-permit".to_owned()));
+
+    // Only Audit Permit matching an approved device falls back to Allow.
+    let d = evaluate_storage(&[audit_permit], &settings, &approved_rules, &r_usb);
+    assert_eq!(d.verdict, StorageVerdict::Allow);
+    assert_eq!(d.reason, StorageReason::Policy("audit-permit".to_owned()));
 }
 
 #[test]
@@ -767,11 +924,62 @@ fn approvals_reject_bad_requests_and_widening() {
 }
 
 #[test]
-fn grant_serial_with_star_does_not_become_a_wildcard() {
-    let p = grant_policy(&request_for("A*"), &approve(NOW)).unwrap();
-    let mut r = req(stick("ABCDEF"), AccessKind::Write);
-    r.now = Timestamp(NOW.0 + 1);
-    assert!(!eval(&[p], &DeviceRules::default(), &r).allowed());
+fn grant_serial_rejects_wildcards_and_controls_and_matches_literally() {
+    for bad in [
+        "A*",
+        "????????",
+        "SN?1",
+        "SN\x001",
+        "SN\n1",
+        "SN\u{202e}1",
+        &"X".repeat(model::MAX_STORAGE_TEXT + 1),
+    ] {
+        assert_eq!(
+            request_for(bad).validate(),
+            Err(ApprovalError::BadSerial),
+            "{bad:?}"
+        );
+        assert_eq!(
+            grant_policy(&request_for(bad), &approve(NOW)),
+            Err(ApprovalError::BadSerial),
+            "{bad:?}"
+        );
+    }
+
+    // Valid serials are trimmed and flagged `exact_serial: true` on the grant.
+    let grant = grant_policy(&request_for(" AA11 "), &approve(NOW)).unwrap();
+    let DeviceScope::Selected(patterns) = &grant.devices else {
+        panic!("expected selected device scope");
+    };
+    assert!(patterns[0].exact_serial);
+    assert_eq!(patterns[0].serial.as_deref(), Some("AA11"));
+    let json = serde_json::to_value(&grant).unwrap();
+    assert_eq!(json["devices"]["selected"][0]["exact_serial"], true);
+    let round_trip: StoragePolicy = serde_json::from_value(json).unwrap();
+    assert_eq!(round_trip, grant);
+
+    // Defense in depth: even a hand-crafted `exact_serial: true` pattern with `*` or `?`
+    // matches only the literal trimmed serial, never arbitrary other devices.
+    let literal_q = DevicePattern {
+        vendor_id: Some(VID),
+        product_id: Some(PID),
+        serial: Some("????????".to_owned()),
+        exact_serial: true,
+        ..DevicePattern::default()
+    };
+    assert!(literal_q.matches(&stick("????????")));
+    assert!(literal_q.matches(&stick(" ???????? ")));
+    assert!(!literal_q.matches(&stick("12345678")));
+    assert!(!literal_q.matches(&stick("   ")));
+
+    let literal_star = DevicePattern {
+        serial: Some("A*".to_owned()),
+        exact_serial: true,
+        ..DevicePattern::default()
+    };
+    assert!(literal_star.matches(&stick("a*")));
+    assert!(!literal_star.matches(&stick("ABCDEF")));
+    assert!(!literal_star.matches(&DeviceIdentity::default()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,6 +1216,10 @@ fn approval_error_messages() {
         (
             ApprovalError::NoSerial,
             "the device reports no serial number",
+        ),
+        (
+            ApprovalError::BadSerial,
+            "the device serial is too long or contains disallowed characters",
         ),
         (
             ApprovalError::BadText("approver"),

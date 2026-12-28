@@ -693,21 +693,7 @@ fn run_remote(args: &TestArgs) -> Result<(), String> {
         .map_err(|e| format!("cannot encode request: {e}"))?;
 
     let token = match &args.token_file {
-        Some(path) => {
-            let mut buf = Zeroizing::new(String::new());
-            File::open(path)
-                .and_then(|file| {
-                    file.take((MAX_TOKEN_LEN + 3) as u64)
-                        .read_to_string(&mut buf)
-                })
-                .map_err(|e| format!("cannot read token file: {e}"))?;
-            if buf.len() > MAX_TOKEN_LEN + 2 {
-                return Err("invalid token file".to_owned());
-            }
-            let trimmed = buf.trim_end_matches(['\r', '\n']);
-            ParsedToken::parse(trimmed).map_err(|e| e.to_string())?;
-            Some(Zeroizing::new(trimmed.to_owned()))
-        }
+        Some(path) => Some(read_token_file(path)?),
         None => None,
     };
 
@@ -741,9 +727,7 @@ fn run_remote(args: &TestArgs) -> Result<(), String> {
         }
     }
     let output = if let Some(ref tok) = token {
-        let tmp = std::env::temp_dir().join(format!("pal-policy-test-{}.json", std::process::id()));
-        std::fs::write(&tmp, &payload)
-            .map_err(|e| format!("cannot write temporary request body: {e}"))?;
+        let tmp = create_private_temp_payload(&payload)?;
         let _cleanup = TempCleanup(tmp.clone());
         let mut data_arg = std::ffi::OsString::from("@");
         data_arg.push(&tmp);
@@ -803,14 +787,12 @@ fn run_remote(args: &TestArgs) -> Result<(), String> {
     };
 
     if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = if !detail.trim().is_empty() {
-            detail.trim().to_owned()
-        } else {
-            stderr.trim().to_owned()
-        };
-        return Err(format!("server request failed ({}): {msg}", output.status));
+        return Err(format_remote_error(
+            output.status,
+            &output.stdout,
+            &output.stderr,
+            token.as_deref().map(String::as_str),
+        ));
     }
 
     let data: Value = serde_json::from_slice(&output.stdout)
@@ -821,6 +803,46 @@ fn run_remote(args: &TestArgs) -> Result<(), String> {
         return Err("server response contained a credential".to_owned());
     }
     print_report(&data, args.json)
+}
+
+/// Creates a unique, owner-only temporary file (`O_CREAT | O_EXCL`, `0o600` on
+/// Unix) for passing the JSON request body to `curl`, avoiding predictable
+/// `/tmp` symlink races and world-readable request payloads.
+fn create_private_temp_payload(payload: &[u8]) -> Result<PathBuf, String> {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    use std::fmt::Write as _;
+
+    let rng = SystemRandom::new();
+    let dir = std::env::temp_dir();
+    for _ in 0..16 {
+        let mut raw = [0u8; 16];
+        rng.fill(&mut raw)
+            .map_err(|_| "cannot generate random temporary file name".to_owned())?;
+        let mut hex = String::with_capacity(32);
+        for b in raw {
+            let _ = write!(hex, "{b:02x}");
+        }
+        let path = dir.join(format!("pal-policy-test-{hex}.json"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(payload) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("cannot write temporary request body: {e}"));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create temporary request body: {e}")),
+        }
+    }
+    Err("cannot allocate unique temporary request body file".to_owned())
 }
 
 fn print_report(data: &Value, json_output: bool) -> Result<(), String> {
@@ -927,4 +949,140 @@ fn join_str_array(v: &Value) -> String {
                 .join(", ")
         })
         .unwrap_or_default()
+}
+
+/// Reads and validates a bearer token from a regular, owner-only file
+/// (matching `inbox::read_token` checks on the open handle).
+fn read_token_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            // On Windows, opening a directory fails with ERROR_ACCESS_DENIED
+            // rather than returning a handle whose metadata reports !is_file().
+            if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+                return Err("token file is not a regular file".to_owned());
+            }
+            return Err(format!("cannot read token file: {e}"));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect token file: {e}"))?;
+    if !meta.is_file() {
+        return Err("token file is not a regular file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "token file {} has mode {mode:04o}, which lets the group or others read it; restrict it to the owner (chmod 600)",
+                path.display()
+            ));
+        }
+    }
+    let mut buf = Zeroizing::new(String::new());
+    file.take((MAX_TOKEN_LEN + 3) as u64)
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("cannot read token file: {e}"))?;
+    if buf.len() > MAX_TOKEN_LEN + 2 {
+        return Err("invalid token file".to_owned());
+    }
+    while buf.ends_with(['\r', '\n']) {
+        buf.pop();
+    }
+    ParsedToken::parse(buf.as_str()).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// Formats a non-2xx remote response error, redacting any reflected bearer
+/// token and escaping terminal control sequences.
+fn format_remote_error(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+    token: Option<&str>,
+) -> String {
+    if let Some(tok) = token
+        && !tok.is_empty()
+    {
+        let needle = tok.as_bytes();
+        let leaked = stdout.windows(needle.len()).any(|w| w == needle)
+            || stderr.windows(needle.len()).any(|w| w == needle);
+        if leaked {
+            return format!(
+                "server request failed ({status}): server response contained a credential"
+            );
+        }
+    }
+    let detail = String::from_utf8_lossy(stdout);
+    let err_text = String::from_utf8_lossy(stderr);
+    let raw = if !detail.trim().is_empty() {
+        detail.trim()
+    } else {
+        err_text.trim()
+    };
+    let escaped = crate::output::escape(raw);
+    format!("server request failed ({status}): {escaped}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_proto::secrets::token::GeneratedToken;
+
+    #[test]
+    fn token_file_enforces_regular_file_and_owner_only_permissions() {
+        let dir = std::env::temp_dir().join(format!("pal-policy-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Directory is rejected as non-regular.
+        let err = read_token_file(&dir).unwrap_err();
+        assert!(err.contains("regular file"), "{err}");
+
+        let tok_path = dir.join("admin.token");
+        let generated = GeneratedToken::generate("dev").unwrap();
+        let secret = generated.into_secret();
+        std::fs::write(&tok_path, format!("{}\n", secret.as_str())).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = read_token_file(&tok_path).unwrap_err();
+            assert!(err.contains("chmod 600"), "{err}");
+            assert!(!err.contains(secret.as_str()));
+
+            std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let loaded = read_token_file(&tok_path).unwrap();
+        assert_eq!(loaded.as_str(), secret.as_str());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_error_redacts_reflected_token_and_escapes_control_sequences() {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(22 << 8)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(22)
+        };
+        let generated = GeneratedToken::generate("dev").unwrap();
+        let secret = generated.into_secret();
+        let reflected = format!("unauthorized: bad token {}", secret.as_str());
+        let msg = format_remote_error(status, reflected.as_bytes(), b"", Some(secret.as_str()));
+        assert!(!msg.contains(secret.as_str()), "{msg}");
+        assert!(msg.contains("contained a credential"), "{msg}");
+
+        let ansi = b"bad request \x1b[31mred\x1b[0m";
+        let escaped = format_remote_error(status, ansi, b"", Some(secret.as_str()));
+        assert!(!escaped.contains('\x1b'), "{escaped}");
+    }
 }

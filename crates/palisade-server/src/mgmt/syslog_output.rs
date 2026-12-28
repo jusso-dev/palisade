@@ -22,6 +22,7 @@ use serde_json::json;
 
 use super::MgmtState;
 use super::audit::{AuditCategory, AuditOutcome, AuditSeverity};
+use super::auth::Principal;
 use super::routes::{RouteAccess, audit_action_required, authorize_request, problem_resp};
 
 const fn perm(p: &'static str) -> RouteAccess {
@@ -47,8 +48,14 @@ fn not_configured() -> Response {
     )
 }
 
+fn has_instance_syslog_access(state: &MgmtState, principal: &Principal, perm: &str) -> bool {
+    principal.permissions.contains(perm)
+        && (principal.is_instance_operator
+            || principal.home_tenant == state.root_tenant_id.to_string())
+}
+
 async fn list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authorize_request(
+    let principal = match authorize_request(
         &state,
         &headers,
         &Method::GET,
@@ -57,12 +64,23 @@ async fn list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
     )
     .await
     {
-        return *r;
-    }
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let is_instance_viewer =
+        has_instance_syslog_access(&state, &principal, "instance.settings_view");
     let items = state
         .syslog_output
         .get()
-        .map(|f| f.status())
+        .map(|f| {
+            if is_instance_viewer {
+                f.status()
+            } else if let Ok(tid) = principal.acting_tenant.parse() {
+                f.status_for_tenant(TenantId(tid))
+            } else {
+                Vec::new()
+            }
+        })
         .unwrap_or_default();
     (
         StatusCode::OK,
@@ -91,15 +109,28 @@ async fn test(
     let Some(fwd) = state.syslog_output.get().cloned() else {
         return not_configured();
     };
-    if !fwd.has(&id) {
-        return not_configured();
-    }
-    let tenant = principal
-        .acting_tenant
-        .parse()
-        .map_or(TenantId(state.root_tenant_id), TenantId);
-    let Some(result) = fwd.test_send(&id, tenant).await else {
-        return not_configured();
+    let is_instance_manager =
+        has_instance_syslog_access(&state, &principal, "instance.settings_manage");
+    let result = if is_instance_manager {
+        if !fwd.has(&id) {
+            return not_configured();
+        }
+        let tenant = principal
+            .acting_tenant
+            .parse()
+            .map_or(TenantId(state.root_tenant_id), TenantId);
+        let Some(result) = fwd.test_send(&id, tenant).await else {
+            return not_configured();
+        };
+        result
+    } else {
+        let Ok(tid) = principal.acting_tenant.parse() else {
+            return not_configured();
+        };
+        let Some(result) = fwd.test_send_for_tenant(&id, TenantId(tid)).await else {
+            return not_configured();
+        };
+        result
     };
     let outcome = if result.ok {
         AuditOutcome::Success

@@ -168,7 +168,7 @@ impl Alert {
         let since = self.last_reminder_secs.unwrap_or(self.first_seen_secs);
         self.status == AlertStatus::Open
             && self.severity >= Severity::High
-            && now_secs - since >= interval_secs
+            && now_secs.saturating_sub(since) >= interval_secs
     }
 
     pub(super) fn has_retry_due(&self, now_secs: i64) -> bool {
@@ -317,8 +317,8 @@ fn rfc3339(secs: i64) -> String {
 }
 
 fn context_query(d: &Detection) -> String {
-    let from = rfc3339(d.event_secs - CONTEXT_SECS);
-    let to = rfc3339(d.event_secs + CONTEXT_SECS);
+    let from = rfc3339(d.event_secs.saturating_sub(CONTEXT_SECS));
+    let to = rfc3339(d.event_secs.saturating_add(CONTEXT_SECS));
     match &d.host_id {
         Some(h) => format!(
             "time >= \"{from}\" AND time <= \"{to}\" AND host.id = {}",
@@ -410,13 +410,14 @@ impl AlertBook {
     /// Records a detection: adds an occurrence to the matching active alert
     /// or creates a new one.
     pub fn record(&mut self, d: &Detection, quiet_secs: u64, now_secs: i64) -> RecordOutcome {
-        let quiet = i64::try_from(quiet_secs).unwrap_or(i64::MAX);
+        let within_quiet =
+            |later: i64, earlier: i64| later <= earlier || later.abs_diff(earlier) <= quiet_secs;
         let key = (d.rule_id.clone(), d.dedup_key.clone());
         if let Some(id) = self.dedup.get(&key).cloned()
             && let Some(alert) = self.alerts.get_mut(&id)
             && alert.status.is_active()
-            && d.event_secs - alert.last_seen_secs <= quiet
-            && alert.first_seen_secs - d.event_secs <= quiet
+            && within_quiet(d.event_secs, alert.last_seen_secs)
+            && within_quiet(alert.first_seen_secs, d.event_secs)
         {
             alert.occurrences += 1;
             alert.first_seen_secs = alert.first_seen_secs.min(d.event_secs);
@@ -739,7 +740,7 @@ impl AlertBook {
             .filter(|i| {
                 i.status != IncidentStatus::Closed
                     && i.group_key.as_deref() == Some(group_key.as_str())
-                    && (seen - i.created_secs).abs() <= INCIDENT_GROUP_SECS
+                    && seen.abs_diff(i.created_secs) <= INCIDENT_GROUP_SECS.unsigned_abs()
             })
             .max_by_key(|i| i.created_secs)
             .map(|i| i.id.clone());

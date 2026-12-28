@@ -39,6 +39,16 @@ use palisade_proto::approvals::elevation_cr_crypto as prim;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+/// Maximum number of offline use records accepted in a single reconciliation
+/// request (#159).
+pub const MAX_RECONCILE_BATCH: usize = 500;
+/// Maximum number of non-secret issuance records retained per tenant in
+/// persisted state.
+pub const MAX_ISSUANCES_HISTORY: usize = 10_000;
+/// Maximum number of reconciled offline elevation grants (and matching
+/// deduplication IDs) retained per tenant in persisted state.
+pub const MAX_RECONCILED_HISTORY: usize = 10_000;
+
 /// Errors raised by [`ElevationCrStore`] during code generation, request
 /// decryption, key management, or reconciliation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -525,6 +535,24 @@ impl ElevationCrStore {
         ]
     }
 
+    fn push_issuance(&self, record: IssuedElevationCodeRecord) {
+        let tenant_id = record.tenant_id.clone();
+        let mut guard = self.issuances.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(record);
+        let tenant_count = guard.iter().filter(|r| r.tenant_id == tenant_id).count();
+        if tenant_count > MAX_ISSUANCES_HISTORY {
+            let mut to_drop = tenant_count - MAX_ISSUANCES_HISTORY;
+            guard.retain(|r| {
+                if r.tenant_id == tenant_id && to_drop > 0 {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
     fn with_tenant_mut<T>(
         &self,
         tenant_id: &str,
@@ -732,10 +760,7 @@ impl ElevationCrStore {
             issued_at_unix_secs: now_secs,
             not_after_unix_secs: not_after,
         };
-        self.issuances
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(record.clone());
+        self.push_issuance(record.clone());
 
         Ok(GeneratedModeS {
             response_code,
@@ -868,10 +893,7 @@ impl ElevationCrStore {
             issued_at_unix_secs: now_secs,
             not_after_unix_secs: Some(not_after),
         };
-        self.issuances
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(record.clone());
+        self.push_issuance(record.clone());
 
         Ok(GeneratedSignedAuth {
             authorisation_blob: blob,
@@ -956,10 +978,7 @@ impl ElevationCrStore {
             issued_at_unix_secs: now_secs,
             not_after_unix_secs: Some(not_after),
         };
-        self.issuances
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(record.clone());
+        self.push_issuance(record.clone());
 
         Ok(GeneratedSignedAuth {
             authorisation_blob: blob,
@@ -975,14 +994,30 @@ impl ElevationCrStore {
     /// Matches each use against the issuance log by `jti_hex` (Mode L/P/T) or
     /// `(device_id, challenge_code)` (Mode S) to record the authoritative
     /// generator identity and use time. Duplicate `record_id` uploads are
-    /// idempotently acknowledged without duplicating history rows.
-    #[must_use]
+    /// idempotently acknowledged without duplicating history rows. Persisted
+    /// history (`reconciled` and `reconciled_ids`) is bounded to
+    /// [`MAX_RECONCILED_HISTORY`] entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElevationCrServerError::Validation`] if `uploads.len()`
+    /// exceeds [`MAX_RECONCILE_BATCH`].
     pub fn reconcile_offline_uses(
         &self,
         tenant_id: &str,
         uploads: Vec<OfflineUseUpload>,
         reconciled_at_unix_secs: i64,
-    ) -> (Vec<ReconciledElevationGrant>, Vec<String>) {
+    ) -> Result<(Vec<ReconciledElevationGrant>, Vec<String>), ElevationCrServerError> {
+        if uploads.len() > MAX_RECONCILE_BATCH {
+            return Err(ElevationCrServerError::Validation(format!(
+                "reconcile batch size {} exceeds maximum of {MAX_RECONCILE_BATCH} records",
+                uploads.len()
+            )));
+        }
+        if uploads.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
         let issuances = self.issuances.lock().unwrap_or_else(|e| e.into_inner());
         let mut reconciled_guard = self.reconciled.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = self
@@ -1044,7 +1079,38 @@ impl ElevationCrStore {
             newly_reconciled.push(grant);
         }
 
-        (newly_reconciled, ack_ids)
+        let tenant_count = reconciled_guard
+            .iter()
+            .filter(|g| g.tenant_id == tenant_id)
+            .count();
+        if tenant_count > MAX_RECONCILED_HISTORY {
+            let mut to_drop = tenant_count - MAX_RECONCILED_HISTORY;
+            reconciled_guard.retain(|g| {
+                if g.tenant_id == tenant_id && to_drop > 0 {
+                    to_drop -= 1;
+                    seen.remove(&(g.tenant_id.clone(), g.record_id.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        // Defensive per-tenant bound in case persisted `reconciled_ids`
+        // contained orphan keys beyond this tenant's retained grant window.
+        let tenant_seen_count = seen
+            .range((tenant_id.to_owned(), String::new())..)
+            .take_while(|(t, _)| t == tenant_id)
+            .count();
+        if tenant_seen_count > MAX_RECONCILED_HISTORY {
+            let active_ids: BTreeSet<String> = reconciled_guard
+                .iter()
+                .filter(|g| g.tenant_id == tenant_id)
+                .map(|g| g.record_id.clone())
+                .collect();
+            seen.retain(|(t, id)| t != tenant_id || active_ids.contains(id));
+        }
+
+        Ok((newly_reconciled, ack_ids))
     }
 
     /// Lists all recorded issuance audit entries for `tenant_id`.

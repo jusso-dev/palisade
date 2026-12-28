@@ -164,7 +164,17 @@ pub fn evaluate_storage(
     matching.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
 
     let decided = match settings.precedence {
-        StoragePrecedence::FirstMatch => matching.first().copied(),
+        StoragePrecedence::FirstMatch => matching
+            .iter()
+            .copied()
+            .find(|p| p.mode == StoragePolicyMode::Enforce)
+            .or_else(|| {
+                matching
+                    .iter()
+                    .copied()
+                    .find(|p| p.action == StorageAction::Deny)
+            })
+            .or_else(|| matching.first().copied()),
         StoragePrecedence::DenyWins => matching
             .iter()
             .copied()
@@ -275,8 +285,9 @@ pub struct VolumeVerdict {
     pub write: StorageDecision,
     /// Execution.
     pub execute: StorageDecision,
-    /// Whether some live policy for this volume depends on the path or the
-    /// program, so per-file checks are still needed.
+    /// Whether some live policy for this volume depends on per-check facts
+    /// (path, program, user, expiry timestamp, or local-time schedule), so
+    /// per-file re-evaluation is still needed.
     pub needs_per_file: bool,
 }
 
@@ -290,8 +301,10 @@ impl VolumeVerdict {
 
 /// Evaluates a whole volume with no path and an unscoped program.
 ///
-/// Policies that name paths or programs are skipped here and flagged in
-/// [`VolumeVerdict::needs_per_file`].
+/// Policies that name paths or programs are skipped here; any live policy
+/// targeting this volume's interface that depends on `paths`, `programs`,
+/// `users`, `expires_at`, or `schedule` sets [`VolumeVerdict::needs_per_file`]
+/// so callers re-evaluate each access instead of serving a stale cached verdict.
 #[must_use]
 pub fn evaluate_volume(
     policies: &[StoragePolicy],
@@ -308,7 +321,12 @@ pub fn evaluate_volume(
         .virtual_override
         .unwrap_or(settings.treat_virtual_disks_as);
     let needs_per_file = policies.iter().any(|p| {
-        (!p.paths.is_empty() || !matches!(p.programs, super::ProgramScope::All))
+        let dynamic = !p.paths.is_empty()
+            || !matches!(p.programs, super::ProgramScope::All)
+            || !p.users.is_empty()
+            || p.expires_at.is_some()
+            || p.schedule.is_some();
+        dynamic
             && p.is_live(base.now)
             && p.interfaces
                 .iter()

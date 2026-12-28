@@ -2260,6 +2260,8 @@ Options:
           File holding the passphrase used to seal newly generated replacement keys. Defaults to `--root-passphrase-file` when it is not `-`
       --previous-trust-set <PREVIOUS_TRUST_SET>
           Previous canonical `SignedTrustSet` envelope. Unaffected keys, server pins and the update-root pointer are carried forward, and `trust_version` defaults to `previous + 1`
+      --previous-trust-key <PREVIOUS_TRUST_KEYS>
+          Offline-trusted `trust-set` or `root-ca` public key or certificate (DER or PEM) used to verify `--previous-trust-set` when it was signed by an online trust-set key rather than the offline root CA key. Repeatable
       --trust-version <TRUST_VERSION>
           Explicit monotonic `trust_version` for the replacement trust set
       --compromised-issuing-cert <COMPROMISED_ISSUING_CERT>

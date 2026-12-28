@@ -40,13 +40,10 @@ use zeroize::Zeroizing;
 
 use super::identity::Identity;
 use super::key_provider::{
-    DeviceKey, DeviceKeyProvider, PersistedKeyMaterial, SoftwareKeyProvider,
+    DeviceKey, DeviceKeyProvider, PersistedKeyMaterial, SoftwareKeyProvider, allocate_tpm_key_name,
 };
 use super::tls::{self, CryptoProfile, TlsOptions, TrustMode};
 use super::transport::{Client, Endpoint, Proxy, TransportError};
-
-/// Default persisted key container name for TPM 2.0 CNG hardware keys.
-const DEFAULT_TPM_KEY_NAME: &str = "palisade-device-identity-key";
 
 /// What enrolment needs.
 #[derive(Clone)]
@@ -200,9 +197,25 @@ pub(super) async fn enrol_with_policy_head(
     provider: &dyn DeviceKeyProvider,
     origin: Option<comms::ImageOrigin>,
 ) -> Result<(Identity, PersistedKeyMaterial, Option<comms::PolicyHead>), EnrolError> {
-    let provisioned = provider
-        .generate(DEFAULT_TPM_KEY_NAME)
-        .map_err(EnrolError::Local)?;
+    let key_name = allocate_tpm_key_name().map_err(EnrolError::Local)?;
+    let provisioned = provider.generate(&key_name).map_err(EnrolError::Local)?;
+    let cleanup_handle = provisioned.material.hardware_handle().cloned();
+    let result = enrol_with_provisioned(config, facts, now, provisioned, origin).await;
+    if result.is_err()
+        && let Some(handle) = cleanup_handle
+    {
+        let _ = provider.delete(&handle);
+    }
+    result
+}
+
+async fn enrol_with_provisioned(
+    config: &EnrolConfig,
+    facts: DeviceFacts,
+    now: Timestamp,
+    provisioned: super::key_provider::ProvisionedKey,
+    origin: Option<comms::ImageOrigin>,
+) -> Result<(Identity, PersistedKeyMaterial, Option<comms::PolicyHead>), EnrolError> {
     let key = provisioned.key;
     let key_protection = key.key_protection();
     let device_spki_sha256 = spki_sha256(key.public_key().spki_der());
@@ -345,9 +358,51 @@ pub async fn reenrol_expired(
     ),
     EnrolError,
 > {
-    let provisioned = provider
-        .generate(DEFAULT_TPM_KEY_NAME)
-        .map_err(EnrolError::Local)?;
+    let key_name = allocate_tpm_key_name().map_err(EnrolError::Local)?;
+    let provisioned = provider.generate(&key_name).map_err(EnrolError::Local)?;
+    let cleanup_handle = provisioned.material.hardware_handle().cloned();
+    let result = reenrol_expired_with_provisioned(
+        server,
+        ca_pin,
+        device_id,
+        expired_serial,
+        previous_key,
+        provisioned,
+        options,
+        proxy,
+        no_proxy,
+        now,
+    )
+    .await;
+    if result.is_err()
+        && let Some(handle) = cleanup_handle
+    {
+        let _ = provider.delete(&handle);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reenrol_expired_with_provisioned(
+    server: &Endpoint,
+    ca_pin: Sha256Hex,
+    device_id: HostId,
+    expired_serial: &[u8],
+    previous_key: &dyn DeviceKey,
+    provisioned: super::key_provider::ProvisionedKey,
+    options: &TlsOptions,
+    proxy: Option<Proxy>,
+    no_proxy: Vec<String>,
+    now: Timestamp,
+) -> Result<
+    (
+        Vec<Vec<u8>>,
+        Option<Vec<u8>>,
+        Arc<dyn DeviceKey>,
+        PersistedKeyMaterial,
+    ),
+    EnrolError,
+> {
     let new_key = provisioned.key;
     let payload = ReenrolPayload {
         device_id,
@@ -600,5 +655,54 @@ mod tests {
             EnrolError::from(TransportError::Timeout),
             EnrolError::Retry { .. }
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reenrol_expired_allocates_unique_tpm_key_without_overwriting_previous_and_cleans_up_on_error()
+     {
+        use super::super::key_provider::tests::MockHardwareKeyProvider;
+        use std::str::FromStr as _;
+
+        let provider = MockHardwareKeyProvider::default();
+        let initial_name = allocate_tpm_key_name().unwrap();
+        let previous = provider.generate(&initial_name).unwrap();
+        assert_eq!(provider.live_key_names(), vec![initial_name.clone()]);
+
+        // Point at an unreachable local port so reenrol_expired completes key
+        // generation and dual-signing (requiring `previous.key` to stay intact!)
+        // before failing at transport, and then cleans up the unused new key.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let server = Endpoint::parse(&format!("https://127.0.0.1:{port}")).unwrap();
+        let device = HostId(
+            palisade_proto::events::Uuid7::from_str("019a0000-0000-7000-8000-000000000042")
+                .unwrap(),
+        );
+        let err = reenrol_expired(
+            &server,
+            Sha256Hex::from_bytes([0x11; 32]),
+            device,
+            &[1, 2, 3],
+            previous.key.as_ref(),
+            &provider,
+            &TlsOptions::default(),
+            None,
+            Vec::new(),
+            Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        // Must fail at transport Retry (proving dual-sign with `previous.key` succeeded!),
+        // NOT EnrolError::Local (which would happen if `previous.key` had been overwritten).
+        assert!(
+            matches!(err, EnrolError::Retry { .. }),
+            "expected Retry after successful dual-sign, got {err:?}"
+        );
+        // Original TPM key is still intact and usable; unused replacement key was cleaned up.
+        assert_eq!(provider.live_key_names(), vec![initial_name.clone()]);
+        assert_eq!(provider.deleted_key_names().len(), 1);
+        assert_ne!(provider.deleted_key_names()[0], initial_name);
+        assert!(previous.key.sign_renewal(b"still-alive").is_ok());
     }
 }

@@ -152,7 +152,7 @@ pub fn load_decoded(
     let mut policy = bundle
         .body
         .into_document()
-        .validate()
+        .validate_bundle()
         .map_err(LoadError::Invalid)?;
     if let Some(facts) = baseline {
         policy = policy

@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::dsl::{self, SourceMap, YamlError};
+use crate::dsl::{SourceMap, YamlError};
 use crate::model::{Date, PolicyDocument, RuleId, RuleSetId, Timestamp};
 
 pub use profiles::{
@@ -38,6 +38,9 @@ pub use registry::{
     lookup_lint_by_name, resolve_lint_spec,
 };
 pub use sarif::{format_human, format_json, format_junit, format_sarif};
+pub use security::{
+    FolderAllowRisk, classify_folder_allow_risk, is_user_writable_path, normalize_windows_lint_path,
+};
 
 /// Process exit code when no active diagnostic meets the `--fail-on` threshold.
 pub const EXIT_OK: u8 = 0;
@@ -579,11 +582,11 @@ pub fn lint_yaml(
     config: &LintConfig,
     base_ctx: &LintContext,
 ) -> Result<LintReport, YamlLintError> {
-    let (stripped, extracted) = extract_yaml_suppressions(yaml);
-    let parsed = dsl::from_str(&stripped).map_err(YamlLintError)?;
+    let (parsed, raw_for_format, extracted) =
+        profiles::parse_yaml_with_suppressions(yaml).map_err(YamlLintError)?;
 
     let mut ctx = base_ctx.clone();
-    ctx.raw_source = Some(stripped);
+    ctx.raw_source = Some(raw_for_format);
     ctx.source_map = Some(parsed.source_map().clone());
     ctx.suppressions.extend(extracted);
 

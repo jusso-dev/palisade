@@ -1,5 +1,6 @@
 //! Trusted deployment sources: distribution tools, locations/shares, and HTTPS URLs (#116).
 
+use palisade_core::path::{PathKind, normalize as normalize_win_path};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -8,8 +9,9 @@ use super::installer::{
     InstallerMode, InstallerValidationConfig, TrustedInstaller, validate_trusted_installer,
 };
 use super::{
-    MAX_TRUST_PATH_BYTES, ProcessIdentityAnchor, RegisterMetadata, SignerAnchor,
-    TrustValidationIssue, is_absolute_windows_path, path_under_scope, validate_register_metadata,
+    MAX_TRUST_PATH_BYTES, ObservedSigner, ProcessIdentityAnchor, RegisterMetadata, SignerAnchor,
+    TrustValidationIssue, basename, is_absolute_windows_path, path_under_scope,
+    validate_register_metadata,
 };
 
 /// Default ACL re-verification interval for [`TrustedLocation`] (6 hours, #116).
@@ -474,7 +476,7 @@ impl TrustedLocation {
     /// Returns whether [`Self::path`] targets a UNC or DFS network share.
     #[must_use]
     pub fn is_unc(&self) -> bool {
-        self.path.starts_with(r"\\")
+        normalize_win_path(&self.path).kind() == PathKind::Unc
     }
 
     /// Returns whether `candidate_path` falls within this location and outside `exclude_paths`.
@@ -655,7 +657,58 @@ pub struct TrustedUrlSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ParsedHttpsUrl<'a> {
     host: &'a str,
-    path: &'a str,
+    port: u16,
+    path: String,
+}
+
+/// Normalizes a URL path per RFC 3986 §5.2.4 dot-segment removal, rejecting backslashes,
+/// percent-encoded path/separator smuggling (`%2f`, `%5c`, `%00`), and percent-encoded
+/// dot segments (`%2e` -> `.`).
+fn normalize_url_path(raw_path: &str) -> Option<String> {
+    if raw_path.contains('\\') {
+        return None;
+    }
+    let lower = raw_path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+        return None;
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for seg in raw_path.split('/') {
+        let decoded_dots = decode_percent_dots(seg);
+        match decoded_dots.as_str() {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(seg.to_owned()),
+        }
+    }
+    if segments.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(format!("/{}", segments.join("/")))
+    }
+}
+
+fn decode_percent_dots(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = String::with_capacity(seg.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'2'
+            && matches!(bytes[i + 2], b'e' | b'E')
+        {
+            out.push('.');
+            i += 3;
+        } else {
+            let ch = seg[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn parse_https_url(raw: &str) -> Option<ParsedHttpsUrl<'_>> {
@@ -676,47 +729,80 @@ fn parse_https_url(raw: &str) -> Option<ParsedHttpsUrl<'_>> {
     // Split authority from path/query/fragment.
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = rest.get(..auth_end)?;
-    // Reject `@` userinfo tricks (e.g. `https://trusted.example@evil.example/a.exe`).
-    if authority.is_empty() || authority.contains('@') {
+    // Reject `@` userinfo tricks (e.g. `https://trusted.example@evil.example/a.exe`) and `\`.
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return None;
     }
-    // Strip optional explicit port (`:443`).
-    let host = match authority.split_once(':') {
-        Some((h, port)) => {
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+    // Parse explicit `:port` (defaulting to HTTPS port 443 when omitted).
+    let (host, port) = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            h
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (h, port)
         }
-        None => authority,
+        None => (authority, 443),
     };
     if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
         return None;
     }
     let after_auth = rest.get(auth_end..).unwrap_or("");
     let path_end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
-    let path = after_auth.get(..path_end).unwrap_or("");
-    let path = if path.is_empty() { "/" } else { path };
-    Some(ParsedHttpsUrl { host, path })
+    let raw_path = after_auth.get(..path_end).unwrap_or("");
+    let path = normalize_url_path(if raw_path.is_empty() { "/" } else { raw_path })?;
+    Some(ParsedHttpsUrl { host, port, path })
 }
 
 impl TrustedUrlSource {
-    /// Checks whether a downloaded file's final URL, redirect chain, and verified
-    /// signer satisfy this [`TrustedUrlSource`].
+    /// Checks whether a downloaded file's final URL, redirect chain, verified signer facts,
+    /// downloading browser, and evaluation timestamp satisfy this [`TrustedUrlSource`].
+    ///
+    /// Enforces `:port` equality, RFC 3986 dot-segment path normalization, all populated
+    /// [`SignerAnchor`] pins, `expires_at_unix_secs` (failing closed when configured and
+    /// `now_unix_secs` is absent or past expiry), and `browsers` (failing closed when
+    /// configured and `browser_image_or_name` is absent or not listed).
     #[must_use]
-    pub fn matches_download(
+    pub fn matches_download_with_context(
         &self,
         final_url: &str,
         redirect_hops: &[String],
-        file_signer_publisher: Option<&str>,
+        observed_signer: &ObservedSigner<'_>,
+        browser_image_or_name: Option<&str>,
+        now_unix_secs: Option<i64>,
     ) -> bool {
         if !self.require_signature || self.required_signers.is_empty() {
             return false;
         }
+        if let Some(exp) = self.expires_at_unix_secs {
+            let Some(now) = now_unix_secs else {
+                return false;
+            };
+            if now >= exp {
+                return false;
+            }
+        }
+        if !self.browsers.is_empty() {
+            let Some(browser) = browser_image_or_name else {
+                return false;
+            };
+            let obs_base = basename(browser).trim();
+            if obs_base.is_empty()
+                || !self.browsers.iter().any(|allowed| {
+                    let a = basename(allowed).trim();
+                    !a.is_empty() && a.eq_ignore_ascii_case(obs_base)
+                })
+            {
+                return false;
+            }
+        }
         if !self
             .required_signers
             .iter()
-            .any(|s| s.is_valid() && s.matches_publisher(file_signer_publisher))
+            .any(|s| s.matches_observed(observed_signer))
         {
             return false;
         }
@@ -735,16 +821,45 @@ impl TrustedUrlSource {
         }
         true
     }
+
+    /// Checks whether a downloaded file's final URL, redirect chain, and verified
+    /// publisher satisfy this [`TrustedUrlSource`].
+    ///
+    /// Fails closed whenever `expires_at_unix_secs`, `browsers`, or additional
+    /// [`SignerAnchor`] pins (`leaf_thumbprint_sha256`, `product`, `min_version`) are
+    /// configured; callers with full download metadata should use
+    /// [`Self::matches_download_with_context`].
+    #[must_use]
+    pub fn matches_download(
+        &self,
+        final_url: &str,
+        redirect_hops: &[String],
+        file_signer_publisher: Option<&str>,
+    ) -> bool {
+        self.matches_download_with_context(
+            final_url,
+            redirect_hops,
+            &ObservedSigner {
+                publisher: file_signer_publisher,
+                ..ObservedSigner::default()
+            },
+            None,
+            None,
+        )
+    }
 }
 
 fn url_matches_pattern(pat: &ParsedHttpsUrl<'_>, candidate: &str) -> bool {
     let Some(cand) = parse_https_url(candidate) else {
         return false;
     };
+    if pat.port != cand.port {
+        return false;
+    }
     if !host_matches_pattern(pat.host, cand.host) {
         return false;
     }
-    path_prefix_matches(pat.path, cand.path)
+    path_prefix_matches(&pat.path, &cand.path)
 }
 
 fn host_matches_pattern(pattern_host: &str, candidate_host: &str) -> bool {
@@ -763,14 +878,20 @@ fn host_matches_pattern(pattern_host: &str, candidate_host: &str) -> bool {
 }
 
 fn path_prefix_matches(pattern_path: &str, candidate_path: &str) -> bool {
-    if pattern_path == "/" {
+    let (Some(norm_pat), Some(norm_cand)) = (
+        normalize_url_path(pattern_path),
+        normalize_url_path(candidate_path),
+    ) else {
+        return false;
+    };
+    if norm_pat == "/" {
         return true;
     }
-    let p = pattern_path.trim_end_matches('/');
-    if candidate_path == p {
+    let p = norm_pat.trim_end_matches('/');
+    if norm_cand == p {
         return true;
     }
-    candidate_path
+    norm_cand
         .strip_prefix(p)
         .is_some_and(|rest| rest.starts_with('/'))
 }
@@ -847,6 +968,16 @@ pub fn validate_trusted_url_source(
                 ));
             }
         }
+    }
+
+    if let (Some(now), Some(exp)) = (now_unix_secs, source.expires_at_unix_secs)
+        && exp <= now
+    {
+        issues.push(TrustValidationIssue::error(
+            "url_expired",
+            "expires_at_unix_secs",
+            "trusted URL source has already expired",
+        ));
     }
 
     if let (Some(now), Some(meta)) = (now_unix_secs, source.register.as_ref()) {
@@ -1174,5 +1305,140 @@ mod tests {
         ] {
             assert!(bu.iter().any(|i| i.code == code), "missing {code}");
         }
+    }
+
+    #[test]
+    fn url_source_enforces_port_dot_segments_expiry_browsers_and_signer_pins() {
+        let mut src = sample_url_source();
+        src.pattern = "https://dl.example.internal/releases".to_owned();
+        src.browsers = vec!["msedge.exe".to_owned(), "chrome.exe".to_owned()];
+        src.expires_at_unix_secs = Some(2_000);
+        src.required_signers = vec![SignerAnchor {
+            publisher: "Example Org".to_owned(),
+            product: Some("Example Suite".to_owned()),
+            leaf_thumbprint_sha256: Some("a".repeat(64)),
+            min_version: Some("2.0.0.0".to_owned()),
+        }];
+
+        let signer = ObservedSigner {
+            publisher: Some("Example Org"),
+            leaf_thumbprint_sha256: Some(&"A".repeat(64)),
+            product: Some("Example Suite"),
+            version: Some("2.1.0.0"),
+        };
+
+        // Valid full context match (implicit :443 matches explicit :443 and normalized dot-segments inside prefix)
+        assert!(src.matches_download_with_context(
+            "https://dl.example.internal:443/releases/./v2/../v3/app.msi",
+            &[],
+            &signer,
+            Some(r"C:\Program Files (x86)\Edge\Application\msedge.exe"),
+            Some(1_500)
+        ));
+
+        // Legacy matches_download fails closed when expiry/browsers/extra signer pins are set
+        assert!(!src.matches_download(
+            "https://dl.example.internal/releases/app.msi",
+            &[],
+            Some("Example Org")
+        ));
+
+        // Non-matching :port rejected (default 443 vs 8443, port 0)
+        assert!(!src.matches_download_with_context(
+            "https://dl.example.internal:8443/releases/app.msi",
+            &[],
+            &signer,
+            Some("msedge.exe"),
+            Some(1_500)
+        ));
+        assert!(!src.matches_download_with_context(
+            "https://dl.example.internal:0/releases/app.msi",
+            &[],
+            &signer,
+            Some("msedge.exe"),
+            Some(1_500)
+        ));
+
+        // URL dot-segment traversal and encoded separator smuggling rejected
+        for evil_url in [
+            "https://dl.example.internal/releases/../uploads/evil.msi",
+            "https://dl.example.internal/releases/%2e%2e/uploads/evil.msi",
+            "https://dl.example.internal/releases/%2E%2E/uploads/evil.msi",
+            "https://dl.example.internal/releases/..",
+            r"https://dl.example.internal/releases\..\uploads/evil.msi",
+            "https://dl.example.internal/releases%2f..%2fevil.msi",
+            "https://dl.example.internal/releases/%5cevil.msi",
+            "https://dl.example.internal/releases/%00evil.msi",
+        ] {
+            assert!(
+                !src.matches_download_with_context(
+                    evil_url,
+                    &[],
+                    &signer,
+                    Some("msedge.exe"),
+                    Some(1_500)
+                ),
+                "evil URL should be rejected: {evil_url}"
+            );
+        }
+
+        // Expiry enforced (missing now fails closed; now >= exp rejected; validator flags url_expired)
+        assert!(!src.matches_download_with_context(
+            "https://dl.example.internal/releases/app.msi",
+            &[],
+            &signer,
+            Some("msedge.exe"),
+            None
+        ));
+        assert!(!src.matches_download_with_context(
+            "https://dl.example.internal/releases/app.msi",
+            &[],
+            &signer,
+            Some("msedge.exe"),
+            Some(2_000)
+        ));
+        let exp_issues = validate_trusted_url_source(&src, Some(2_000));
+        assert!(exp_issues.iter().any(|i| i.code == "url_expired"));
+
+        // Browser restriction enforced (missing or unlisted browser rejected)
+        assert!(!src.matches_download_with_context(
+            "https://dl.example.internal/releases/app.msi",
+            &[],
+            &signer,
+            None,
+            Some(1_500)
+        ));
+        assert!(!src.matches_download_with_context(
+            "https://dl.example.internal/releases/app.msi",
+            &[],
+            &signer,
+            Some("curl.exe"),
+            Some(1_500)
+        ));
+
+        // Location path hardening: forward slash cannot bypass exclude_paths, `..`/ADS rejected
+        let loc = TrustedLocation {
+            id: "loc-hard".to_owned(),
+            name: "Hardened".to_owned(),
+            path: r"C:\Apps".to_owned(),
+            include_subfolders: true,
+            exclude_paths: vec![r"C:\Apps\staging".to_owned()],
+            grants: vec![LocationGrant::Execute],
+            process_qualifier: None,
+            require_signature: false,
+            hash_snapshot: false,
+            deep_crawl: DeepCrawlConfig::default(),
+            on_unsafe_acl: UnsafeLocationAction::SuspendTrust,
+            warn_only_reason: None,
+            acl_recheck_interval_secs: DEFAULT_ACL_RECHECK_INTERVAL_SECS,
+            is_removable: false,
+            removable_device_id: None,
+            expires_at_unix_secs: None,
+            register: None,
+        };
+        assert!(!loc.is_unc());
+        assert!(!loc.matches_path("C:/Apps/staging/drop.exe"));
+        assert!(!loc.matches_path(r"C:\Apps\..\Windows\cmd.exe"));
+        assert!(!loc.matches_path(r"C:\Apps\tool.exe:evil"));
     }
 }

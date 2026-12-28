@@ -156,6 +156,15 @@ impl SeatLedger {
             .is_some_and(|p| p.seats.remove(assignee).is_some())
     }
 
+    /// Whether `assignee` currently holds a seat for `item_id`.
+    #[must_use]
+    pub fn holds(&self, item_id: &str, assignee: &Assignee) -> bool {
+        let pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
+        pools
+            .get(item_id)
+            .is_some_and(|p| p.seats.contains_key(assignee))
+    }
+
     /// Records an execution seen in telemetry.
     pub fn touch(&self, item_id: &str, assignee: &Assignee, now: i64) {
         let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
@@ -240,7 +249,22 @@ impl std::error::Error for KeyError {}
 /// Seals and opens licence keys.
 pub struct KeyVault {
     key: LessSafeKey,
+    raw: Zeroizing<[u8; 32]>,
     rng: SystemRandom,
+}
+
+impl Serialize for KeyVault {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::mgmt::tracked::secret_bytes::serialize(&self.raw, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyVault {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: Zeroizing<[u8; 32]> =
+            crate::mgmt::tracked::secret_bytes::deserialize(deserializer)?;
+        Self::new(&raw).map_err(serde::de::Error::custom)
+    }
 }
 
 impl fmt::Debug for KeyVault {
@@ -263,6 +287,7 @@ impl KeyVault {
         let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| KeyError::Crypto)?;
         Ok(Self {
             key: LessSafeKey::new(unbound),
+            raw: Zeroizing::new(*key),
             rng: SystemRandom::new(),
         })
     }

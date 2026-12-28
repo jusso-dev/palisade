@@ -25,8 +25,10 @@ use serde_json::{Value, json};
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::auth::Principal;
+use crate::mgmt::rbac::ResourceRef;
 use crate::mgmt::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, problem_resp,
+    RouteAccess, audit_action_required, authorize_object_request, authorize_request,
+    decode_json_body, problem_resp,
 };
 
 use super::{
@@ -108,14 +110,53 @@ struct LintRequest {
 }
 
 async fn run_lint(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
-    let principal = match auth(&state, &headers, &Method::POST, "policy.view").await {
-        Ok(p) => p,
-        Err(r) => return *r,
+    let scoped_policy_id = serde_json::from_slice::<Value>(&body).ok().and_then(|v| {
+        let obj = v.as_object()?;
+        if obj.get("yaml").is_some_and(|x| !x.is_null())
+            || obj.get("document").is_some_and(|x| !x.is_null())
+        {
+            return None;
+        }
+        obj.get("policy_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let principal = if let Some(ref pid) = scoped_policy_id {
+        let pid = pid.clone();
+        match authorize_object_request(
+            &state,
+            &headers,
+            &Method::POST,
+            perm("policy.view"),
+            |tenant_id| ResourceRef {
+                tenant_id: tenant_id.to_owned(),
+                policy_id: Some(pid),
+                ..ResourceRef::default()
+            },
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        }
+    } else {
+        match auth(&state, &headers, &Method::POST, "policy.view").await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        }
     };
     let req: LintRequest = match decode_json_body(&body) {
         Ok(r) => r,
         Err(r) => return *r,
     };
+    if req.yaml.is_none() && req.document.is_none() && req.policy_id != scoped_policy_id {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Invalid lint request",
+            "inconsistent `policy_id` in request body".to_owned(),
+        );
+    }
 
     let mut cfg = if let Some(cfg_yaml) = &req.config_yaml {
         match LintConfig::from_yaml(cfg_yaml) {
@@ -248,14 +289,9 @@ async fn run_lint(State(state): State<MgmtState>, headers: HeaderMap, body: Byte
             derived_fleet = caller_fleet;
         }
         ctx.fleet = Some(derived_fleet);
+        // `POST /api/v1/lint` is strictly read-only: never overwrite stored
+        // authoritative lint summaries from caller-supplied config/fleet.
         let rep = lint_policy(&canonical, &cfg, &ctx);
-        state.policy_lint.record_report(
-            &principal.acting_tenant,
-            &policy.id,
-            rev_no,
-            &rep,
-            now_secs,
-        );
         (rep, None)
     } else {
         return problem_resp(
@@ -318,7 +354,19 @@ async fn get_policy_lint_summary(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match auth(&state, &headers, &Method::GET, "policy.view").await {
+    let principal = match authorize_object_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("policy.view"),
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -396,7 +444,19 @@ async fn create_policy_lint_override(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match auth(&state, &headers, &Method::POST, "policy.approve_change").await {
+    let principal = match authorize_object_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("policy.approve_change"),
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -440,12 +500,13 @@ async fn create_policy_lint_override(
         .saturating_mul(1000);
     let override_id = crate::mgmt::api::new_uuid7(now_ms).to_string();
 
+    let approved_by = state.api_auth.person_behind(&principal.id);
     let record = LintOverrideRecord {
         id: override_id.clone(),
         tenant_id: principal.acting_tenant.clone(),
         policy_id: id.clone(),
         revision_no: req.revision_no,
-        approved_by: principal.id.clone(),
+        approved_by,
         reason: trimmed.to_owned(),
         overridden_lint_ids: req.lint_ids,
         created_at_secs: now_secs,

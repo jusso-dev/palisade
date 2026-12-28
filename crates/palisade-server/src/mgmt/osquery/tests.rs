@@ -12,6 +12,7 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::mgmt::groups::EnforcementMode;
+use crate::mgmt::tenants::{TenantKind, TenantSettings};
 use crate::token::CreateTokenRequest;
 
 const SECRET: &str = "osquery-tenant-secret-123456";
@@ -694,5 +695,444 @@ fn osquery_view_is_not_in_view_only_roles() {
     let super_admin = roles.iter().find(|r| r.name == "Super Admin").unwrap();
     for p in ["osquery.view", "osquery.query", "osquery.manage"] {
         assert!(super_admin.permissions.iter().any(|x| x == p), "{p}");
+    }
+}
+
+fn token_for_tenant(state: &MgmtState, tenant_id: &str, scopes: &[&str]) -> String {
+    let tid: Uuid7 = tenant_id.parse().unwrap();
+    let issued = state
+        .api_tokens
+        .issue(
+            CreateTokenRequest {
+                tenant: TenantId(tid),
+                env: "test".to_owned(),
+                scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                description: "osquery tenant test".to_owned(),
+                created_by: "tester".to_owned(),
+                expires_at: None,
+            },
+            state.clock.now(),
+        )
+        .unwrap();
+    format!("Bearer {}", issued.token.expose())
+}
+
+#[tokio::test]
+async fn enroll_secret_cross_tenant_hijack_cap_and_revocation() {
+    let state = MgmtState::for_tests();
+    let tenant_a = state.root_tenant_id.to_string();
+    let tenant_b = state
+        .tenants
+        .create_tenant(
+            state.next_id(),
+            Some(tenant_a.clone()),
+            TenantKind::Organisation,
+            "tenant-b-osq".to_owned(),
+            "Tenant B".to_owned(),
+            TenantSettings::default(),
+            None,
+        )
+        .unwrap()
+        .id;
+    let app = app(&state);
+    let admin_a = token_for_tenant(
+        &state,
+        &tenant_a,
+        &["osquery.view", "osquery.query", "osquery.manage"],
+    );
+    let admin_b = token_for_tenant(
+        &state,
+        &tenant_b,
+        &["osquery.view", "osquery.query", "osquery.manage"],
+    );
+    let no_manage_a = token_for_tenant(&state, &tenant_a, &["osquery.view", "osquery.query"]);
+
+    let secret_a = "tenant-a-enroll-secret-0123456789";
+
+    // RBAC: registering or revoking enrolment secrets requires osquery.manage.
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/enroll-secrets",
+        Some(&no_manage_a),
+        json!({ "secret": secret_a }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Control characters are rejected.
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/enroll-secrets",
+        Some(&admin_a),
+        json!({ "secret": "tenant-a-bad\u{0007}-secret-12345" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Tenant A registers its enrolment secret.
+    let (st, created) = post(
+        &app,
+        "/api/v1/osquery/enroll-secrets",
+        Some(&admin_a),
+        json!({ "secret": secret_a }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(created["registered"], true);
+    let secret_a_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(secret_a_id.len(), 64);
+
+    // Audit records registration without storing plaintext secret or full hash.
+    let audit_a = state.audit.list(&tenant_a, None, 100);
+    let reg_audit = audit_a
+        .iter()
+        .find(|e| e.action == "osquery.enroll_secret_registered")
+        .expect("registration audited");
+    let reg_json = serde_json::to_string(reg_audit).unwrap();
+    assert!(!reg_json.contains(secret_a));
+    assert!(!reg_json.contains(&secret_a_id));
+
+    // Same-tenant duplicate returns 409 Conflict.
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/enroll-secrets",
+        Some(&admin_a),
+        json!({ "secret": secret_a }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Cross-tenant hijack attempt: Tenant B registering Tenant A's secret MUST return 409 Conflict.
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/enroll-secrets",
+        Some(&admin_b),
+        json!({ "secret": secret_a }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Even direct store calls refuse to overwrite another tenant's secret mapping.
+    assert_eq!(
+        state
+            .osquery
+            .try_register_enroll_secret(&tenant_b, secret_a),
+        Err(EnrollSecretError::AlreadyRegistered)
+    );
+    state.osquery.register_enroll_secret(&tenant_b, secret_a);
+
+    // A node enrolling with Tenant A's secret still lands in Tenant A, never Tenant B.
+    let (st, enrolled) = post(
+        &app,
+        "/api/v1/osquery/enroll",
+        None,
+        json!({
+            "enroll_secret": secret_a,
+            "host_identifier": "ws-tenant-a",
+            "host_details": { "system_info": { "uuid": UUID_A, "hostname": "ws-tenant-a" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{enrolled}");
+    let node_key_a = enrolled["node_key"].as_str().unwrap().to_owned();
+    assert_eq!(state.osquery.list_nodes(&tenant_a).len(), 1);
+    assert!(state.osquery.list_nodes(&tenant_b).is_empty());
+
+    // Tenant B cannot revoke Tenant A's secret (by ID or by body) — gets 404.
+    let (st, _) = call(
+        &app,
+        Request::delete(format!("/api/v1/osquery/enroll-secrets/{secret_a_id}"))
+            .header(header::AUTHORIZATION, &admin_b)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = call(
+        &app,
+        Request::delete("/api/v1/osquery/enroll-secrets")
+            .header(header::AUTHORIZATION, &admin_b)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "secret": secret_a }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(state.osquery.enroll_secret_count(&tenant_a), 1);
+
+    // RBAC on DELETE endpoints.
+    let (st, _) = call(
+        &app,
+        Request::delete(format!("/api/v1/osquery/enroll-secrets/{secret_a_id}"))
+            .header(header::AUTHORIZATION, &no_manage_a)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Per-tenant cap: Tenant B fills all MAX_ENROLL_SECRETS_PER_TENANT slots.
+    let mut b_ids = Vec::new();
+    for idx in 0..MAX_ENROLL_SECRETS_PER_TENANT {
+        let sec = format!("tenant-b-secret-slot-{idx:04}-abcdef");
+        let (st, body) = post(
+            &app,
+            "/api/v1/osquery/enroll-secrets",
+            Some(&admin_b),
+            json!({ "secret": sec }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "slot {idx}: {body}");
+        b_ids.push((sec, body["id"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(
+        state.osquery.enroll_secret_count(&tenant_b),
+        MAX_ENROLL_SECRETS_PER_TENANT
+    );
+
+    // Exceeding Tenant B's cap returns 409 Conflict (limit-reached).
+    let over_res = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/osquery/enroll-secrets")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_b)
+                .body(Body::from(
+                    json!({ "secret": "tenant-b-secret-over-limit-abcdef" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(over_res.status(), StatusCode::CONFLICT);
+    let problem = over_res
+        .extensions()
+        .get::<crate::problem::Problem>()
+        .expect("problem extension");
+    assert_eq!(problem.slug, "limit-reached");
+    assert!(problem.detail.contains("at most"), "{}", problem.detail);
+    assert_eq!(
+        state
+            .osquery
+            .try_register_enroll_secret(&tenant_b, "tenant-b-secret-over-limit-abcdef"),
+        Err(EnrollSecretError::LimitReached)
+    );
+
+    // Cap is per-tenant: Tenant A can still register a second secret.
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/enroll-secrets",
+        Some(&admin_a),
+        json!({ "secret": "tenant-a-second-secret-9876543210" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Revoke Tenant B's first secret by ID: frees a slot, blocks future enrolment, and audits.
+    let (revoked_sec_0, revoked_id_0) = &b_ids[0];
+    let (st, _) = call(
+        &app,
+        Request::delete(format!("/api/v1/osquery/enroll-secrets/{revoked_id_0}"))
+            .header(header::AUTHORIZATION, &admin_b)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(
+        state.osquery.enroll_secret_count(&tenant_b),
+        MAX_ENROLL_SECRETS_PER_TENANT - 1
+    );
+
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/enroll",
+        None,
+        json!({
+            "enroll_secret": revoked_sec_0,
+            "host_details": { "system_info": { "uuid": UUID_B } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Tenant B can now register a replacement secret.
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/enroll-secrets",
+        Some(&admin_b),
+        json!({ "secret": "tenant-b-replacement-secret-abcdef" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Revoke Tenant B's second secret by plaintext body.
+    let (revoked_sec_1, _) = &b_ids[1];
+    let (st, _) = call(
+        &app,
+        Request::delete("/api/v1/osquery/enroll-secrets")
+            .header(header::AUTHORIZATION, &admin_b)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "secret": revoked_sec_1 }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    // Deleting the same secret twice returns 404.
+    let (st, _) = call(
+        &app,
+        Request::delete("/api/v1/osquery/enroll-secrets")
+            .header(header::AUTHORIZATION, &admin_b)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "secret": revoked_sec_1 }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let audit_b = state.audit.list(&tenant_b, None, 100);
+    let rev_audit = audit_b
+        .iter()
+        .find(|e| e.action == "osquery.enroll_secret_revoked")
+        .expect("revocation audited");
+    let rev_json = serde_json::to_string(rev_audit).unwrap();
+    assert!(!rev_json.contains(revoked_sec_0));
+    assert!(!rev_json.contains(revoked_id_0));
+
+    // Tenant A revoking its secret blocks new enrolments, while already-enrolled nodes keep working.
+    let (st, _) = call(
+        &app,
+        Request::delete(format!("/api/v1/osquery/enroll-secrets/{secret_a_id}"))
+            .header(header::AUTHORIZATION, &admin_a)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/enroll",
+        None,
+        json!({
+            "enroll_secret": secret_a,
+            "host_details": { "system_info": { "uuid": UUID_B } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/config",
+        None,
+        json!({ "node_key": node_key_a }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn revoked_node_cannot_reenrol_with_static_secret() {
+    let (state, app, admin) = setup();
+    let (key_a, node_a) = enroll(&app, UUID_A, "ws-a").await;
+
+    // Revoke node A.
+    let (st, _) = post(
+        &app,
+        &format!("/api/v1/osquery/nodes/{node_a}/revoke"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Re-enrolment with the same hardware UUID (exact case and uppercase + new hostname) is refused with 403.
+    for (uuid, host) in [
+        (UUID_A.to_owned(), "ws-a"),
+        (UUID_A.to_uppercase(), "ws-renamed"),
+    ] {
+        let (st, body) = post(
+            &app,
+            "/api/v1/osquery/enroll",
+            None,
+            json!({
+                "enroll_secret": SECRET,
+                "host_identifier": host,
+                "host_details": { "system_info": { "uuid": uuid, "hostname": host } }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["node_invalid"], true);
+    }
+
+    // Node A stays revoked, its old key remains invalid, and no duplicate node was inserted.
+    let nodes = state.osquery.list_nodes(&state.root_tenant_id.to_string());
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].id, node_a);
+    assert!(nodes[0].revoked);
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/config",
+        None,
+        json!({ "node_key": key_a }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Unrevoked hardware can still enrol normally with the same tenant secret.
+    let (key_b, node_b) = enroll(&app, UUID_B, "ws-b").await;
+    assert_ne!(node_b, node_a);
+    let (st, _) = post(
+        &app,
+        "/api/v1/osquery/config",
+        None,
+        json!({ "node_key": key_b }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn sql_guard_blocks_with_replace_into_and_allows_replace_function_via_api() {
+    let (_state, app, admin) = setup();
+    let (_, node_a) = enroll(&app, UUID_A, "ws-a").await;
+
+    for bad_sql in [
+        "WITH cte AS (SELECT 1) REPLACE INTO processes VALUES (1)",
+        "WITH cte AS (SELECT 1) REPLACE processes VALUES (1)",
+        "WITH cte AS (SELECT 1) \"REPLACE\" INTO processes VALUES (1)",
+        "SELECT * INTO hacked FROM processes",
+    ] {
+        let (st, body) = post(
+            &app,
+            "/api/v1/osquery/queries",
+            Some(&admin),
+            json!({ "sql": bad_sql, "node_ids": [&node_a] }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_sql}: {body}");
+
+        let (st, body) = post(
+            &app,
+            "/api/v1/osquery/saved-queries",
+            Some(&admin),
+            json!({ "name": "blocked", "sql": bad_sql }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_sql}: {body}");
+    }
+
+    for ok_sql in [
+        "SELECT replace(name, 'a', 'b') FROM processes",
+        "WITH cte AS (SELECT replace(name, 'a', 'b') AS cleaned FROM processes) SELECT cleaned FROM cte",
+    ] {
+        let (st, body) = post(
+            &app,
+            "/api/v1/osquery/queries",
+            Some(&admin),
+            json!({ "sql": ok_sql, "node_ids": [&node_a] }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{ok_sql}: {body}");
     }
 }

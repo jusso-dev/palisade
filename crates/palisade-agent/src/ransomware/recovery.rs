@@ -62,7 +62,8 @@ pub enum ServiceChange {
 /// The technique `command_line` uses to tamper with recovery, if any.
 #[must_use]
 pub fn classify(command_line: &str) -> Option<Technique> {
-    let bounded = command_line.get(..MAX_COMMAND_LINE).unwrap_or(command_line);
+    let end = command_line.floor_char_boundary(MAX_COMMAND_LINE);
+    let bounded = command_line.get(..end).unwrap_or_default();
     let mut text = normalise(bounded);
     for decoded in encoded_payloads(bounded) {
         text.push(' ');
@@ -137,10 +138,12 @@ fn normalise(raw: &str) -> String {
     cleaned
         .split_whitespace()
         .map(|t| {
-            if let Some(switch) = t.strip_prefix(['-', '/']) {
+            if let Some(switch) = t.strip_prefix(['-', '/'])
+                && !switch.contains(['\\', '/'])
+            {
                 return format!("/{switch}");
             }
-            let base = t.rsplit('\\').next().unwrap_or(t);
+            let base = t.rsplit(['\\', '/']).next().unwrap_or(t);
             base.strip_suffix(".exe").unwrap_or(base).to_owned()
         })
         .collect::<Vec<_>>()
@@ -249,35 +252,59 @@ fn classify_powershell(text: &str) -> Option<Technique> {
     None
 }
 
+fn is_encoded_command_switch(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    let Some(name) = lower.strip_prefix(['-', '/']) else {
+        return false;
+    };
+    // PowerShell accepts any prefix of a parameter name, and `-ec`.
+    name == "ec" || (name.starts_with('e') && "encodedcommand".starts_with(name))
+}
+
+fn decode_utf16le_base64(payload: &str) -> Option<String> {
+    let bytes = STANDARD.decode(payload).ok()?;
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
 /// The decoded payloads of PowerShell `-EncodedCommand` switches (and their
 /// abbreviations) in `raw`: base64 of UTF-16LE text.
 fn encoded_payloads(raw: &str) -> Vec<String> {
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '^' | '`'))
+        .collect();
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
     let mut out = Vec::new();
-    for pair in tokens.windows(2) {
-        let [switch, payload] = pair else { continue };
-        let switch = switch.trim_matches('"').to_ascii_lowercase();
-        let Some(name) = switch.strip_prefix(['-', '/']) else {
-            continue;
+    for (i, &token) in tokens.iter().enumerate() {
+        let candidate = if let Some((switch, inline_payload)) = token.split_once(':') {
+            if is_encoded_command_switch(switch) {
+                if !inline_payload.is_empty() {
+                    Some(inline_payload)
+                } else {
+                    tokens.get(i + 1).copied()
+                }
+            } else {
+                None
+            }
+        } else if is_encoded_command_switch(token) {
+            tokens.get(i + 1).copied()
+        } else {
+            None
         };
-        // PowerShell accepts any prefix of a parameter name, and `-ec`.
-        if name != "ec" && !(name.starts_with('e') && "encodedcommand".starts_with(name)) {
-            continue;
-        }
-        let Ok(bytes) = STANDARD.decode(payload.trim_matches('"')) else {
-            continue;
-        };
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        if let Ok(text) = String::from_utf16(&units) {
+
+        if let Some(payload) = candidate
+            && let Some(text) = decode_utf16le_base64(payload)
+        {
             out.push(text);
-        }
-        if out.len() >= 4 {
-            break;
+            if out.len() >= 4 {
+                break;
+            }
         }
     }
     out

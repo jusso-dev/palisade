@@ -1,6 +1,7 @@
+use palisade_policy::scope::Weekday;
 use palisade_policy::storage::{
     ApprovalDecision, DevicePattern, DeviceScope, EncryptionFilter, SerialRule, StorageAccess,
-    StorageAccessRequest, StorageAction, StoragePolicyMode, grant_policy,
+    StorageAccessRequest, StorageAction, StoragePolicyMode, StorageSchedule, grant_policy,
 };
 use palisade_proto::events::{EventType, Outcome};
 
@@ -444,4 +445,128 @@ fn device_fields_strip_control_characters() {
     assert!(f.friendly_name.is_none());
     assert_eq!(f.class, Some(DeviceClass::Optical));
     assert_eq!(f.encryption, None);
+}
+
+#[test]
+fn cached_volume_revalidates_expiring_scheduled_and_user_scoped_policies() {
+    let facts = FakeStorageFacts::default().with_volume("E:", usb_volume(), stick("AA11"), None);
+
+    // 1. User-scoped Deny must NOT be bypassed by a cached volume Allow.
+    let mut user_deny = StoragePolicy::extension_write_block("deny-alice-read", &[]);
+    user_deny.paths.clear();
+    user_deny.access = StorageAccess::Read;
+    user_deny.users = vec!["S-1-5-21-1-2-3-1001".to_owned()];
+
+    let mut ctl = StorageControl::new(
+        "WS01",
+        vec![user_deny],
+        StorageSettings::default(),
+        DeviceRules::default(),
+    );
+    let mounted = ctl.on_mount(&facts, "E:", NOW);
+    assert!(mounted.verdict.needs_per_file);
+    assert!(
+        !ctl.check("E:", r"E:\secret.txt", AccessKind::Read, &user(), NOW)
+            .allowed(),
+        "user-scoped deny must enforce on per-file check even when mount cached Allow"
+    );
+    let bob = Actor {
+        user: Some("S-1-5-21-1-2-3-1002".to_owned()),
+        ..user()
+    };
+    assert!(
+        ctl.check("E:", r"E:\secret.txt", AccessKind::Read, &bob, NOW)
+            .allowed()
+    );
+
+    // 2. Expiring Permit must NOT stay allowed past `expires_at`.
+    let mut expiring_permit = StoragePolicy::extension_write_block("temp-write", &[]);
+    expiring_permit.paths.clear();
+    expiring_permit.action = StorageAction::Permit;
+    expiring_permit.access = StorageAccess::Write;
+    expiring_permit.devices = DeviceScope::Selected(vec![DevicePattern {
+        serial: Some("AA11".to_owned()),
+        ..DevicePattern::default()
+    }]);
+    expiring_permit.expires_at = Some(PolicyTime(NOW.0 + 60));
+
+    ctl.update(
+        vec![expiring_permit],
+        StorageSettings::default(),
+        DeviceRules::default(),
+        NOW,
+    );
+    assert!(ctl.mounted("E:").unwrap().verdict.needs_per_file);
+    assert!(
+        ctl.check(
+            "E:",
+            r"E:\a.txt",
+            AccessKind::Write,
+            &user(),
+            PolicyTime(NOW.0 + 30)
+        )
+        .allowed()
+    );
+    assert!(
+        !ctl.check(
+            "E:",
+            r"E:\a.txt",
+            AccessKind::Write,
+            &user(),
+            PolicyTime(NOW.0 + 60)
+        )
+        .allowed(),
+        "expired permit must fail closed without waiting for remount"
+    );
+
+    // 3. Scheduled Permit must enforce local-time window on every check.
+    let mut scheduled_permit = StoragePolicy::extension_write_block("hours-write", &[]);
+    scheduled_permit.paths.clear();
+    scheduled_permit.action = StorageAction::Permit;
+    scheduled_permit.access = StorageAccess::Write;
+    scheduled_permit.devices = DeviceScope::Selected(vec![DevicePattern {
+        serial: Some("AA11".to_owned()),
+        ..DevicePattern::default()
+    }]);
+    scheduled_permit.schedule = Some(StorageSchedule {
+        days: vec![Weekday::Wed],
+        start_minute: 9 * 60,
+        end_minute: 17 * 60,
+    });
+
+    ctl.update(
+        vec![scheduled_permit],
+        StorageSettings::default(),
+        DeviceRules::default(),
+        NOW,
+    );
+    assert!(ctl.mounted("E:").unwrap().verdict.needs_per_file);
+    assert!(
+        ctl.check_with_local_time(
+            "E:",
+            r"E:\a.txt",
+            AccessKind::Write,
+            &user(),
+            NOW,
+            Some(LocalTime {
+                weekday: Weekday::Wed,
+                minute: 10 * 60,
+            }),
+        )
+        .allowed()
+    );
+    assert!(
+        !ctl.check_with_local_time(
+            "E:",
+            r"E:\a.txt",
+            AccessKind::Write,
+            &user(),
+            NOW,
+            Some(LocalTime {
+                weekday: Weekday::Wed,
+                minute: 18 * 60,
+            }),
+        )
+        .allowed()
+    );
 }

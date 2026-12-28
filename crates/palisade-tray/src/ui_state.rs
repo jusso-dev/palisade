@@ -119,29 +119,144 @@ pub enum ActiveDialog {
     SupportInfo,
 }
 
+/// Maximum permitted browser or custom-menu URL length.
+const MAX_BROWSER_URL_LEN: usize = 2048;
+
 /// Validates a browser or custom-menu URL opened by the tray (#140, #146).
 ///
 /// Permits `https:` (and `mailto:` when `allow_mailto` is true). Strictly
-/// blocks `javascript:`, `file:`, `data:`, `vbscript:`, and control characters.
+/// blocks dangerous schemes (`javascript:`, `file:`, `data:`, `vbscript:`),
+/// control characters, whitespace, quotes, backslashes, shell metacharacters,
+/// userinfo (`@` in HTTPS authority), and malformed hosts or addresses.
 pub fn validate_browser_url(url: &str, allow_mailto: bool) -> Result<(), &'static str> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("URL must not be empty");
+    if url.is_empty() || url.len() > MAX_BROWSER_URL_LEN {
+        return Err("URL must be non-empty and within length limits");
     }
-    if trimmed.chars().any(char::is_control) {
-        return Err("URL must not contain control characters");
+    if url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '\\' | '<' | '>' | '`' | '|' | '^' | '{' | '}'
+            )
+    }) {
+        return Err("URL contains disallowed characters");
     }
-    let Some((scheme, rest)) = trimmed.split_once(':') else {
+    let Some((scheme, rest)) = url.split_once(':') else {
         return Err("URL missing scheme");
     };
     let lower = scheme.to_ascii_lowercase();
     if lower == "mailto" {
-        if allow_mailto && !rest.is_empty() && rest.contains('@') {
-            return Ok(());
+        if !allow_mailto {
+            return Err("mailto URLs are not allowed");
         }
+        return validate_mailto_rest(rest);
+    }
+    validate_post_request_url_template(url, false).map_err(|_| "disallowed URL scheme")?;
+    let Some(after_slashes) = rest.strip_prefix("//") else {
+        return Err("https URL missing authority");
+    };
+    let authority = after_slashes
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    validate_https_authority(authority)
+}
+
+fn validate_https_authority(authority: &str) -> Result<(), &'static str> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err("invalid or empty HTTPS authority");
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return Err("unclosed IPv6 literal in HTTPS authority");
+        };
+        if ipv6.contains('%') || ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid IPv6 host in HTTPS authority");
+        }
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err("unexpected characters after IPv6 host");
+            };
+            validate_port(port_str)?;
+        }
+        return Ok(());
+    }
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port_opt {
+        validate_port(p)?;
+    }
+    validate_dns_or_ipv4_host(host)
+}
+
+fn validate_port(port_str: &str) -> Result<(), &'static str> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid port in URL");
+    }
+    match port_str.parse::<u16>() {
+        Ok(p) if p >= 1 => Ok(()),
+        _ => Err("port out of range in URL"),
+    }
+}
+
+fn validate_dns_or_ipv4_host(host: &str) -> Result<(), &'static str> {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return Err("invalid hostname in URL");
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("invalid hostname label in URL");
+        }
+    }
+    Ok(())
+}
+
+fn validate_mailto_rest(rest: &str) -> Result<(), &'static str> {
+    if rest.is_empty() {
         return Err("invalid or disallowed mailto URL");
     }
-    validate_post_request_url_template(trimmed, false).map_err(|_| "disallowed URL scheme")
+    let (addr, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let Some((local, domain)) = addr.split_once('@') else {
+        return Err("invalid mailto address");
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || domain.is_empty()
+        || !domain.contains('.')
+        || domain.contains('@')
+    {
+        return Err("invalid mailto address");
+    }
+    if !local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return Err("mailto local part contains disallowed characters");
+    }
+    validate_dns_or_ipv4_host(domain).map_err(|_| "invalid mailto domain")?;
+    if let Some(q) = query
+        && (q.is_empty()
+            || !q.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'.' | b'_' | b'~' | b'-' | b'+' | b'=' | b'&' | b'%')
+            }))
+    {
+        return Err("mailto query contains disallowed characters");
+    }
+    Ok(())
 }
 
 /// Formats a remaining countdown duration in seconds for tooltips & dialogs.
@@ -546,5 +661,43 @@ mod tests {
             state.pending_toasts.pop_front(),
             Some(TrayToast::WindowExpired { .. })
         ));
+    }
+
+    #[test]
+    fn validate_browser_url_blocks_argument_injection_and_malformed_hosts() {
+        for ok in [
+            "https://portal.example/help?ticket=1&view=detail",
+            "https://portal.example:8443/path",
+            "https://[2001:db8::1]:443/ok",
+            "mailto:it-support+help@corp.example",
+            "mailto:it@corp.example?subject=Access%20Request",
+        ] {
+            assert!(validate_browser_url(ok, true).is_ok(), "should accept {ok}");
+        }
+        for bad in [
+            "",
+            "https://",
+            "https:///empty-host",
+            "https://trusted.example@evil.example/phish",
+            "https://portal.example/foo --arg",
+            "https://portal.example/\"calc.exe\"",
+            "https://portal.example\\evil",
+            "https://portal.example/`whoami`",
+            "https://portal.example|cmd",
+            "https://portal.example:0/badport",
+            "https://[fe80::1%25eth0]/zone",
+            "mailto:@",
+            "mailto:it@localhost",
+            "mailto:it@corp.example;calc.exe",
+            "mailto:it@corp.example?subject=hi\"calc\"",
+            "mailto:it@corp.example?subject=a b",
+            " https://portal.example/leading-space",
+        ] {
+            assert!(
+                validate_browser_url(bad, true).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+        assert!(validate_browser_url("mailto:it@corp.example", false).is_err());
     }
 }

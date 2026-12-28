@@ -74,7 +74,11 @@ pub const FORBID_AT_ROOT: &[&str] = &[
 /// Crates with an allowlisted module, whose library root therefore keeps
 /// the workspace `deny`: every other top-level module must say
 /// `#![forbid(unsafe_code)]` itself ([`check_module_roots`]).
-pub const MODULE_FORBID_CRATES: &[&str] = &["crates/palisade-agent", "crates/palisade-fileid"];
+pub const MODULE_FORBID_CRATES: &[&str] = &[
+    "crates/palisade-agent",
+    "crates/palisade-fileid",
+    "crates/palisade-tray",
+];
 
 /// The top-level module files of the crate at `crate_dir` among `files`
 /// (repository-relative paths): `src/<name>.rs` and `src/<name>/mod.rs`,
@@ -1299,10 +1303,15 @@ mod tests {
                 "crates/palisade-fileid/src/pe/mod.rs",
                 "#![deny(unsafe_code)]",
             ),
+            f("crates/palisade-tray/src/lib.rs", forbid),
+            f("crates/palisade-tray/src/main.rs", "fn main() {}"),
+            f("crates/palisade-tray/src/ffi.rs", "#![allow(unsafe_code)]"),
+            f("crates/palisade-tray/src/good.rs", forbid),
+            f("crates/palisade-tray/src/bad.rs", "fn f() {}"),
             f("crates/palisade-core/src/x.rs", "fn f() {}"),
         ];
         let v = check_module_roots(&files);
-        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!(v.len(), 3, "{v:?}");
         assert!(
             v[0].starts_with("crates/palisade-agent/src/bad.rs"),
             "{v:?}"
@@ -1311,6 +1320,7 @@ mod tests {
             v[1].starts_with("crates/palisade-fileid/src/pe/mod.rs"),
             "{v:?}"
         );
+        assert!(v[2].starts_with("crates/palisade-tray/src/bad.rs"), "{v:?}");
     }
 
     #[test]

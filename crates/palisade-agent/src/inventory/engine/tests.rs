@@ -718,3 +718,154 @@ fn errors_name_their_source() {
     );
     assert_eq!(SourceError::Other("x".into()).to_string(), "x");
 }
+
+#[test]
+fn incremental_poll_enforces_exclusions_candidates_ads_and_non_executable_drop() {
+    use crate::inventory::entry::StreamSummary;
+
+    struct ScopeTestIdentifier<'v> {
+        files: &'v BTreeMap<u32, (String, bool)>,
+        non_exec_ids: BTreeSet<u32>,
+        streams_by_id: BTreeMap<u32, Vec<StreamSummary>>,
+        identify_calls: Vec<u32>,
+    }
+
+    impl Identifier for ScopeTestIdentifier<'_> {
+        fn identify(&mut self, key: EntryKey) -> Identified {
+            let n = u32::from_le_bytes(key.file_id[..4].try_into().unwrap());
+            self.identify_calls.push(n);
+            if !self.files.contains_key(&n) {
+                return Identified::Gone;
+            }
+            let exec = !self.non_exec_ids.contains(&n);
+            Identified::Known {
+                summary: Box::new(IdentitySummary {
+                    executable_content: Some(exec),
+                    sha256: Some(format!("{n:064x}")),
+                    size: Some(64),
+                    ..IdentitySummary::default()
+                }),
+                user_writable: Some(true),
+            }
+        }
+
+        fn enumerate_streams(&mut self, key: EntryKey, _path: &str) -> Vec<StreamSummary> {
+            let n = u32::from_le_bytes(key.file_id[..4].try_into().unwrap());
+            self.streams_by_id.get(&n).cloned().unwrap_or_default()
+        }
+    }
+
+    let mut scope = InventoryScope::default();
+    scope.exclude_paths.push(r"C:\ProgramData\Excluded".into());
+    let mut vol = FakeVolume::with_journal()
+        .file(1, r"C:\Users\u\tracked.exe")
+        .file(2, r"C:\Users\u\rewritten.exe");
+    let mut store = MemoryStore::default();
+    scanned(&scope, &mut vol, &mut store);
+    assert_eq!(store.keys_on(SERIAL).unwrap(), [key(1), key(2)]);
+
+    // 1. Existing entry moved into excluded path -> tombstoned.
+    vol.files
+        .insert(1, (r"C:\ProgramData\Excluded\tracked.exe".into(), false));
+    // 2. Existing entry overwritten with non-executable content -> dropped.
+    // 3. New file in excluded path -> skipped without identifying.
+    vol.files.insert(
+        3,
+        (r"C:\System Volume Information\secret.exe".into(), false),
+    );
+    // 4. New inert file without executable ADS -> skipped without identifying.
+    vol.files
+        .insert(4, (r"C:\Users\u\budget.pdf".into(), false));
+    // 5. New inert file WITH executable ADS -> kept via ads_scan.
+    vol.files.insert(5, (r"C:\Users\u\notes.txt".into(), false));
+    // 6. New unknown-extension non-executable file (like inventory.sqlite3-wal) -> dropped before store write.
+    vol.files.insert(
+        6,
+        (
+            r"C:\ProgramData\Palisade\inventory.sqlite3-wal".into(),
+            false,
+        ),
+    );
+    // 7. New legitimate executable -> added.
+    vol.files.insert(7, (r"C:\Users\u\good.exe".into(), false));
+
+    vol.changes = vec![
+        change(1, ChangeFlags::RENAMED | ChangeFlags::CLOSED),
+        change(2, ChangeFlags::CONTENT | ChangeFlags::CLOSED),
+        change(3, ChangeFlags::CREATED | ChangeFlags::CLOSED),
+        change(4, ChangeFlags::CREATED | ChangeFlags::CLOSED),
+        change(5, ChangeFlags::CREATED | ChangeFlags::CLOSED),
+        change(6, ChangeFlags::CREATED | ChangeFlags::CLOSED),
+        change(7, ChangeFlags::CREATED | ChangeFlags::CLOSED),
+    ];
+
+    let files = ident(&vol);
+    let mut id = ScopeTestIdentifier {
+        files: &files,
+        non_exec_ids: BTreeSet::from([2, 6]),
+        streams_by_id: BTreeMap::from([(
+            5,
+            vec![StreamSummary {
+                name: "payload.exe".into(),
+                size: 128,
+                executable_content: Some(true),
+            }],
+        )]),
+        identify_calls: Vec::new(),
+    };
+    let mut engine = Engine::new(&scope);
+    let t = Cell::new(0_u64);
+    let clk = || {
+        let now = t.get();
+        (UtcTime(i64::try_from(now).unwrap()), MonotonicTime(now))
+    };
+
+    let _ = engine
+        .poll(&mut vol, &mut store, &mut id, &mut Unthrottled, &clk)
+        .unwrap();
+    t.set(u64::try_from(COALESCE_WINDOW.as_micros()).unwrap() + 1);
+    let PollOutcome::Applied { mut deltas } = engine
+        .poll(&mut vol, &mut store, &mut id, &mut Unthrottled, &clk)
+        .unwrap()
+    else {
+        panic!("expected Applied");
+    };
+    deltas.sort_by_key(|(k, _)| *k);
+
+    assert_eq!(
+        deltas,
+        vec![
+            (key(1), DeltaKind::Deleted),
+            (key(2), DeltaKind::Deleted),
+            (key(5), DeltaKind::Added),
+            (key(7), DeltaKind::Added),
+        ]
+    );
+
+    // Excluded move tombstoned (and keeps original non-excluded path).
+    let moved = store.get(&key(1)).unwrap().unwrap();
+    assert_eq!(moved.state, EntryState::Deleted);
+    assert_eq!(moved.path, r"C:\Users\u\tracked.exe");
+
+    // Rewritten non-executable entry dropped; excluded, inert, and sqlite WAL never stored.
+    assert!(store.get(&key(2)).unwrap().is_none());
+    assert!(store.get(&key(3)).unwrap().is_none());
+    assert!(store.get(&key(4)).unwrap().is_none());
+    assert!(store.get(&key(6)).unwrap().is_none());
+
+    // Excluded and inert files were never opened by `identify`.
+    assert!(!id.identify_calls.contains(&1));
+    assert!(!id.identify_calls.contains(&3));
+    assert!(!id.identify_calls.contains(&4));
+
+    // Inert file with executable ADS and legitimate executable were persisted.
+    let ads_entry = store.get(&key(5)).unwrap().unwrap();
+    assert!(
+        ads_entry
+            .identity
+            .as_ref()
+            .unwrap()
+            .has_executable_content()
+    );
+    assert!(store.get(&key(7)).unwrap().is_some());
+}

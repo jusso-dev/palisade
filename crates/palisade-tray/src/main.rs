@@ -9,10 +9,18 @@ mod ffi;
 
 #[cfg(windows)]
 fn main() -> ExitCode {
-    let Ok(Some(_single_instance)) = ffi::SingleInstanceMutex::acquire() else {
-        // Another tray instance is already running in this interactive session,
-        // or the OS mutex could not be acquired.
-        return ExitCode::SUCCESS;
+    let _single_instance = match ffi::SingleInstanceMutex::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            // Another tray instance for this user is already running in this session.
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            // Surface ERROR_ACCESS_DENIED or other OS failures instead of silently
+            // exiting 0 (which would allow a squatted mutex to suppress tamper alerts).
+            eprintln!("palisade-tray: cannot acquire single-instance mutex: {err}");
+            return ExitCode::FAILURE;
+        }
     };
     let Ok(mut tray) = ffi::WarningIcon::new() else {
         return ExitCode::FAILURE;

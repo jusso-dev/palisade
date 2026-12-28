@@ -28,8 +28,9 @@ use super::kms::{
 };
 use super::trust::{TrustRuleError, TrustRuleProposal, TrustRuleRequest, generate_trust_rule};
 use super::tsa::{
-    TimestampRequest, TimestampToken, TsaConfig, TsaError, issue_timestamp_token,
-    verify_timestamp_token,
+    ExternalTsaClient, TimestampRequest, TimestampToken, TsaConfig, TsaError, TsaTokenSource,
+    issue_internal_fallback_timestamp_token, issue_timestamp_token,
+    verify_external_timestamp_token, verify_timestamp_token,
 };
 use crate::mgmt::tracked::{
     Part, Tenants, TouchCell, TouchMap, Tracked, TrackedGuard, lock_tracked,
@@ -676,6 +677,7 @@ struct SigningCore {
 pub struct SigningCaService {
     keystore: Arc<dyn KeyStore>,
     scanner: Arc<dyn MalwareScanner>,
+    tsa_client: ExternalTsaClient,
     /// Set by the program, not by administrators.
     rate_config: Mutex<SigningRateAndAnomalyConfig>,
     tenants: Tracked<BTreeMap<String, TenantSigningState>>,
@@ -705,6 +707,7 @@ impl SigningCaService {
         Self {
             keystore,
             scanner: Arc::new(NoOpMalwareScanner),
+            tsa_client: ExternalTsaClient::new(),
             rate_config: Mutex::new(SigningRateAndAnomalyConfig::default()),
             tenants: Tracked::default(),
             fast_kdf_for_tests: false,
@@ -724,6 +727,7 @@ impl SigningCaService {
         Self {
             keystore,
             scanner: Arc::new(NoOpMalwareScanner),
+            tsa_client: ExternalTsaClient::new(),
             rate_config: Mutex::new(SigningRateAndAnomalyConfig::default()),
             tenants: Tracked::default(),
             fast_kdf_for_tests: true,
@@ -735,6 +739,19 @@ impl SigningCaService {
     pub fn with_malware_scanner(mut self, scanner: Arc<dyn MalwareScanner>) -> Self {
         self.scanner = scanner;
         self
+    }
+
+    /// Replaces the external RFC 3161 TSA HTTP client (builder pattern).
+    #[must_use]
+    pub fn with_external_tsa_client(mut self, tsa_client: ExternalTsaClient) -> Self {
+        self.tsa_client = tsa_client;
+        self
+    }
+
+    /// Returns a reference to the external RFC 3161 TSA HTTP client.
+    #[must_use]
+    pub fn external_tsa_client(&self) -> &ExternalTsaClient {
+        &self.tsa_client
     }
 
     /// Updates rate-limit and anomaly thresholds.
@@ -966,7 +983,9 @@ impl SigningCaService {
 
     /// Configures internal vs external TSA mode for a tenant.
     pub fn set_tsa_config(&self, tenant_id: &str, config: TsaConfig) -> Result<(), TsaError> {
-        config.validate()?;
+        if let TsaConfig::External { url, .. } = &config {
+            let _ = self.tsa_client.validate_url(url)?;
+        }
         let mut guard = self.lock_tenants();
         guard
             .entry(tenant_id.to_owned())
@@ -976,7 +995,24 @@ impl SigningCaService {
         Ok(())
     }
 
-    /// Issues an RFC 3161-style signed timestamp token over a message imprint.
+    /// Returns the configured TSA mode for a tenant.
+    #[must_use]
+    pub fn tsa_config(&self, tenant_id: &str) -> TsaConfig {
+        self.lock_tenants()
+            .get(tenant_id)
+            .map(|t| t.core.tsa_config.clone())
+            .unwrap_or_default()
+    }
+
+    /// Issues an RFC 3161-style signed timestamp token synchronously.
+    ///
+    /// For tenants configured with [`TsaConfig::External`] (or requests with
+    /// `external_tsa_url`), prefer [`Self::issue_timestamp_async`]. The
+    /// synchronous path never silently forges an internal signature claiming
+    /// an external URL succeeded: it returns an error unless
+    /// `fallback_to_internal: true` is configured, in which case the returned
+    /// token carries [`TsaTokenSource::InternalFallback`] and
+    /// `external_tsa_url: None`.
     pub fn issue_timestamp(
         &self,
         tenant_id: &str,
@@ -985,29 +1021,94 @@ impl SigningCaService {
     ) -> Result<TimestampToken, TsaError> {
         let mut guard = self.lock_tenants();
         let t = guard.get_mut(tenant_id).ok_or(TsaError::TsaNotConfigured)?;
-        let ca = t.core.ca.as_ref().ok_or(TsaError::TsaNotConfigured)?;
-        let tsa_id = ca
-            .tsa_cert_id
-            .as_deref()
-            .ok_or(TsaError::TsaNotConfigured)?;
-        let tsa_cert = ca
-            .certs
-            .get(tsa_id)
-            .ok_or(TsaError::TsaNotConfigured)?
-            .clone();
-
-        t.core.tsa_serial = t.core.tsa_serial.saturating_add(1);
-        let serial = t.core.tsa_serial;
-        let mut effective_req = req.clone();
-        if effective_req.external_tsa_url.is_none()
-            && let TsaConfig::External { url, .. } = &t.core.tsa_config
+        if let Some((url, fallback_to_internal)) =
+            resolve_external_tsa_target(&t.core.tsa_config, req.external_tsa_url.as_deref())
         {
-            effective_req.external_tsa_url = Some(url.clone());
+            let _ = self.tsa_client.validate_url(&url)?;
+            if !fallback_to_internal {
+                return Err(TsaError::ExternalTsaFailed(
+                    "external TSA requires async timestamp issuance (fallback_to_internal is false)"
+                        .to_owned(),
+                ));
+            }
+            let (tsa_cert, serial) = next_internal_tsa_cert_and_serial(t)?;
+            let mut internal_req = req.clone();
+            internal_req.external_tsa_url = None;
+            return issue_internal_fallback_timestamp_token(
+                &tsa_cert,
+                &self.keystore,
+                &internal_req,
+                serial,
+                now_secs,
+                "synchronous timestamp call cannot contact external TSA; fell back to internal TSA"
+                    .to_owned(),
+            );
         }
-        issue_timestamp_token(&tsa_cert, &self.keystore, &effective_req, serial, now_secs)
+
+        let (tsa_cert, serial) = next_internal_tsa_cert_and_serial(t)?;
+        issue_timestamp_token(&tsa_cert, &self.keystore, req, serial, now_secs)
     }
 
-    /// Verifies a previously issued [`TimestampToken`] against the tenant's TSA cert.
+    /// Issues an RFC 3161 timestamp token asynchronously, contacting the
+    /// configured external HTTPS RFC 3161 TSA (guarded by [`ExternalTsaClient`])
+    /// when external mode or a per-request `external_tsa_url` is active, and
+    /// falling back to the internal TSA only when `fallback_to_internal` is
+    /// enabled and the failure is not an SSRF/validation refusal.
+    pub async fn issue_timestamp_async(
+        &self,
+        tenant_id: &str,
+        req: &TimestampRequest,
+        now_secs: i64,
+    ) -> Result<TimestampToken, TsaError> {
+        let (ext_url, fallback_to_internal) = {
+            let mut guard = self.lock_tenants();
+            let tsa_config = guard
+                .get(tenant_id)
+                .map(|t| t.core.tsa_config.clone())
+                .unwrap_or_default();
+            let Some(target) =
+                resolve_external_tsa_target(&tsa_config, req.external_tsa_url.as_deref())
+            else {
+                let t = guard.get_mut(tenant_id).ok_or(TsaError::TsaNotConfigured)?;
+                let (tsa_cert, serial) = next_internal_tsa_cert_and_serial(t)?;
+                return issue_timestamp_token(&tsa_cert, &self.keystore, req, serial, now_secs);
+            };
+            target
+        };
+
+        match self.tsa_client.request_timestamp(&ext_url, req).await {
+            Ok(token) => Ok(token),
+            Err(err) => {
+                if !fallback_to_internal || !is_fallback_eligible_tsa_error(&err) {
+                    return Err(err);
+                }
+                let mut guard = self.lock_tenants();
+                let t = guard.get_mut(tenant_id).ok_or_else(|| {
+                    TsaError::ExternalTsaFailed(format!(
+                        "{err}; internal fallback TSA is not configured"
+                    ))
+                })?;
+                let (tsa_cert, serial) = next_internal_tsa_cert_and_serial(t).map_err(|_| {
+                    TsaError::ExternalTsaFailed(format!(
+                        "{err}; internal fallback TSA certificate is not configured"
+                    ))
+                })?;
+                let mut internal_req = req.clone();
+                internal_req.external_tsa_url = None;
+                issue_internal_fallback_timestamp_token(
+                    &tsa_cert,
+                    &self.keystore,
+                    &internal_req,
+                    serial,
+                    now_secs,
+                    err.to_string(),
+                )
+            }
+        }
+    }
+
+    /// Verifies a previously issued [`TimestampToken`] (internal, internal
+    /// fallback, or external RFC 3161 CMS token).
     pub fn verify_timestamp(
         &self,
         tenant_id: &str,
@@ -1016,6 +1117,14 @@ impl SigningCaService {
         expected_hash_alg: DigestAlgorithm,
         expected_nonce: Option<u64>,
     ) -> Result<(), TsaError> {
+        if token.source == TsaTokenSource::External {
+            return verify_external_timestamp_token(
+                token,
+                expected_imprint_hex,
+                expected_hash_alg,
+                expected_nonce,
+            );
+        }
         let guard = self.lock_tenants();
         let ca = guard
             .get(tenant_id)
@@ -1265,6 +1374,7 @@ impl SigningCaService {
             t,
             tenant_id,
             &self.keystore,
+            &self.tsa_client,
             &cert,
             job_id,
             req.format,
@@ -1280,13 +1390,331 @@ impl SigningCaService {
         Ok(signed)
     }
 
-    /// Second-person approval for a pending release-tier signing job.
-    /// Enforces separation of duties (`approver_id != job.requester.id()`).
+    /// Asynchronous counterpart of [`Self::submit_signing_job`] that contacts
+    /// an external RFC 3161 TSA over HTTP(S) without holding internal locks
+    /// across network I/O.
+    pub async fn submit_signing_job_async(
+        &self,
+        tenant_id: &str,
+        requester: SigningRequester,
+        req: SubmitSigningJobRequest,
+        now_secs: i64,
+    ) -> Result<SigningJobRecord, SigningError> {
+        let rate_cfg = self
+            .rate_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+
+        // Phase 1 (under lock): validate rate limit, cert, input, policy, and two-person gate.
+        let (
+            cert,
+            job_id,
+            format,
+            digest_only,
+            metadata,
+            signed_metadata,
+            exec,
+            anomalies,
+            tsa_cfg,
+        ) = {
+            let mut guard = self.lock_tenants();
+            let t = guard.entry(tenant_id.to_owned()).or_default();
+
+            let req_window = t
+                .core
+                .requester_windows
+                .entry(requester.id().to_owned())
+                .or_default();
+            while req_window
+                .front()
+                .is_some_and(|&ts| now_secs.saturating_sub(ts) >= rate_cfg.rate_window_secs)
+            {
+                let _ = req_window.pop_front();
+            }
+            if req_window.len() >= rate_cfg.max_jobs_per_window {
+                let oldest = req_window.front().copied().unwrap_or(now_secs);
+                let retry_after = rate_cfg
+                    .rate_window_secs
+                    .saturating_sub(now_secs.saturating_sub(oldest))
+                    .max(1);
+                append_signing_audit(
+                    t,
+                    tenant_id,
+                    None,
+                    &req.signing_cert_id,
+                    &requester,
+                    "denied",
+                    Some(format!("rate limit exceeded (retry after {retry_after}s)")),
+                    None,
+                    None,
+                    &req.metadata,
+                    Vec::new(),
+                    now_secs,
+                );
+                return Err(SigningError::RateLimited {
+                    retry_after_secs: retry_after,
+                });
+            }
+            req_window.push_back(now_secs);
+
+            let cert = {
+                let ca = t.core.ca.as_ref().ok_or(CaError::CaNotConfigured)?;
+                ca.certs
+                    .get(&req.signing_cert_id)
+                    .ok_or_else(|| CaError::CertificateNotFound(req.signing_cert_id.clone()))?
+                    .clone()
+            };
+
+            let DecodedSigningInput {
+                digest_only,
+                payload_bytes,
+                pre_sign_sha256,
+                digest_alg,
+            } = match decode_signing_input(&req, &cert) {
+                Ok(v) => v,
+                Err(err) => {
+                    append_signing_audit(
+                        t,
+                        tenant_id,
+                        None,
+                        &cert.id,
+                        &requester,
+                        "denied",
+                        Some(err.to_string()),
+                        None,
+                        None,
+                        &req.metadata,
+                        Vec::new(),
+                        now_secs,
+                    );
+                    return Err(err);
+                }
+            };
+
+            let anomalies =
+                detect_anomalies(t, &cert, &requester, &req.metadata, &rate_cfg, now_secs);
+
+            if let Err(err) = evaluate_pre_sign_policy(
+                &cert,
+                &requester,
+                &req,
+                payload_bytes.as_deref(),
+                &pre_sign_sha256,
+                self.scanner.as_ref(),
+                now_secs,
+            ) {
+                t.core.job_seq = t.core.job_seq.saturating_add(1);
+                let denied_id = format!("signjob-{:06}", t.core.job_seq);
+                let denied_record = SigningJobRecord {
+                    id: denied_id.clone(),
+                    tenant_id: tenant_id.to_owned(),
+                    signing_cert_id: cert.id.clone(),
+                    signing_cert_cn: cert.subject_cn.clone(),
+                    format: req.format,
+                    digest_only,
+                    requester: requester.clone(),
+                    metadata: req.metadata.clone(),
+                    signed_metadata: req.signed_metadata.clone(),
+                    status: SigningJobStatus::Denied,
+                    created_at_secs: now_secs,
+                    completed_at_secs: Some(now_secs),
+                    approved_by: None,
+                    decision_reason: Some(err.to_string()),
+                    output: None,
+                    anomalies: anomalies.clone(),
+                };
+                t.jobs.insert(denied_id.clone(), denied_record);
+                append_signing_audit(
+                    t,
+                    tenant_id,
+                    Some(denied_id),
+                    &cert.id,
+                    &requester,
+                    "denied",
+                    Some(err.to_string()),
+                    Some(pre_sign_sha256),
+                    None,
+                    &req.metadata,
+                    anomalies,
+                    now_secs,
+                );
+                return Err(err);
+            }
+
+            t.core.job_seq = t.core.job_seq.saturating_add(1);
+            let job_id = format!("signjob-{:06}", t.core.job_seq);
+
+            if cert.signing_policy.require_two_person_approval {
+                let pending = SigningJobRecord {
+                    id: job_id.clone(),
+                    tenant_id: tenant_id.to_owned(),
+                    signing_cert_id: cert.id.clone(),
+                    signing_cert_cn: cert.subject_cn.clone(),
+                    format: req.format,
+                    digest_only,
+                    requester: requester.clone(),
+                    metadata: req.metadata.clone(),
+                    signed_metadata: req.signed_metadata.clone(),
+                    status: SigningJobStatus::PendingApproval,
+                    created_at_secs: now_secs,
+                    completed_at_secs: None,
+                    approved_by: None,
+                    decision_reason: Some(
+                        "awaiting second-person release-tier approval".to_owned(),
+                    ),
+                    output: None,
+                    anomalies: anomalies.clone(),
+                };
+                t.jobs.insert(job_id.clone(), pending.clone());
+                t.pending_exec.insert(
+                    job_id.clone(),
+                    PendingExecutionData {
+                        input: req.input,
+                        digest_algorithm: digest_alg,
+                        timestamp: req.timestamp,
+                        external_tsa_url: req.external_tsa_url,
+                        pre_sign_sha256: pre_sign_sha256.clone(),
+                        payload_bytes,
+                    },
+                );
+                append_signing_audit(
+                    t,
+                    tenant_id,
+                    Some(job_id),
+                    &cert.id,
+                    &requester,
+                    "pending_approval",
+                    None,
+                    Some(pre_sign_sha256),
+                    None,
+                    &req.metadata,
+                    anomalies,
+                    now_secs,
+                );
+                return Ok(pending);
+            }
+
+            let exec = PendingExecutionData {
+                input: req.input,
+                digest_algorithm: digest_alg,
+                timestamp: req.timestamp,
+                external_tsa_url: req.external_tsa_url,
+                pre_sign_sha256,
+                payload_bytes,
+            };
+            let tsa_cfg = t.core.tsa_config.clone();
+            (
+                cert,
+                job_id,
+                req.format,
+                digest_only,
+                req.metadata,
+                req.signed_metadata,
+                exec,
+                anomalies,
+                tsa_cfg,
+            )
+        };
+
+        // Phase 2 (no lock held): sign artefact and optionally fetch external RFC 3161 timestamp.
+        let computed = compute_signature_artifact(
+            &self.keystore,
+            &cert,
+            format,
+            digest_only,
+            &metadata,
+            signed_metadata,
+            &exec,
+            now_secs,
+        )?;
+
+        let timestamp_token = if exec.timestamp {
+            self.fetch_job_timestamp_async(
+                tenant_id,
+                &tsa_cfg,
+                exec.external_tsa_url.as_deref(),
+                &computed.sig_imprint_hex,
+                exec.digest_algorithm,
+                now_secs,
+            )
+            .await?
+        } else {
+            None
+        };
+
+        // Phase 3 (under lock): re-verify live cert is still active/valid after any
+        // async TSA wait, then persist signed job, artefact index, and audit chain.
+        let mut guard = self.lock_tenants();
+        let t = guard.entry(tenant_id.to_owned()).or_default();
+        ensure_live_cert_active(t, &cert.id, now_secs)?;
+        finalize_signing_job(
+            t,
+            tenant_id,
+            &cert,
+            job_id,
+            format,
+            digest_only,
+            requester,
+            metadata,
+            exec,
+            computed,
+            timestamp_token,
+            anomalies,
+            None,
+            now_secs,
+        )
+    }
+
+    /// Second-person approval for a pending signing job.
+    /// Enforces separation of duties (`approver_id != job.requester.id()`),
+    /// certificate validity (`not_before_secs <= now_secs <= not_after_secs`),
+    /// and fresh step-up MFA for release-tier certificates.
+    ///
+    /// For HTTP/interactive approvals (which unconditionally require fresh
+    /// step-up MFA), use [`Self::approve_signing_job_with_mfa`].
     pub fn approve_signing_job(
         &self,
         tenant_id: &str,
         job_id: &str,
         approver_id: &str,
+        now_secs: i64,
+    ) -> Result<SigningJobRecord, SigningError> {
+        self.approve_signing_job_inner(tenant_id, job_id, approver_id, None, false, now_secs)
+    }
+
+    /// Second-person approval for a pending signing job with an explicit
+    /// approver step-up MFA verification timestamp.
+    ///
+    /// Enforces separation of duties (`approver_id != job.requester.id()`),
+    /// certificate validity (`not_before_secs <= now_secs <= not_after_secs`),
+    /// and unconditionally requires fresh step-up MFA
+    /// (`0 <= now_secs - mfa_ts <= max_mfa_age_secs`).
+    pub fn approve_signing_job_with_mfa(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        approver_id: &str,
+        approver_mfa_verified_at_secs: Option<i64>,
+        now_secs: i64,
+    ) -> Result<SigningJobRecord, SigningError> {
+        self.approve_signing_job_inner(
+            tenant_id,
+            job_id,
+            approver_id,
+            approver_mfa_verified_at_secs,
+            true,
+            now_secs,
+        )
+    }
+
+    fn approve_signing_job_inner(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        approver_id: &str,
+        approver_mfa_verified_at_secs: Option<i64>,
+        require_mfa: bool,
         now_secs: i64,
     ) -> Result<SigningJobRecord, SigningError> {
         let mut guard = self.lock_tenants();
@@ -1317,10 +1745,34 @@ impl SigningCaService {
             .and_then(|ca| ca.certs.get(&job.signing_cert_id))
             .ok_or_else(|| CaError::CertificateNotFound(job.signing_cert_id.clone()))?
             .clone();
-        if cert.status != CertificateStatus::Active || now_secs > cert.not_after_secs {
+        if cert.status != CertificateStatus::Active
+            || now_secs < cert.not_before_secs
+            || now_secs > cert.not_after_secs
+        {
             return Err(SigningError::PolicyDenied(
                 "signing certificate is no longer active or valid".to_owned(),
             ));
+        }
+
+        let max_age = cert
+            .signing_policy
+            .max_mfa_age_secs
+            .clamp(60, MAX_HUMAN_MFA_CACHE_SECS);
+        if cert.signing_policy.release_tier
+            || require_mfa
+            || approver_mfa_verified_at_secs.is_some()
+        {
+            let Some(mfa_ts) = approver_mfa_verified_at_secs else {
+                return Err(SigningError::MfaStepUpRequired {
+                    max_age_secs: max_age,
+                });
+            };
+            let age = now_secs.saturating_sub(mfa_ts);
+            if age < 0 || age > max_age {
+                return Err(SigningError::MfaStepUpRequired {
+                    max_age_secs: max_age,
+                });
+            }
         }
 
         let mut exec = t.pending_exec.remove(job_id).ok_or_else(|| {
@@ -1332,6 +1784,7 @@ impl SigningCaService {
             t,
             tenant_id,
             &self.keystore,
+            &self.tsa_client,
             &cert,
             job.id,
             job.format,
@@ -1344,6 +1797,221 @@ impl SigningCaService {
             Some(approver_id.to_owned()),
             now_secs,
         )
+    }
+
+    /// Asynchronous counterpart of [`Self::approve_signing_job_with_mfa`] that
+    /// contacts an external RFC 3161 TSA over HTTP(S) without holding locks
+    /// across network I/O and keeps the pending job intact if the external TSA
+    /// fails.
+    pub async fn approve_signing_job_with_mfa_async(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        approver_id: &str,
+        approver_mfa_verified_at_secs: Option<i64>,
+        now_secs: i64,
+    ) -> Result<SigningJobRecord, SigningError> {
+        let (job, cert, mut exec, tsa_cfg) = {
+            let guard = self.lock_tenants();
+            let t = guard
+                .get(tenant_id)
+                .ok_or_else(|| SigningError::JobNotFound(job_id.to_owned()))?;
+            let job = t
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| SigningError::JobNotFound(job_id.to_owned()))?
+                .clone();
+
+            if job.status != SigningJobStatus::PendingApproval {
+                return Err(SigningError::ApprovalError(format!(
+                    "job '{job_id}' is not pending approval"
+                )));
+            }
+            if approver_id.trim().is_empty() || approver_id == job.requester.id() {
+                return Err(SigningError::ApprovalError(
+                    "separation of duties: requester cannot approve their own signing job"
+                        .to_owned(),
+                ));
+            }
+
+            let cert = t
+                .core
+                .ca
+                .as_ref()
+                .and_then(|ca| ca.certs.get(&job.signing_cert_id))
+                .ok_or_else(|| CaError::CertificateNotFound(job.signing_cert_id.clone()))?
+                .clone();
+            if cert.status != CertificateStatus::Active
+                || now_secs < cert.not_before_secs
+                || now_secs > cert.not_after_secs
+            {
+                return Err(SigningError::PolicyDenied(
+                    "signing certificate is no longer active or valid".to_owned(),
+                ));
+            }
+
+            let max_age = cert
+                .signing_policy
+                .max_mfa_age_secs
+                .clamp(60, MAX_HUMAN_MFA_CACHE_SECS);
+            let Some(mfa_ts) = approver_mfa_verified_at_secs else {
+                return Err(SigningError::MfaStepUpRequired {
+                    max_age_secs: max_age,
+                });
+            };
+            let age = now_secs.saturating_sub(mfa_ts);
+            if age < 0 || age > max_age {
+                return Err(SigningError::MfaStepUpRequired {
+                    max_age_secs: max_age,
+                });
+            }
+
+            let exec = t
+                .pending_exec
+                .get(job_id)
+                .ok_or_else(|| {
+                    SigningError::ApprovalError("pending job execution payload missing".to_owned())
+                })?
+                .clone();
+            (job, cert, exec, t.core.tsa_config.clone())
+        };
+
+        exec.decode_payload()?;
+
+        let computed = compute_signature_artifact(
+            &self.keystore,
+            &cert,
+            job.format,
+            job.digest_only,
+            &job.metadata,
+            job.signed_metadata.clone(),
+            &exec,
+            now_secs,
+        )?;
+
+        let timestamp_token = if exec.timestamp {
+            self.fetch_job_timestamp_async(
+                tenant_id,
+                &tsa_cfg,
+                exec.external_tsa_url.as_deref(),
+                &computed.sig_imprint_hex,
+                exec.digest_algorithm,
+                now_secs,
+            )
+            .await?
+        } else {
+            None
+        };
+
+        let mut guard = self.lock_tenants();
+        let t = guard
+            .get_mut(tenant_id)
+            .ok_or_else(|| SigningError::JobNotFound(job_id.to_owned()))?;
+        let current_status = t
+            .jobs
+            .get(job_id)
+            .ok_or_else(|| SigningError::JobNotFound(job_id.to_owned()))?
+            .status;
+        if current_status != SigningJobStatus::PendingApproval {
+            return Err(SigningError::ApprovalError(format!(
+                "job '{job_id}' is not pending approval"
+            )));
+        }
+        ensure_live_cert_active(t, &cert.id, now_secs)?;
+        let _ = t.pending_exec.remove(job_id);
+
+        finalize_signing_job(
+            t,
+            tenant_id,
+            &cert,
+            job.id,
+            job.format,
+            job.digest_only,
+            job.requester,
+            job.metadata,
+            exec,
+            computed,
+            timestamp_token,
+            job.anomalies,
+            Some(approver_id.to_owned()),
+            now_secs,
+        )
+    }
+
+    async fn fetch_job_timestamp_async(
+        &self,
+        tenant_id: &str,
+        tsa_cfg: &TsaConfig,
+        req_external_url: Option<&str>,
+        sig_imprint_hex: &str,
+        digest_algorithm: DigestAlgorithm,
+        now_secs: i64,
+    ) -> Result<Option<TimestampToken>, SigningError> {
+        if let Some((ext_url, fallback_to_internal)) =
+            resolve_external_tsa_target(tsa_cfg, req_external_url)
+        {
+            let ts_req = TimestampRequest {
+                message_imprint_hex: sig_imprint_hex.to_owned(),
+                hash_algorithm: digest_algorithm,
+                nonce: None,
+                external_tsa_url: None,
+            };
+            match self.tsa_client.request_timestamp(&ext_url, &ts_req).await {
+                Ok(tok) => return Ok(Some(tok)),
+                Err(err) => {
+                    if !fallback_to_internal || !is_fallback_eligible_tsa_error(&err) {
+                        return Err(SigningError::Tsa(err));
+                    }
+                    let mut guard = self.lock_tenants();
+                    let t = guard.get_mut(tenant_id).ok_or_else(|| {
+                        SigningError::Tsa(TsaError::ExternalTsaFailed(format!(
+                            "{err}; internal fallback TSA is not configured"
+                        )))
+                    })?;
+                    let (tsa_cert, ts_serial) =
+                        next_internal_tsa_cert_and_serial(t).map_err(|_| {
+                            SigningError::Tsa(TsaError::ExternalTsaFailed(format!(
+                                "{err}; internal fallback TSA certificate is not configured"
+                            )))
+                        })?;
+                    let fb_req = TimestampRequest {
+                        message_imprint_hex: sig_imprint_hex.to_owned(),
+                        hash_algorithm: digest_algorithm,
+                        nonce: Some(ts_serial),
+                        external_tsa_url: None,
+                    };
+                    return Ok(Some(issue_internal_fallback_timestamp_token(
+                        &tsa_cert,
+                        &self.keystore,
+                        &fb_req,
+                        ts_serial,
+                        now_secs,
+                        err.to_string(),
+                    )?));
+                }
+            }
+        }
+
+        let mut guard = self.lock_tenants();
+        let Some(t) = guard.get_mut(tenant_id) else {
+            return Ok(None);
+        };
+        let Ok((tsa_cert, ts_serial)) = next_internal_tsa_cert_and_serial(t) else {
+            return Ok(None);
+        };
+        let ts_req = TimestampRequest {
+            message_imprint_hex: sig_imprint_hex.to_owned(),
+            hash_algorithm: digest_algorithm,
+            nonce: Some(ts_serial),
+            external_tsa_url: None,
+        };
+        Ok(Some(issue_timestamp_token(
+            &tsa_cert,
+            &self.keystore,
+            &ts_req,
+            ts_serial,
+            now_secs,
+        )?))
     }
 
     /// Rejects a pending release-tier signing job.
@@ -1672,19 +2340,17 @@ fn evaluate_pre_sign_policy(
 
     // 5. Per-cert RBAC: allowed repositories.
     if !policy.allowed_repositories.is_empty() {
-        let repo = req
-            .metadata
-            .repository
-            .as_deref()
-            .or(match requester {
-                SigningRequester::MachineWorkload { repository, .. } => repository.as_deref(),
-                SigningRequester::Human { .. } => None,
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let repo = match requester {
+            // For machine workloads, trust ONLY the server-bound repository claim
+            // on the workload identity — never untrusted `req.metadata.repository`.
+            SigningRequester::MachineWorkload { repository, .. } => repository.as_deref(),
+            SigningRequester::Human { .. } => req.metadata.repository.as_deref(),
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
         let Some(repo) = repo else {
             return Err(SigningError::PolicyDenied(
-                "repository metadata is required by this certificate's policy".to_owned(),
+                "verified repository claim is required by this certificate's policy".to_owned(),
             ));
         };
         if !policy
@@ -1726,7 +2392,7 @@ fn evaluate_pre_sign_policy(
         }
     }
 
-    // 7. MSIX publisher must match certificate subject.
+    // 7. MSIX publisher must match certificate subject via exact CN= RDN equality.
     if req.format == SigningFormat::Msix
         && let Some(msix_pub) = req
             .metadata
@@ -1734,8 +2400,7 @@ fn evaluate_pre_sign_policy(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        && !msix_pub.eq_ignore_ascii_case(&cert.subject_cn)
-        && !msix_pub.contains(&cert.subject_cn)
+        && !msix_publisher_matches_cn(msix_pub, &cert.subject_cn)
     {
         return Err(SigningError::PolicyDenied(format!(
             "MSIX manifest publisher '{msix_pub}' does not match certificate subject '{}'",
@@ -1793,6 +2458,118 @@ fn evaluate_pre_sign_policy(
     }
 
     Ok(())
+}
+
+/// Parses an MSIX manifest Publisher Distinguished Name (RFC 4514) and checks
+/// that it contains exactly one `CN=` (or X.500 `id-at-commonName` OID `2.5.4.3`)
+/// RDN whose unescaped value equals `subject_cn` (case-insensitively).
+/// Multi-valued RDNs (`+` outside quotes/escapes) and malformed values
+/// (unescaped `=` or embedded `"`) are rejected. Plain non-DN strings (no `=`)
+/// must equal `subject_cn` exactly.
+fn msix_publisher_matches_cn(msix_pub: &str, subject_cn: &str) -> bool {
+    let expected = subject_cn.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let trimmed = msix_pub.trim();
+    if !trimmed.contains('=') {
+        return trimmed.eq_ignore_ascii_case(expected);
+    }
+
+    let Some(rdns) = split_dn_rdns(trimmed) else {
+        return false;
+    };
+    let mut matched_cn: Option<String> = None;
+    for rdn in rdns {
+        let Some((raw_attr, raw_val)) = rdn.split_once('=') else {
+            return false;
+        };
+        let attr = raw_attr.trim();
+        if attr.is_empty() {
+            return false;
+        }
+        let Some(val) = unescape_dn_value(raw_val) else {
+            return false;
+        };
+        if is_cn_attr(attr) {
+            if matched_cn.is_some() {
+                // Reject ambiguous multiple CN= / 2.5.4.3= RDNs.
+                return false;
+            }
+            matched_cn = Some(val);
+        }
+    }
+    matched_cn.is_some_and(|cn| cn.eq_ignore_ascii_case(expected))
+}
+
+fn is_cn_attr(attr: &str) -> bool {
+    attr.eq_ignore_ascii_case("CN") || attr == "2.5.4.3" || attr.eq_ignore_ascii_case("OID.2.5.4.3")
+}
+
+fn split_dn_rdns(dn: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in dn.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            // Reject multi-valued RDNs (unescaped `+` outside quotes) so
+            // `O=Acme+CN=Attacker, CN=<subject_cn>` can never slip past.
+            '+' if !in_quotes => return None,
+            ',' if !in_quotes => {
+                let seg = dn[start..idx].trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                parts.push(seg);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    let tail = dn[start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    parts.push(tail);
+    Some(parts)
+}
+
+fn unescape_dn_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (quoted, inner) = if trimmed.starts_with('"') {
+        (true, trimmed.strip_prefix('"')?.strip_suffix('"')?)
+    } else {
+        (false, trimmed)
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let next = chars.next()?;
+            out.push(next);
+        } else if ch == '"' || (!quoted && ch == '=') {
+            // Reject unescaped embedded quotes (e.g. `O="a""b"`) or unescaped `=`
+            // inside unquoted values (e.g. `O=a=b`).
+            return None;
+        } else {
+            out.push(ch);
+        }
+    }
+    let out = out.trim().to_owned();
+    (!out.is_empty()).then_some(out)
 }
 
 fn detect_existing_foreign_signature(
@@ -1906,17 +2683,15 @@ fn detect_anomalies(
 
     // 2. Off-pipeline signing anomaly.
     if !cert.signing_policy.expected_pipelines.is_empty() {
-        let pipeline = metadata
-            .pipeline_name
-            .as_deref()
-            .or(match requester {
-                SigningRequester::MachineWorkload { pipeline_name, .. } => {
-                    Some(pipeline_name.as_str())
-                }
-                SigningRequester::Human { .. } => None,
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let _ = metadata;
+        // Derive pipeline identity strictly from the server-bound requester,
+        // never from untrusted `metadata.pipeline_name`.
+        let pipeline = match requester {
+            SigningRequester::MachineWorkload { pipeline_name, .. } => Some(pipeline_name.as_str()),
+            SigningRequester::Human { .. } => None,
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
         let in_expected = pipeline.is_some_and(|p| {
             cert.signing_policy
                 .expected_pipelines
@@ -1960,23 +2735,102 @@ fn detect_anomalies(
     anomalies
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_signing_job(
+fn resolve_external_tsa_target(
+    tsa_config: &TsaConfig,
+    req_override: Option<&str>,
+) -> Option<(String, bool)> {
+    if let Some(url) = req_override {
+        let fallback = matches!(
+            tsa_config,
+            TsaConfig::External {
+                fallback_to_internal: true,
+                ..
+            }
+        );
+        return Some((url.to_owned(), fallback));
+    }
+    if let TsaConfig::External {
+        url,
+        fallback_to_internal,
+    } = tsa_config
+    {
+        return Some((url.clone(), *fallback_to_internal));
+    }
+    None
+}
+
+fn is_fallback_eligible_tsa_error(err: &TsaError) -> bool {
+    !matches!(
+        err,
+        TsaError::SsrfBlocked(_)
+            | TsaError::InvalidExternalUrl(_)
+            | TsaError::InvalidMessageImprint(_)
+    )
+}
+
+fn ensure_live_cert_active(
+    state: &TenantSigningState,
+    cert_id: &str,
+    now_secs: i64,
+) -> Result<(), SigningError> {
+    let live = state
+        .core
+        .ca
+        .as_ref()
+        .and_then(|ca| ca.certs.get(cert_id))
+        .ok_or_else(|| {
+            SigningError::PolicyDenied(
+                "signing certificate is no longer active or valid".to_owned(),
+            )
+        })?;
+    if live.status != CertificateStatus::Active
+        || now_secs < live.not_before_secs
+        || now_secs > live.not_after_secs
+    {
+        return Err(SigningError::PolicyDenied(
+            "signing certificate is no longer active or valid".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn next_internal_tsa_cert_and_serial(
     state: &mut TenantSigningState,
-    tenant_id: &str,
+) -> Result<(CertificateRecord, u64), TsaError> {
+    let ca = state.core.ca.as_ref().ok_or(TsaError::TsaNotConfigured)?;
+    let tsa_id = ca
+        .tsa_cert_id
+        .as_deref()
+        .ok_or(TsaError::TsaNotConfigured)?;
+    let tsa_cert = ca
+        .certs
+        .get(tsa_id)
+        .ok_or(TsaError::TsaNotConfigured)?
+        .clone();
+    state.core.tsa_serial = state.core.tsa_serial.saturating_add(1);
+    Ok((tsa_cert, state.core.tsa_serial))
+}
+
+struct ComputedSignature {
+    signed_metadata: SignedMetadataAttributes,
+    content_oid: &'static str,
+    content_bytes: Vec<u8>,
+    auth_attrs_der: Vec<u8>,
+    signature_bytes: Vec<u8>,
+    sig_imprint_hex: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_signature_artifact(
     keystore: &Arc<dyn KeyStore>,
     cert: &CertificateRecord,
-    job_id: String,
     format: SigningFormat,
     digest_only: bool,
-    requester: SigningRequester,
-    metadata: BuildMetadata,
+    metadata: &BuildMetadata,
     mut signed_metadata: SignedMetadataAttributes,
-    exec: PendingExecutionData,
-    anomalies: Vec<SigningAnomaly>,
-    approved_by: Option<String>,
+    exec: &PendingExecutionData,
     now_secs: i64,
-) -> Result<SigningJobRecord, SigningError> {
+) -> Result<ComputedSignature, SigningError> {
     let key_id = cert.key_id.as_deref().ok_or_else(|| {
         SigningError::PolicyDenied("signing certificate has no online private key".to_owned())
     })?;
@@ -2042,28 +2896,81 @@ fn execute_signing_job(
     )?;
     let sig_digest = cert.algorithm.default_digest();
     let signature_bytes = keystore.sign(key_id, sig_digest, &auth_attrs_der)?;
+    let sig_imprint_hex = hex_lower(&exec.digest_algorithm.hash(&signature_bytes));
+
+    Ok(ComputedSignature {
+        signed_metadata,
+        content_oid,
+        content_bytes,
+        auth_attrs_der,
+        signature_bytes,
+        sig_imprint_hex,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_signing_job(
+    state: &mut TenantSigningState,
+    tenant_id: &str,
+    keystore: &Arc<dyn KeyStore>,
+    tsa_client: &ExternalTsaClient,
+    cert: &CertificateRecord,
+    job_id: String,
+    format: SigningFormat,
+    digest_only: bool,
+    requester: SigningRequester,
+    metadata: BuildMetadata,
+    signed_metadata: SignedMetadataAttributes,
+    exec: PendingExecutionData,
+    anomalies: Vec<SigningAnomaly>,
+    approved_by: Option<String>,
+    now_secs: i64,
+) -> Result<SigningJobRecord, SigningError> {
+    let computed = compute_signature_artifact(
+        keystore,
+        cert,
+        format,
+        digest_only,
+        &metadata,
+        signed_metadata,
+        &exec,
+        now_secs,
+    )?;
 
     // Optional RFC 3161 timestamping (enabled by default).
     let timestamp_token = if exec.timestamp {
-        if let Some(ca) = state.core.ca.as_ref()
-            && let Some(tsa_id) = ca.tsa_cert_id.as_deref()
-            && let Some(tsa_cert) = ca.certs.get(tsa_id).cloned()
+        if let Some((ext_url, fallback_to_internal)) =
+            resolve_external_tsa_target(&state.core.tsa_config, exec.external_tsa_url.as_deref())
         {
-            state.core.tsa_serial = state.core.tsa_serial.saturating_add(1);
-            let ts_serial = state.core.tsa_serial;
-            let sig_imprint = hex_lower(&exec.digest_algorithm.hash(&signature_bytes));
-            let ext_url = exec.external_tsa_url.clone().or_else(|| {
-                if let TsaConfig::External { url, .. } = &state.core.tsa_config {
-                    Some(url.clone())
-                } else {
-                    None
-                }
-            });
+            let _ = tsa_client.validate_url(&ext_url)?;
+            if !fallback_to_internal {
+                return Err(SigningError::Tsa(TsaError::ExternalTsaFailed(
+                    "external TSA requires async signing job execution (fallback_to_internal is false)"
+                        .to_owned(),
+                )));
+            }
+            let (tsa_cert, ts_serial) = next_internal_tsa_cert_and_serial(state)?;
             let ts_req = TimestampRequest {
-                message_imprint_hex: sig_imprint,
+                message_imprint_hex: computed.sig_imprint_hex.clone(),
                 hash_algorithm: exec.digest_algorithm,
                 nonce: Some(ts_serial),
-                external_tsa_url: ext_url,
+                external_tsa_url: None,
+            };
+            Some(issue_internal_fallback_timestamp_token(
+                &tsa_cert,
+                keystore,
+                &ts_req,
+                ts_serial,
+                now_secs,
+                "synchronous signing call cannot contact external TSA; fell back to internal TSA"
+                    .to_owned(),
+            )?)
+        } else if let Ok((tsa_cert, ts_serial)) = next_internal_tsa_cert_and_serial(state) {
+            let ts_req = TimestampRequest {
+                message_imprint_hex: computed.sig_imprint_hex.clone(),
+                hash_algorithm: exec.digest_algorithm,
+                nonce: Some(ts_serial),
+                external_tsa_url: None,
             };
             Some(issue_timestamp_token(
                 &tsa_cert, keystore, &ts_req, ts_serial, now_secs,
@@ -2074,6 +2981,50 @@ fn execute_signing_job(
     } else {
         None
     };
+
+    finalize_signing_job(
+        state,
+        tenant_id,
+        cert,
+        job_id,
+        format,
+        digest_only,
+        requester,
+        metadata,
+        exec,
+        computed,
+        timestamp_token,
+        anomalies,
+        approved_by,
+        now_secs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_signing_job(
+    state: &mut TenantSigningState,
+    tenant_id: &str,
+    cert: &CertificateRecord,
+    job_id: String,
+    format: SigningFormat,
+    digest_only: bool,
+    requester: SigningRequester,
+    metadata: BuildMetadata,
+    exec: PendingExecutionData,
+    computed: ComputedSignature,
+    timestamp_token: Option<TimestampToken>,
+    anomalies: Vec<SigningAnomaly>,
+    approved_by: Option<String>,
+    now_secs: i64,
+) -> Result<SigningJobRecord, SigningError> {
+    let ComputedSignature {
+        signed_metadata,
+        content_oid,
+        content_bytes,
+        auth_attrs_der,
+        signature_bytes,
+        sig_imprint_hex: _,
+    } = computed;
 
     // Assemble DER PKCS#7 ContentInfo(SignedData).
     let pkcs7_der = build_pkcs7_signed_data_der(

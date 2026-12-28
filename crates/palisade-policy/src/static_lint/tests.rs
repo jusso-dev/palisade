@@ -872,6 +872,63 @@ fn security_all_user_writable_subfolders_and_fleet_acl_pal2001() {
     ];
     let hit = is_user_writable_path(r"C:\Program Files\CustomApp\run.exe", &fleet_entries);
     assert!(hit.unwrap().contains("Authenticated Users"));
+
+    // Repeated slashes and `.` / `..` path traversal must not bypass PAL2001.
+    for bypass in [
+        r"C:\Windows\\Temp\tool.exe",
+        r"C:\Program Files\..\Users\alice\run.exe",
+        r"C:\Users\.\alice\Downloads\app.exe",
+        r"%WinDir%//System32/./Tasks/job.exe",
+    ] {
+        assert!(
+            is_user_writable_path(bypass, &[]).is_some(),
+            "normalised path `{bypass}` must trigger PAL2001"
+        );
+    }
+
+    // Custom non-protected folder roots warn unless fleet ACLs verify admin-only.
+    assert!(matches!(
+        classify_folder_allow_risk(r"C:\Apps\*", &[]),
+        Some(FolderAllowRisk::CustomNonProtectedRoot(_))
+    ));
+    assert!(matches!(
+        classify_folder_allow_risk(r"\\fileserver\apps\*", &[]),
+        Some(FolderAllowRisk::CustomNonProtectedRoot(_))
+    ));
+    assert_eq!(
+        classify_folder_allow_risk(r"C:\Program Files\Vendor\*", &[]),
+        None
+    );
+    let verified_admin_only = vec![WritablePathEntry {
+        path: r"C:\Apps".to_owned(),
+        principal: "BUILTIN\\Administrators".to_owned(),
+        rights: "FullControl".to_owned(),
+        non_admin_writable: false,
+    }];
+    assert_eq!(
+        classify_folder_allow_risk(r"C:\Apps\*", &verified_admin_only),
+        None
+    );
+
+    // Linting a folder allow targeting C:\Apps\* produces a Warning-level PAL2001.
+    let custom_doc = make_doc(vec![make_set(
+        1,
+        "Custom",
+        RuleSetKind::Allowlist,
+        vec![make_rule(
+            99,
+            "custom-folder",
+            crit(Field::PathFull, Operator::Wildcard, &[r"C:\Apps\*"]),
+            Action::Allow {},
+        )],
+    )]);
+    let rep = lint_policy(&custom_doc, &LintConfig::default(), &LintContext::at(now()));
+    let pal2001 = rep
+        .diagnostics
+        .iter()
+        .find(|d| d.id == "PAL2001")
+        .expect("custom non-protected folder allow should warn with PAL2001");
+    assert_eq!(pal2001.severity, LintSeverity::Warning);
 }
 
 #[test]
@@ -2459,4 +2516,290 @@ rule_sets:
     // format_human with span=Some and raw_source=None covers the missing source line branch.
     let human_no_raw = format_human(&rep_final, None, false);
     assert!(human_no_raw.contains("--> <policy>:1:1"));
+}
+
+#[test]
+fn a_comment_only_lint_config_is_the_default_and_bad_syntax_is_not() {
+    for input in [
+        "# Keep the default profile\n",
+        "\n# one\n\n# two\n",
+        "---\n",
+    ] {
+        assert_eq!(
+            LintConfig::from_yaml(input).unwrap(),
+            LintConfig::default(),
+            "{input:?}"
+        );
+    }
+    assert!(LintConfig::from_yaml("# comment\nrules: [").is_err());
+    // A policy still needs a document.
+    assert!(
+        lint_yaml(
+            "# nothing\n",
+            &LintConfig::default(),
+            &LintContext::at(now())
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn yaml_alias_bombs_are_rejected_by_lint_config_and_lint_yaml() {
+    // Classic YAML alias-expansion bomb ("billion laughs").
+    let bomb = "\
+a: &a [\"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
+g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]
+";
+    assert!(LintConfig::from_yaml(bomb).is_err());
+    assert!(lint_yaml(bomb, &LintConfig::default(), &LintContext::at(now())).is_err());
+    let (_, sups) = extract_yaml_suppressions(bomb);
+    assert!(sups.is_empty());
+}
+
+#[test]
+fn lint_yaml_preserves_block_scalars_containing_x_lint_ignore_text() {
+    let yaml = "\
+schema_version: 1.0.0
+policy:
+  id: 01936b2e-8c4a-7000-8000-000000000001
+  name: Block Scalar Test
+  description: |
+    Example docs mentioning inline suppression:
+    x-lint-ignore:
+      - id: PAL3001
+        reason: not a real suppression
+  revision: 1
+  mode: audit
+";
+    let report = lint_yaml(yaml, &LintConfig::default(), &LintContext::at(now()))
+        .expect("block scalar containing x-lint-ignore text must parse cleanly");
+    assert!(report.suppressed.is_empty());
+}
+
+#[test]
+fn action_ignore_triggers_security_and_compat_lints() {
+    let ignore_writable = make_rule(
+        901,
+        "ignore-users",
+        crit(Field::PathFull, Operator::Wildcard, &[r"C:\Users\*"]),
+        Action::Ignore {},
+    );
+    let ignore_all_exe = make_rule(
+        902,
+        "ignore-all-exe",
+        crit(Field::PathFull, Operator::Wildcard, &["*.exe"]),
+        Action::Ignore {},
+    );
+    let doc = make_doc(vec![make_set(
+        90,
+        "IgnoreRules",
+        RuleSetKind::Allowlist,
+        vec![ignore_writable, ignore_all_exe],
+    )]);
+    let mut ctx = LintContext::at(now());
+    ctx.compile_targets = vec![CompileTarget::OsNativeCi];
+    let rep = lint_policy(
+        &doc,
+        &LintConfig::for_profile(ProfileId::OsNativeCiCompat),
+        &ctx,
+    );
+    assert!(has_id(&rep, "PAL2001"), "{:?}", rep.diagnostics);
+    assert!(has_id(&rep, "PAL2002"), "{:?}", rep.diagnostics);
+    assert!(has_id(&rep, "PAL5003"), "{:?}", rep.diagnostics);
+}
+
+#[test]
+fn correctness_sub_buckets_mixed_scopes_and_distinguishes_single_star_wildcard() {
+    let h = sha256_hex(99);
+    // R0 has a distinct object_types filter; R1 and R2 share identical criteria and
+    // object_types/scope with opposite verdicts and must still trigger PAL1002.
+    let mut r0 = make_rule(
+        910,
+        "scoped-exe",
+        crit(Field::HashSha256, Operator::Equals, &[&h]),
+        Action::Allow {},
+    );
+    r0.object_types = vec![ObjectType::Executable];
+    let mut r1 = make_rule(
+        911,
+        "dll-allow",
+        crit(Field::HashSha256, Operator::Equals, &[&h]),
+        Action::Allow {},
+    );
+    r1.object_types = vec![ObjectType::Library];
+    let mut r2 = make_rule(
+        912,
+        "dll-deny",
+        crit(Field::HashSha256, Operator::Equals, &[&h]),
+        Action::deny(),
+    );
+    r2.object_types = vec![ObjectType::Library];
+
+    let doc = make_doc(vec![make_set(
+        91,
+        "MixedBucket",
+        RuleSetKind::Mixed,
+        vec![r0, r1, r2],
+    )]);
+    let rep = lint_policy(&doc, &LintConfig::default(), &LintContext::at(now()));
+    assert!(has_id(&rep, "PAL1002"), "{:?}", rep.diagnostics);
+
+    // `C:\Apps\*` covers `C:\Apps\tool.exe` but does NOT shadow `C:\Apps\Sub\tool.exe`.
+    let single_star = make_rule(
+        920,
+        "single-star",
+        crit(Field::PathFull, Operator::Wildcard, &[r"C:\Apps\*"]),
+        Action::Allow {},
+    );
+    let nested_child = make_rule(
+        921,
+        "nested-child",
+        crit(
+            Field::PathFull,
+            Operator::Equals,
+            &[r"C:\Apps\Sub\tool.exe"],
+        ),
+        Action::Allow {},
+    );
+    let doc_star = make_doc(vec![make_set(
+        92,
+        "SingleStar",
+        RuleSetKind::Allowlist,
+        vec![single_star, nested_child],
+    )]);
+    let rep_star = lint_policy(&doc_star, &LintConfig::default(), &LintContext::at(now()));
+    assert!(!has_id(&rep_star, "PAL1003"), "{:?}", rep_star.diagnostics);
+
+    // `C:\Apps\**` DOES shadow `C:\Apps\Sub\tool.exe`.
+    let double_star = make_rule(
+        922,
+        "double-star",
+        crit(Field::PathFull, Operator::Wildcard, &[r"C:\Apps\**"]),
+        Action::Allow {},
+    );
+    let nested_child2 = make_rule(
+        923,
+        "nested-child-2",
+        crit(
+            Field::PathFull,
+            Operator::Equals,
+            &[r"C:\Apps\Sub\tool.exe"],
+        ),
+        Action::Allow {},
+    );
+    let doc_dstar = make_doc(vec![make_set(
+        93,
+        "DoubleStar",
+        RuleSetKind::Allowlist,
+        vec![double_star, nested_child2],
+    )]);
+    let rep_dstar = lint_policy(&doc_dstar, &LintConfig::default(), &LintContext::at(now()));
+    assert!(has_id(&rep_dstar, "PAL1003"), "{:?}", rep_dstar.diagnostics);
+}
+
+#[test]
+fn security_path_normalisation_folder_allow_risk_and_yaml_suppression_edges() {
+    use super::security::normalize_windows_lint_path;
+
+    // normalize_windows_lint_path edge cases: empty, drive-relative, root-only, traversal clamp.
+    assert_eq!(normalize_windows_lint_path(""), "");
+    assert_eq!(normalize_windows_lint_path("   "), "");
+    assert_eq!(normalize_windows_lint_path(r"C:foo\..\bar"), r"c:bar");
+    assert_eq!(normalize_windows_lint_path(r"C:\"), r"c:\");
+    assert_eq!(normalize_windows_lint_path(r"\\"), r"\\");
+    assert_eq!(
+        normalize_windows_lint_path(r"%WinDir%\..\System32\.\Tasks"),
+        r"%windir%\system32\tasks"
+    );
+    assert_eq!(
+        normalize_windows_lint_path(r"\\fileserver\share\a\..\b"),
+        r"\\fileserver\share\b"
+    );
+
+    // classify_folder_allow_risk edge cases: user-writable, empty, bare filename,
+    // mixed fleet entries (writable, blank path, verified cross-drive exact & child).
+    assert!(matches!(
+        classify_folder_allow_risk(r"C:\Users\alice\*", &[]),
+        Some(FolderAllowRisk::UserWritable(_))
+    ));
+    assert_eq!(classify_folder_allow_risk("", &[]), None);
+    assert_eq!(classify_folder_allow_risk("tool.exe", &[]), None);
+
+    let mixed_fleet = vec![
+        WritablePathEntry {
+            path: String::new(),
+            principal: "Everyone".to_owned(),
+            rights: "WriteData".to_owned(),
+            non_admin_writable: true,
+        },
+        WritablePathEntry {
+            path: String::new(),
+            principal: "BUILTIN\\Administrators".to_owned(),
+            rights: "FullControl".to_owned(),
+            non_admin_writable: false,
+        },
+        WritablePathEntry {
+            path: r"D:\VerifiedApps".to_owned(),
+            principal: "BUILTIN\\Administrators".to_owned(),
+            rights: "FullControl".to_owned(),
+            non_admin_writable: false,
+        },
+    ];
+    assert_eq!(
+        classify_folder_allow_risk(r"C:\VerifiedApps", &mixed_fleet),
+        None
+    );
+    assert_eq!(
+        classify_folder_allow_risk(r"C:\VerifiedApps\Sub\*", &mixed_fleet),
+        None
+    );
+
+    // Non-path-directory/full criterion exercises `is_folder_scope_criterion` false branch.
+    let fname_doc = make_doc(vec![make_set(
+        94,
+        "FilenameOnly",
+        RuleSetKind::Allowlist,
+        vec![make_rule(
+            940,
+            "filename-allow",
+            crit(Field::PathFileName, Operator::Equals, &["tool.exe"]),
+            Action::Allow {},
+        )],
+    )]);
+    let rep_fname = lint_policy(&fname_doc, &LintConfig::default(), &LintContext::at(now()));
+    assert!(!has_id(&rep_fname, "PAL2001"));
+
+    // lint_yaml on comment-only input rejects empty YAML document cleanly.
+    assert!(
+        lint_yaml(
+            "# only a comment\n",
+            &LintConfig::default(),
+            &LintContext::at(now())
+        )
+        .is_err()
+    );
+
+    // extract_yaml_suppressions ignores non-string rule_set/rule IDs and rule codes safely.
+    let weird_yaml = "\
+x-lint-ignore:
+  - rule: 123
+    reason: numeric rule id
+rule_sets:
+  - id: 100
+    x-lint-ignore:
+      - rule: PAL2001
+        reason: numeric set id
+    rules:
+      - id: 200
+        x-lint-ignore:
+          - rule: PAL2001
+            reason: numeric rule id
+";
+    let (_stripped, sups) = extract_yaml_suppressions(weird_yaml);
+    assert!(sups.is_empty());
 }

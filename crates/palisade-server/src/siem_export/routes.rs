@@ -33,7 +33,9 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::bulk_export::{DEFAULT_DOWNLOAD_TTL_SECS, ExportFormat, ExportJobError};
+use super::bulk_export::{
+    DEFAULT_DOWNLOAD_TTL_SECS, ExportFormat, ExportJobError, ExportJobStatus,
+};
 use super::checkpoint::{
     CheckpointError, DEFAULT_PULL_LIMIT, ExportRecord, MAX_PULL_LIMIT, PullFilter, SiemStream,
 };
@@ -235,8 +237,14 @@ fn json_maybe_gzip(headers: &HeaderMap, body: Vec<u8>) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn can_view_instance_destinations(state: &MgmtState, principal: &Principal) -> bool {
+    principal.permissions.contains("instance.settings_view")
+        && (principal.is_instance_operator
+            || principal.home_tenant == state.root_tenant_id.to_string())
+}
+
 async fn destinations(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authorize_request(
+    let principal = match authorize_request(
         &state,
         &headers,
         &Method::GET,
@@ -245,9 +253,13 @@ async fn destinations(State(state): State<MgmtState>, headers: HeaderMap) -> Res
     )
     .await
     {
-        return *r;
-    }
-    let items = state.siem_export.destination_status();
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let include_instance = can_view_instance_destinations(&state, &principal);
+    let items = state
+        .siem_export
+        .destination_status_for_tenant(&principal.acting_tenant, include_instance);
     (
         StatusCode::OK,
         axum::Json(json!({ "total": items.len(), "items": items })),
@@ -282,6 +294,29 @@ fn job_error(e: &ExportJobError) -> Response {
     }
 }
 
+/// Removes any stashed input records for a cancelled or rolled-back export job.
+async fn clear_stashed_input(state: &MgmtState, tenant_id: &str, job_id: &str) {
+    if let Some(vault) = state.vault() {
+        if let Err(e) =
+            crate::mgmt::vault::delete_blob(state, vault, tenant_id, "siem_export_input", job_id)
+                .await
+        {
+            tracing::warn!(
+                job_id = %job_id,
+                error = %e,
+                "failed to delete stashed export input blob"
+            );
+        }
+    } else {
+        state
+            .siem_export
+            .pending_exports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(job_id);
+    }
+}
+
 /// The most events in one export.
 const MAX_EXPORT_EVENTS: usize = 50_000;
 
@@ -306,6 +341,15 @@ async fn exports_create(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if !state
+        .siem_export
+        .jobs
+        .has_active_capacity(&principal.acting_tenant)
+    {
+        return job_error(&ExportJobError::Conflict(
+            "too many export jobs are already queued or running for this tenant",
+        ));
+    }
     let rows = match state
         .search_events_up_to(
             &principal.acting_tenant,
@@ -360,15 +404,22 @@ async fn exports_create(
         Ok(id) => id.to_string(),
         Err(r) => return *r,
     };
-    let job = state.siem_export.jobs.enqueue(
+    let job = match state.siem_export.jobs.try_enqueue(
         id.clone(),
         &principal.acting_tenant,
         &principal.id,
         req.format,
         &req.query,
         state.now_secs(),
-    );
+    ) {
+        Ok(j) => j,
+        Err(e) => return job_error(&e),
+    };
     if let Err(e) = stored::stash_input(&state, &job, records).await {
+        let _ = state
+            .siem_export
+            .jobs
+            .cancel(&principal.acting_tenant, &id, state.now_secs());
         return crate::mgmt::persist::unavailable(&e);
     }
     if let Err(r) = audit_action_required(
@@ -389,6 +440,11 @@ async fn exports_create(
     )
     .await
     {
+        let _ = state
+            .siem_export
+            .jobs
+            .cancel(&principal.acting_tenant, &id, state.now_secs());
+        clear_stashed_input(&state, &principal.acting_tenant, &id).await;
         return *r;
     }
     let bg = state.clone();
@@ -454,6 +510,9 @@ async fn exports_cancel(
         Ok(j) => j,
         Err(e) => return job_error(&e),
     };
+    if job.status == ExportJobStatus::Cancelled {
+        clear_stashed_input(&state, &principal.acting_tenant, &id).await;
+    }
     if let Err(r) = audit_action_required(
         &state,
         &principal,

@@ -34,6 +34,8 @@ pub const DEFAULT_LINK_TTL_SECS: i64 = 15 * 60;
 pub const MAX_LINK_TTL_SECS: i64 = 24 * 3600;
 /// Clock skew accepted on inbound callback timestamps.
 pub const CALLBACK_WINDOW_SECS: i64 = 300;
+/// Maximum nonces retained in [`MemoryNonces`] at once.
+pub const MAX_MEMORY_NONCES: usize = 50_000;
 /// Largest token accepted, in bytes.
 const MAX_TOKEN_LEN: usize = 2048;
 
@@ -73,28 +75,89 @@ pub struct LinkClaims {
 pub trait NonceStore: Send + Sync {
     /// Marks `nonce` used. Returns `false` if it was already used.
     fn consume(&self, nonce: &str, exp: i64) -> bool;
+
+    /// Marks `nonce` used at `now_secs`, allowing bounded stores to purge
+    /// expired entries before enforcing capacity.
+    fn consume_at(&self, nonce: &str, exp: i64, now_secs: i64) -> bool {
+        let _ = now_secs;
+        self.consume(nonce, exp)
+    }
 }
 
-/// An in-memory [`NonceStore`].
-#[derive(Debug, Default)]
-pub struct MemoryNonces(Mutex<BTreeMap<String, i64>>);
+/// An in-memory bounded [`NonceStore`].
+///
+/// When full, expired nonces are purged first; if every slot is still occupied
+/// by an unexpired nonce, new consumption fails closed (`false`) so live
+/// replay protection is never weakened.
+#[derive(Debug)]
+pub struct MemoryNonces {
+    entries: Mutex<BTreeMap<String, i64>>,
+    max_entries: usize,
+}
+
+impl Default for MemoryNonces {
+    fn default() -> Self {
+        Self::with_capacity(MAX_MEMORY_NONCES)
+    }
+}
 
 impl MemoryNonces {
+    /// Creates an in-memory nonce store capped at `max_entries` (at least 1).
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Number of nonces currently tracked.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.lock().map_or(0, |m| m.len())
+    }
+
+    /// Whether no nonces are currently tracked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Drops nonces that expired before `now_secs`.
     pub fn purge(&self, now_secs: i64) {
-        if let Ok(mut m) = self.0.lock() {
+        if let Ok(mut m) = self.entries.lock() {
             m.retain(|_, exp| *exp >= now_secs);
         }
+    }
+
+    fn consume_inner(&self, nonce: &str, exp: i64, now_secs: Option<i64>) -> bool {
+        let Ok(mut m) = self.entries.lock() else {
+            // A poisoned lock fails closed.
+            return false;
+        };
+        if m.contains_key(nonce) {
+            return false;
+        }
+        if m.len() >= self.max_entries {
+            let cutoff = now_secs.unwrap_or_else(|| exp.saturating_sub(MAX_LINK_TTL_SECS));
+            m.retain(|_, existing_exp| *existing_exp > cutoff);
+            if m.len() >= self.max_entries {
+                // Fail closed rather than evicting unexpired nonces.
+                return false;
+            }
+        }
+        m.insert(nonce.to_owned(), exp);
+        true
     }
 }
 
 impl NonceStore for MemoryNonces {
     fn consume(&self, nonce: &str, exp: i64) -> bool {
-        match self.0.lock() {
-            Ok(mut m) => m.insert(nonce.to_owned(), exp).is_none(),
-            // A poisoned lock fails closed.
-            Err(_) => false,
-        }
+        self.consume_inner(nonce, exp, None)
+    }
+
+    fn consume_at(&self, nonce: &str, exp: i64, now_secs: i64) -> bool {
+        self.consume_inner(nonce, exp, Some(now_secs))
     }
 }
 
@@ -228,7 +291,7 @@ impl ApprovalLinks {
                 "link belongs to another tenant".into(),
             ));
         }
-        if !nonces.consume(&claims.nonce, claims.exp) {
+        if !nonces.consume_at(&claims.nonce, claims.exp, now_secs) {
             return Err(NotifyError::Approval("link was already used".into()));
         }
         Ok(ChatDecision {
@@ -306,7 +369,7 @@ pub fn verify_callback(
     signature: &str,
     now_secs: i64,
 ) -> Result<(), NotifyError> {
-    if (now_secs - timestamp).abs() > CALLBACK_WINDOW_SECS {
+    if now_secs.abs_diff(timestamp) > CALLBACK_WINDOW_SECS.unsigned_abs() {
         return Err(NotifyError::Approval(
             "callback timestamp outside the window".into(),
         ));
@@ -461,5 +524,76 @@ mod tests {
         let s = callback_signature(b"key", 0, b"The quick brown fox");
         assert_eq!(s.len(), 64);
         assert_eq!(s, callback_signature(b"key", 0, b"The quick brown fox"));
+    }
+
+    #[test]
+    fn verify_callback_handles_extreme_timestamps_without_overflow() {
+        let secret = b"chat-signing-secret";
+        let body = br#"{"action":"approve","request":"r1"}"#;
+        for (ts, now) in [
+            (i64::MIN, NOW),
+            (i64::MAX, NOW),
+            (NOW, i64::MIN),
+            (NOW, i64::MAX),
+            (i64::MIN, i64::MAX),
+            (i64::MAX, i64::MIN),
+        ] {
+            let sig = callback_signature(secret, ts, body);
+            let err = verify_callback(secret, ts, body, &sig, now).unwrap_err();
+            assert!(err.to_string().contains("outside the window"), "{err}");
+        }
+    }
+
+    #[test]
+    fn memory_nonces_purges_expired_and_fails_closed_at_capacity() {
+        let store = MemoryNonces::with_capacity(3);
+        assert!(store.consume_at("n1", 100, 50));
+        assert!(store.consume_at("n2", 100, 50));
+        assert!(store.consume_at("n3", 100, 50));
+        assert_eq!(store.len(), 3);
+
+        // All 3 slots hold unexpired nonces at now=99: fail closed and preserve replay protection.
+        assert!(!store.consume_at("n4", 200, 99));
+        assert_eq!(store.len(), 3);
+        assert!(!store.consume_at("n1", 200, 99));
+
+        // Once now reaches 100, the 3 expired entries are purged to admit n4.
+        assert!(store.consume_at("n4", 200, 100));
+        assert_eq!(store.len(), 1);
+        assert!(!store.consume_at("n4", 200, 101));
+
+        // ApprovalLinks::redeem uses consume_at so expired entries free space on redeem.
+        let l = links();
+        let bounded = MemoryNonces::with_capacity(1);
+        let t1 = l
+            .issue("t1", "r1", "alice", LinkDecision::Approve, NOW)
+            .unwrap();
+        let t2 = l
+            .issue(
+                "t1",
+                "r2",
+                "alice",
+                LinkDecision::Approve,
+                NOW + DEFAULT_LINK_TTL_SECS + 10,
+            )
+            .unwrap();
+        assert!(l.redeem(&t1, "alice", "t1", &bounded, NOW + 1).is_ok());
+        // While t1 is still unexpired, a second link fails closed at cap=1.
+        let t1b = l
+            .issue("t1", "r1b", "alice", LinkDecision::Approve, NOW)
+            .unwrap();
+        assert!(l.redeem(&t1b, "alice", "t1", &bounded, NOW + 2).is_err());
+        // After t1 expires, t2 succeeds because consume_at purges t1 first.
+        assert!(
+            l.redeem(
+                &t2,
+                "alice",
+                "t1",
+                &bounded,
+                NOW + DEFAULT_LINK_TTL_SECS + 11
+            )
+            .is_ok()
+        );
+        assert_eq!(bounded.len(), 1);
     }
 }

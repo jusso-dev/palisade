@@ -316,7 +316,11 @@ impl MgmtState {
             policy_lint: Arc::new(crate::policy_lint::PolicyLintStore::default()),
             policy_sim: Arc::new(crate::policy_sim::SimulationStore::default()),
             gitops: Arc::new(crate::gitops::GitOpsService::default()),
-            otlp_export: Arc::new(crate::otlp_export::OtlpExportService::default()),
+            otlp_export: if argon2_params.memory_kib <= 1024 {
+                Arc::new(crate::otlp_export::OtlpExportService::default())
+            } else {
+                Arc::new(crate::otlp_export::OtlpExportService::production())
+            },
         }
     }
 
@@ -590,6 +594,9 @@ impl MgmtState {
         let links = key("approval_link")?;
         self.api_auth.set_pepper(pepper.as_slice());
         self.api_auth.signer.ensure_key()?;
+        self.ci_signing
+            .ensure_provenance_signer()
+            .map_err(|e| e.to_string())?;
         self.siem_export.set_key(&siem)?;
         self.approval_channels
             .email
@@ -1448,5 +1455,30 @@ mod tests {
         );
         assert!(perms.contains("policy.publish"));
         assert!(perms.contains("user.invite"));
+    }
+
+    #[test]
+    fn create_missing_keys_initializes_and_preserves_ci_provenance_signer() {
+        let a = MgmtState::for_tests();
+        a.create_missing_keys().unwrap();
+        let key_id_a = a.ci_signing.provenance_key_id();
+        assert!(!key_id_a.is_empty());
+
+        let b = MgmtState::for_tests();
+        for part in a.parts() {
+            let rows = part
+                .objects
+                .export()
+                .unwrap()
+                .1
+                .into_iter()
+                .map(|r| (r.key, Some(r.body)))
+                .collect();
+            let into = b.parts().into_iter().find(|p| p.kind == part.kind).unwrap();
+            into.objects.replace(rows).unwrap();
+        }
+        b.create_missing_keys().unwrap();
+        assert_eq!(b.ci_signing.provenance_key_id(), key_id_a);
+        assert_eq!(b.stored_objects().unwrap(), a.stored_objects().unwrap());
     }
 }

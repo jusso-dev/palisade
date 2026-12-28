@@ -29,7 +29,7 @@ fn scope_for(device: &str, group: &str, user: &str) -> ExceptionScope {
     }
 }
 
-fn issue_token(state: &MgmtState, scopes: Vec<&str>) -> String {
+fn issue_token_as(state: &MgmtState, created_by: &str, scopes: Vec<&str>) -> String {
     let issued = state
         .api_tokens
         .issue(
@@ -38,7 +38,7 @@ fn issue_token(state: &MgmtState, scopes: Vec<&str>) -> String {
                 env: "test".to_owned(),
                 scopes: scopes.into_iter().map(str::to_owned).collect(),
                 description: "dev-exc-test".to_owned(),
-                created_by: "tester".to_owned(),
+                created_by: created_by.to_owned(),
                 expires_at: None,
             },
             state.clock.now(),
@@ -598,16 +598,16 @@ fn e17_developer_workstations_evidence_fixture_counts_and_outcomes() {
 #[tokio::test]
 async fn http_routes_end_to_end_lifecycle_campaigns_and_e17_evidence() {
     let state = MgmtState::for_tests();
-    let token = issue_token(
-        &state,
-        vec![
-            "policy.view",
-            "policy.edit_draft",
-            "policy.approve_change",
-            "compliance.view",
-            "audit.view",
-        ],
-    );
+    let scopes = vec![
+        "policy.view",
+        "policy.edit_draft",
+        "policy.approve_change",
+        "risk.accept",
+        "compliance.view",
+        "audit.view",
+    ];
+    let token = issue_token_as(&state, "author-1", scopes.clone());
+    let approver_token = issue_token_as(&state, "sec-approver-2", scopes);
     let app = crate::mgmt::routes::router(state.clone());
 
     // 1. Fetch machine-readable risk table.
@@ -688,11 +688,28 @@ async fn http_routes_end_to_end_lifecycle_campaigns_and_e17_evidence() {
 
     // 4. Approve exception with review_by <= 365 days.
     let now = state.now_secs();
-    let review_by = now + 90 * SECS_PER_DAY;
-    let (st, approved) = send(
+    let review_by = now + 180 * SECS_PER_DAY;
+    // Creator cannot self-approve (403).
+    let (st_self, _) = send(
         &app,
         Request::post(format!("/api/v1/dev-exceptions/{exc_id}/approve"))
             .header(header::AUTHORIZATION, &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "review_by": review_by
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_self, StatusCode::FORBIDDEN);
+
+    let (st, approved) = send(
+        &app,
+        Request::post(format!("/api/v1/dev-exceptions/{exc_id}/approve"))
+            .header(header::AUTHORIZATION, &approver_token)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -730,7 +747,7 @@ async fn http_routes_end_to_end_lifecycle_campaigns_and_e17_evidence() {
     let (st, err_body) = send(
         &app,
         Request::post(format!("/api/v1/dev-exceptions/{bad_id}/approve"))
-            .header(header::AUTHORIZATION, &token)
+            .header(header::AUTHORIZATION, &approver_token)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -780,15 +797,46 @@ async fn http_routes_end_to_end_lifecycle_campaigns_and_e17_evidence() {
     assert_eq!(st, StatusCode::OK, "body: {decided}");
     assert_eq!(decided["status"], "completed");
 
-    // 7. Expiry sweep, alerts, unused scan, and E17 evidence endpoints.
-    let (st, sweep) = send(
+    // 7. Expiry sweep (always evaluated at server clock — add a near-expiry
+    //    draft approved for 15 days so the 30-day pre-expiry alert fires at
+    //    server time without expiring `exc_id`), alerts, unused scan, and E17 evidence.
+    let (st, near_draft) = send(
         &app,
-        Request::post("/api/v1/dev-exceptions/expiry-sweep")
+        Request::post("/api/v1/dev-exceptions")
             .header(header::AUTHORIZATION, &token)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "as_of": review_by - 5 * SECS_PER_DAY }).to_string(),
+                json!({
+                    "title": "Short-lived test signing exception",
+                    "mechanism": "test_signing",
+                    "scope": { "devices": ["dev-wks-101"] }
+                })
+                .to_string(),
             ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let near_id = near_draft["id"].as_str().unwrap();
+    let (st, _) = send(
+        &app,
+        Request::post(format!("/api/v1/dev-exceptions/{near_id}/approve"))
+            .header(header::AUTHORIZATION, &approver_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "review_by": now + 15 * SECS_PER_DAY }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, sweep) = send(
+        &app,
+        Request::post("/api/v1/dev-exceptions/expiry-sweep")
+            .header(header::AUTHORIZATION, &approver_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({}).to_string()))
             .unwrap(),
     )
     .await;
@@ -849,4 +897,335 @@ async fn http_routes_end_to_end_lifecycle_campaigns_and_e17_evidence() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(retired["status"], "retired");
+}
+
+#[tokio::test]
+async fn http_security_guards_future_sweep_risk_accept_rbac_role_and_sod() {
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+
+    let state = MgmtState::for_tests();
+    let tenant = state.root_tenant_id.to_string();
+    let app = crate::mgmt::routes::router(state.clone());
+
+    let author_tok = issue_token_as(
+        &state,
+        "author-alice",
+        vec![
+            "policy.view",
+            "policy.edit_draft",
+            "policy.approve_change",
+            "risk.accept",
+        ],
+    );
+    let no_risk_tok = issue_token_as(
+        &state,
+        "approver-no-risk",
+        vec!["policy.view", "policy.approve_change"],
+    );
+
+    // Create draft while attempting to spoof `owner` to evade SoD.
+    let (st_c, created) = send(
+        &app,
+        Request::post("/api/v1/dev-exceptions")
+            .header(header::AUTHORIZATION, &author_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "title": "Spoofed owner draft",
+                    "mechanism": "dev_folder",
+                    "owner": "totally-different-person",
+                    "scope": { "devices": ["dev-1"] }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::CREATED, "{created}");
+    let exc_id = created["id"].as_str().unwrap().to_owned();
+    let now = state.now_secs();
+    let review_by = now + 90 * SECS_PER_DAY;
+
+    // 1. Self-approval rejected (403) against server-bound `created_by` despite spoofed `owner`.
+    let (st_self, body_self) = send(
+        &app,
+        Request::post(format!("/api/v1/dev-exceptions/{exc_id}/approve"))
+            .header(header::AUTHORIZATION, &author_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "review_by": review_by }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_self, StatusCode::FORBIDDEN, "{body_self}");
+
+    // 2. Approver lacking `risk.accept` is rejected (403 naming `risk.accept`).
+    let norisk_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/dev-exceptions/{exc_id}/approve"))
+                .header(header::AUTHORIZATION, &no_risk_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "review_by": review_by }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(norisk_resp.status(), StatusCode::FORBIDDEN);
+    let norisk_problem = norisk_resp
+        .extensions()
+        .get::<crate::problem::Problem>()
+        .unwrap();
+    assert_eq!(
+        norisk_problem.extensions.get("missing_permission"),
+        Some(&json!("risk.accept"))
+    );
+
+    // 3. Real RBAC approver user: `approver_role` and `residual_risk_accepted_by` are
+    //    derived server-side from RBAC role + authenticated principal (ignoring spoofed JSON).
+    let custom_role = state
+        .rbac
+        .create_role(
+            state.next_id(),
+            tenant.clone(),
+            "Risk Authority".to_owned(),
+            String::new(),
+            vec![
+                "policy.view".to_owned(),
+                "policy.approve_change".to_owned(),
+                "risk.accept".to_owned(),
+            ],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let reviewer = state
+        .auth
+        .create_user(
+            state.next_id(),
+            tenant.clone(),
+            "sec-reviewer".to_owned(),
+            "sec-reviewer@palisade.test".to_owned(),
+            "Jane Security".to_owned(),
+            "strong-passphrase-12345",
+            false,
+            false,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: reviewer.id.clone(),
+                role_id: custom_role.id.clone(),
+                scope: RoleScope {
+                    tenant_id: tenant.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let (_, sess) = state
+        .auth
+        .login(
+            &tenant,
+            "sec-reviewer",
+            "strong-passphrase-12345",
+            None,
+            "127.0.0.1",
+            "",
+            false,
+            1800,
+            43200,
+            state.next_id(),
+            now,
+        )
+        .unwrap();
+    let cookie = format!(
+        "{}={}; {}={}",
+        crate::mgmt::auth::SESSION_COOKIE_NAME,
+        sess.raw_session_token,
+        crate::mgmt::auth::CSRF_COOKIE_NAME,
+        sess.raw_csrf_token
+    );
+
+    let (st_app, approved) = send(
+        &app,
+        Request::post(format!("/api/v1/dev-exceptions/{exc_id}/approve"))
+            .header(header::COOKIE, &cookie)
+            .header(crate::mgmt::auth::CSRF_HEADER_NAME, &sess.raw_csrf_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "approver_role": "Spoofed Executive Role",
+                    "residual_risk_accepted_by": "Spoofed CISO",
+                    "review_by": review_by
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_app, StatusCode::OK, "{approved}");
+    assert_eq!(approved["approver_role"], "Risk Authority");
+    assert_eq!(approved["residual_risk_accepted_by"], "Jane Security");
+    assert_eq!(approved["approved_by"], "Jane Security");
+
+    // 4. Client-supplied future `as_of` on expiry-sweep is rejected (400) and cannot
+    //    mass-expire active exceptions or pollute alerts.
+    let (st_future, body_future) = send(
+        &app,
+        Request::post("/api/v1/dev-exceptions/expiry-sweep")
+            .header(header::COOKIE, &cookie)
+            .header(crate::mgmt::auth::CSRF_HEADER_NAME, &sess.raw_csrf_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "as_of": now + 365 * SECS_PER_DAY }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_future, StatusCode::BAD_REQUEST, "{body_future}");
+    assert_eq!(
+        state
+            .dev_exceptions
+            .store
+            .get_exception(&tenant, &exc_id)
+            .unwrap()
+            .status,
+        DevExceptionStatus::Active
+    );
+    assert!(state.dev_exceptions.store.list_alerts(&tenant).is_empty());
+
+    // 5. Campaign renewal also enforces `risk.accept` and creator SoD.
+    let (st_camp, camp) = send(
+        &app,
+        Request::post("/api/v1/dev-exceptions/campaigns")
+            .header(header::AUTHORIZATION, &author_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "title": "SoD Campaign" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_camp, StatusCode::CREATED, "{camp}");
+    let camp_id = camp["id"].as_str().unwrap();
+
+    let (st_self_renew, _) = send(
+        &app,
+        Request::post(format!("/api/v1/dev-exceptions/campaigns/{camp_id}/decide"))
+            .header(header::AUTHORIZATION, &author_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "exception_id": exc_id,
+                    "action": "renew",
+                    "notes": "Self-renew attempt",
+                    "next_review_by": now + 120 * SECS_PER_DAY
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_self_renew, StatusCode::FORBIDDEN);
+
+    let (st_norisk_renew, _) = send(
+        &app,
+        Request::post(format!("/api/v1/dev-exceptions/campaigns/{camp_id}/decide"))
+            .header(header::AUTHORIZATION, &no_risk_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "exception_id": exc_id,
+                    "action": "renew",
+                    "notes": "No risk.accept attempt",
+                    "next_review_by": now + 120 * SECS_PER_DAY
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_norisk_renew, StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn store_caps_usage_hits_alerts_and_expiry_events_per_tenant() {
+    use super::store::{
+        MAX_ALERTS_PER_TENANT, MAX_EXPIRY_EVENTS_PER_TENANT, MAX_USAGE_HITS_PER_TENANT,
+    };
+
+    let store = DevExceptionStore::default();
+
+    // 1. Cap usage_hits per tenant (oldest evicted, other tenant untouched).
+    store.record_usage_hit(
+        "tenant-other",
+        ExceptionUsageHit {
+            exception_id: "exc-other".to_owned(),
+            device_id: "dev-other".to_owned(),
+            user_id: "bob".to_owned(),
+            file_path: "C:\\other.exe".to_owned(),
+            occurred_at: BASE_TS,
+        },
+    );
+    for i in 0..(MAX_USAGE_HITS_PER_TENANT + 25) {
+        store.record_usage_hit(
+            TENANT,
+            ExceptionUsageHit {
+                exception_id: format!("exc-{i}"),
+                device_id: "dev-01".to_owned(),
+                user_id: "alice".to_owned(),
+                file_path: "C:\\dev\\app.exe".to_owned(),
+                occurred_at: BASE_TS + i64::try_from(i).unwrap(),
+            },
+        );
+    }
+    let hits = store.list_usage_hits(TENANT);
+    assert_eq!(hits.len(), MAX_USAGE_HITS_PER_TENANT);
+    assert_eq!(hits.first().unwrap().exception_id, "exc-25");
+    assert_eq!(store.list_usage_hits("tenant-other").len(), 1);
+
+    // 2. Cap alerts and expiry_events per tenant across expiry sweeps.
+    let review_by = BASE_TS + 10 * SECS_PER_DAY;
+    for i in 0..(MAX_EXPIRY_EVENTS_PER_TENANT + 15) {
+        let id = format!("exp-{i:05}");
+        store
+            .auto_create_draft(
+                TENANT,
+                DeveloperMechanism::DevFolder,
+                &id,
+                format!("Exc {i}"),
+                "alice",
+                scope_for("dev-01", "eng", "alice"),
+                vec![],
+                BASE_TS,
+            )
+            .unwrap();
+        store
+            .approve_exception(TENANT, &id, "sec-lead", "Lead", "CISO", BASE_TS, review_by)
+            .unwrap();
+    }
+    let _ = store.run_expiry_sweep(TENANT, review_by + 1);
+    assert_eq!(store.list_alerts(TENANT).len(), MAX_ALERTS_PER_TENANT);
+    assert_eq!(
+        store.list_expiry_events(TENANT).len(),
+        MAX_EXPIRY_EVENTS_PER_TENANT
+    );
+    assert_eq!(
+        store
+            .list_expiry_events(TENANT)
+            .last()
+            .unwrap()
+            .exception_id,
+        format!("exp-{:05}", MAX_EXPIRY_EVENTS_PER_TENANT + 14)
+    );
 }

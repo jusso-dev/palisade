@@ -11,7 +11,7 @@
 //! - Redirects are not followed, so the token never goes to another host.
 
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufReader, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +30,11 @@ const MAX_BODY: u64 = 64 << 20;
 const RETRIES: u32 = 3;
 /// The longest `Retry-After` honoured, in seconds.
 const MAX_RETRY_AFTER: u64 = 60;
+/// The longest line read from an event stream (1 MiB).
+const MAX_SSE_LINE_BYTES: usize = 1 << 20;
+/// The most `data` kept for one event, each field counted with the newline
+/// that joins it to the next (4 MiB).
+const MAX_SSE_EVENT_BYTES: usize = 4 << 20;
 /// The response header carrying the server's request ID.
 pub const REQUEST_ID: &str = "palisade-request-id";
 
@@ -103,6 +108,18 @@ pub fn encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// Validates and percent-encodes a single URL path segment from user input,
+/// rejecting empty strings and dot-segments (`.` and `..`) that would
+/// traverse API paths.
+pub fn segment(id: &str) -> Result<String, Failure> {
+    if id.is_empty() || id == "." || id == ".." {
+        return Err(Failure::usage(
+            "invalid resource identifier: must not be empty, `.` or `..`",
+        ));
+    }
+    Ok(encode(id))
 }
 
 /// A random hex string of `bytes` random bytes.
@@ -470,7 +487,7 @@ impl Client {
         &self,
         path: &str,
         last_event_id: Option<&str>,
-        mut on_event: impl FnMut(Value) -> bool,
+        on_event: impl FnMut(Value) -> bool,
     ) -> Result<(Option<String>, bool), Failure> {
         let url = self.url(path, &[]);
         if self.dry_run {
@@ -492,44 +509,108 @@ impl Client {
         if !response.status().is_success() {
             return self.finish(response, false, None).map(|_| (None, false));
         }
-        let reader = BufReader::new(response.into_body().into_reader());
-        let mut last_id = last_event_id.map(str::to_owned);
-        let (mut id, mut event, mut data) = (None::<String>, None::<String>, Vec::<String>::new());
-        for line in reader.lines() {
-            let line =
-                line.map_err(|e| Failure::generic(format!("the event stream failed: {e}")))?;
-            if line.is_empty() {
-                if !data.is_empty() || event.is_some() {
-                    let text = data.join("\n");
-                    let parsed = serde_json::from_str(&text).unwrap_or(Value::String(text));
-                    if id.is_some() {
-                        last_id.clone_from(&id);
-                    }
-                    let ev = serde_json::json!({
-                        "id": id.take(),
-                        "event": event.take().unwrap_or_else(|| "message".to_owned()),
-                        "data": parsed,
-                    });
-                    data.clear();
-                    if !on_event(ev) {
-                        return Ok((last_id, true));
-                    }
+        let mut reader = BufReader::new(response.into_body().into_reader());
+        read_sse_events(&mut reader, last_event_id, MAX_SSE_EVENT_BYTES, on_event)
+    }
+}
+
+/// Reads events from `reader` until it ends or `on_event` returns `false`,
+/// keeping at most `max_event_bytes` of `data` for each. Returns the last
+/// event ID seen, and whether `on_event` ended the stream.
+fn read_sse_events(
+    reader: &mut impl std::io::BufRead,
+    last_event_id: Option<&str>,
+    max_event_bytes: usize,
+    mut on_event: impl FnMut(Value) -> bool,
+) -> Result<(Option<String>, bool), Failure> {
+    let mut last_id = last_event_id.map(str::to_owned);
+    let (mut id, mut event) = (None::<String>, None::<String>);
+    // Every `data` field, each followed by a newline.
+    let mut data = String::new();
+    let mut raw_line = Vec::new();
+    while read_bounded_sse_line(reader, &mut raw_line, MAX_SSE_LINE_BYTES)? {
+        let line = std::str::from_utf8(&raw_line)
+            .map_err(|_| Failure::generic("the event stream returned invalid UTF-8"))?;
+        if line.is_empty() {
+            if !data.is_empty() || event.is_some() {
+                let mut text = std::mem::take(&mut data);
+                text.pop();
+                let parsed = serde_json::from_str(&text).unwrap_or(Value::String(text));
+                if id.is_some() {
+                    last_id.clone_from(&id);
                 }
-                continue;
+                let ev = serde_json::json!({
+                    "id": id.take(),
+                    "event": event.take().unwrap_or_else(|| "message".to_owned()),
+                    "data": parsed,
+                });
+                if !on_event(ev) {
+                    return Ok((last_id, true));
+                }
             }
-            if line.starts_with(':') {
-                continue;
-            }
-            let (field, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
-            let value = value.strip_prefix(' ').unwrap_or(value).to_owned();
-            match field {
-                "id" => id = Some(value),
-                "event" => event = Some(value),
-                "data" => data.push(value),
-                _ => {}
-            }
+            continue;
         }
-        Ok((last_id, false))
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "id" => id = Some(value.to_owned()),
+            "event" => event = Some(value.to_owned()),
+            "data" => {
+                // The newline is charged too, so empty fields are not free.
+                let size = data.len().saturating_add(value.len()).saturating_add(1);
+                if size > max_event_bytes {
+                    return Err(Failure::generic(
+                        "the event stream exceeded the maximum event size",
+                    ));
+                }
+                data.push_str(value);
+                data.push('\n');
+            }
+            _ => {}
+        }
+    }
+    Ok((last_id, false))
+}
+
+/// Reads a single LF/CRLF-terminated line from `reader` bounded to `max_bytes`,
+/// preventing unbounded allocation on streams without newlines.
+fn read_bounded_sse_line(
+    reader: &mut impl std::io::BufRead,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<bool, Failure> {
+    out.clear();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| Failure::generic(format!("the event stream failed: {e}")))?;
+        if available.is_empty() {
+            return Ok(!out.is_empty());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if out.len().saturating_add(pos) > max_bytes {
+                return Err(Failure::generic(
+                    "the event stream exceeded the maximum line length",
+                ));
+            }
+            out.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(true);
+        }
+        if out.len().saturating_add(available.len()) > max_bytes {
+            return Err(Failure::generic(
+                "the event stream exceeded the maximum line length",
+            ));
+        }
+        out.extend_from_slice(available);
+        let consumed = available.len();
+        reader.consume(consumed);
     }
 }
 
@@ -587,6 +668,11 @@ mod tests {
     fn encoding_and_random_ids() {
         assert_eq!(encode("a b/c?d"), "a%20b%2Fc%3Fd");
         assert_eq!(encode("pql: x=1"), "pql%3A%20x%3D1");
+        assert_eq!(segment("abc-1.2_3").unwrap(), "abc-1.2_3");
+        assert_eq!(segment("a/b").unwrap(), "a%2Fb");
+        for bad in ["", ".", ".."] {
+            assert_eq!(segment(bad).unwrap_err().code, exit::USAGE, "{bad:?}");
+        }
         let a = random_hex(16).unwrap();
         assert_eq!(a.len(), 32);
         assert_ne!(a, random_hex(16).unwrap());
@@ -610,5 +696,29 @@ mod tests {
             (f.code, f.message.as_str()),
             (exit::SERVER_ERROR, "HTTP 502 (HTTP 502)")
         );
+    }
+
+    #[test]
+    fn event_data_is_charged_with_its_newlines() {
+        let read = |mut stream: &[u8]| {
+            let mut events = Vec::new();
+            read_sse_events(&mut stream, None, 8, |ev| {
+                events.push(ev["data"].clone());
+                true
+            })
+            .map(|_| events)
+        };
+        // Exactly the budget, afresh for each event.
+        let fits = b"data: abc\ndata: xyz\n\n".repeat(2);
+        assert_eq!(read(&fits).unwrap(), vec!["abc\nxyz"; 2]);
+        assert_eq!(
+            read(&[&b"data:\n".repeat(8)[..], b"\n"].concat()).unwrap(),
+            vec!["\n".repeat(7)]
+        );
+        // Empty fields spend it too, and so does the joining newline.
+        for over in [b"data:\n".repeat(9), b"data: abc\ndata: wxyz\n".to_vec()] {
+            let err = read(&over).unwrap_err();
+            assert!(err.message.contains("maximum event size"), "{err:?}");
+        }
     }
 }

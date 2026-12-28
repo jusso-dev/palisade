@@ -777,6 +777,10 @@ dd {
   white-space: nowrap;
 }
 
+.badge[hidden] {
+  display: none;
+}
+
 .badge-ok {
   background: var(--status-ok-bg);
   color: var(--status-ok-fg);

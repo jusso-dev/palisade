@@ -819,3 +819,153 @@ async fn test_send_api_reports_the_transport_result() {
     assert_eq!(audited, 2);
     fwd.shutdown().await;
 }
+
+#[tokio::test]
+async fn syslog_api_scopes_destinations_to_acting_tenant_and_instance_perms() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let global_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let global_addr = global_listener.local_addr().unwrap();
+    let mut global_rx = spawn_stream_receiver(global_listener, None);
+
+    let ta_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ta_addr = ta_listener.local_addr().unwrap();
+    let mut ta_rx = spawn_stream_receiver(ta_listener, None);
+
+    let tb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tb_addr = tb_listener.local_addr().unwrap();
+    let mut tb_rx = spawn_stream_receiver(tb_listener, None);
+
+    let state = crate::mgmt::MgmtState::for_tests();
+    let tenant_a = TenantId(state.next_id());
+    let tenant_b = TenantId(state.next_id());
+
+    let dir = temp_dir("api-tenant-scope");
+    let global_dest = destination("siem-global", global_addr, Transport::Tcp);
+    let mut ta_dest = destination("siem-tenant-a", ta_addr, Transport::Tcp);
+    ta_dest.filter.tenants = vec![tenant_a];
+    let mut tb_dest = destination("siem-tenant-b", tb_addr, Transport::Tcp);
+    tb_dest.filter.tenants = vec![tenant_b];
+
+    let fwd = Forwarder::start(
+        &settings(&dir, vec![global_dest, ta_dest, tb_dest]),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    state.attach_syslog_output(Arc::clone(&fwd));
+
+    let issue = |tenant: TenantId, scopes: &[&str]| {
+        let tok = state
+            .api_tokens
+            .issue(
+                crate::token::CreateTokenRequest {
+                    tenant,
+                    env: "test".to_owned(),
+                    scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                    description: "test".to_owned(),
+                    created_by: "tester".to_owned(),
+                    expires_at: None,
+                },
+                state.clock.now(),
+            )
+            .unwrap();
+        format!("Bearer {}", tok.token.expose())
+    };
+    let tenant_a_bearer = issue(tenant_a, &["integration.view", "integration.manage"]);
+    let tenant_a_admin_all = issue(tenant_a, &["admin:all"]);
+    let instance_admin = issue(
+        TenantId(state.root_tenant_id),
+        &[
+            "integration.view",
+            "integration.manage",
+            "instance.settings_view",
+            "instance.settings_manage",
+        ],
+    );
+
+    let app = crate::mgmt::routes::router(state.clone());
+    let call = |method: &str, uri: &str, bearer: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", bearer)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let json = |res: axum::response::Response| async move {
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+
+    // Tenant A admin sees ONLY siem-tenant-a (neither global nor Tenant B).
+    for bearer in [&tenant_a_bearer, &tenant_a_admin_all] {
+        let res = app
+            .clone()
+            .oneshot(call("GET", "/api/v1/integrations/syslog", bearer))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json(res).await;
+        assert_eq!(body["total"], 1, "{body}");
+        assert_eq!(body["items"][0]["name"], "siem-tenant-a");
+
+        // Cannot test Tenant B's or global destination -> 404.
+        for forbidden_dest in ["siem-tenant-b", "siem-global"] {
+            let res = app
+                .clone()
+                .oneshot(call(
+                    "POST",
+                    &format!("/api/v1/integrations/syslog/{forbidden_dest}/test"),
+                    bearer,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{forbidden_dest}");
+        }
+    }
+    assert!(tb_rx.try_recv().is_err());
+    assert!(global_rx.try_recv().is_err());
+
+    // Tenant A admin CAN test its own scoped destination.
+    let res = app
+        .clone()
+        .oneshot(call(
+            "POST",
+            "/api/v1/integrations/syslog/siem-tenant-a/test",
+            &tenant_a_bearer,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json(res).await;
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(recv_n(&mut ta_rx, 1).await.len(), 1);
+
+    // Instance admin on root tenant sees all 3 destinations and can test global.
+    let res = app
+        .clone()
+        .oneshot(call("GET", "/api/v1/integrations/syslog", &instance_admin))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json(res).await;
+    assert_eq!(body["total"], 3, "{body}");
+
+    let res = app
+        .clone()
+        .oneshot(call(
+            "POST",
+            "/api/v1/integrations/syslog/siem-global/test",
+            &instance_admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(recv_n(&mut global_rx, 1).await.len(), 1);
+
+    fwd.shutdown().await;
+}

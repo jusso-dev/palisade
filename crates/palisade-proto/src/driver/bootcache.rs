@@ -399,11 +399,12 @@ fn compute_tag(mac_key: &[u8], body: &[u8]) -> hmac::Tag {
 }
 
 fn verify_tag(mac_key: &[u8], body: &[u8], tag: &[u8]) -> Result<(), BootCacheError> {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-    let mut message = Vec::with_capacity(BOOT_CACHE_MAC_DOMAIN.len().saturating_add(body.len()));
-    message.extend_from_slice(BOOT_CACHE_MAC_DOMAIN);
-    message.extend_from_slice(body);
-    hmac::verify(&key, &message, tag).map_err(|_| BootCacheError::AuthenticationFailed)
+    let expected = compute_tag(mac_key, body);
+    if crate::pki::crypto::constant_time_eq(expected.as_ref(), tag) {
+        Ok(())
+    } else {
+        Err(BootCacheError::AuthenticationFailed)
+    }
 }
 
 #[cfg(test)]

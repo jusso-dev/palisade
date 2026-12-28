@@ -1128,6 +1128,31 @@ pub fn validate(ev: &ElevationEvent) -> Result<(), Vec<ConformanceError>> {
                 "anonymous events carry only pseudonymous identifiers",
             );
         }
+        if ev
+            .mfa
+            .as_ref()
+            .and_then(|m| m.sub.as_deref())
+            .is_some_and(|s| !is_pseudonym(s))
+        {
+            invalid(
+                "mfa.sub",
+                "anonymous events carry only pseudonymous MFA subjects",
+            );
+        }
+        if let Some(g) = &ev.group {
+            if g.member_name.is_some() {
+                invalid(
+                    "group.member_name",
+                    "anonymous events carry no group member name",
+                );
+            }
+            if !is_pseudonym(&g.member_sid) {
+                invalid(
+                    "group.member_sid",
+                    "anonymous events carry only pseudonymous group member SIDs",
+                );
+            }
+        }
     }
 
     if errs.is_empty() { Ok(()) } else { Err(errs) }
@@ -1263,5 +1288,90 @@ impl ChildAggregator {
     /// Takes the summaries collected so far.
     pub fn drain(&mut self) -> Vec<ChildSummary> {
         std::mem::take(&mut self.buckets).into_values().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PSEUDONYM: &str = "anon:0123456789abcdef0123456789abcdef";
+
+    fn anon_group_event() -> ElevationEvent {
+        let mut ev = ElevationEvent::new(
+            EventKind::GroupMembershipChanged,
+            "2026-12-01T10:00:00Z",
+            "dev-1",
+        );
+        ev.audit_level = AuditLevel::Anonymous;
+        ev.user.sid = Some(PSEUDONYM.to_owned());
+        ev.group = Some(GroupChange {
+            group_sid: ADMINISTRATORS_GROUP_SID.to_owned(),
+            group_name: Some("Administrators".to_owned()),
+            member_sid: PSEUDONYM.to_owned(),
+            member_name: None,
+            member_present: true,
+        });
+        ev
+    }
+
+    #[test]
+    fn anonymous_validate_rejects_raw_mfa_sub_and_group_member_pii() {
+        let base = anon_group_event();
+        assert_eq!(validate(&base), Ok(()));
+
+        // Raw mfa.sub is rejected; pseudonymised or absent mfa.sub is accepted.
+        let mut with_raw_mfa = base.clone();
+        with_raw_mfa.mfa = Some(MfaClaims {
+            iss: Some("https://idp.example.test".to_owned()),
+            sub: Some("alice@example.test".to_owned()),
+            acr: None,
+            amr: Vec::new(),
+        });
+        let errs = validate(&with_raw_mfa).unwrap_err();
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            ConformanceError::InvalidField {
+                field: "mfa.sub",
+                ..
+            }
+        )));
+
+        let mut with_anon_mfa = base.clone();
+        with_anon_mfa.mfa = Some(MfaClaims {
+            iss: Some("https://idp.example.test".to_owned()),
+            sub: Some(PSEUDONYM.to_owned()),
+            acr: None,
+            amr: Vec::new(),
+        });
+        assert_eq!(validate(&with_anon_mfa), Ok(()));
+
+        // Raw group.member_name is rejected.
+        let mut with_member_name = base.clone();
+        if let Some(g) = &mut with_member_name.group {
+            g.member_name = Some("alice".to_owned());
+        }
+        let errs = validate(&with_member_name).unwrap_err();
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            ConformanceError::InvalidField {
+                field: "group.member_name",
+                ..
+            }
+        )));
+
+        // Raw group.member_sid is rejected.
+        let mut with_member_sid = base;
+        if let Some(g) = &mut with_member_sid.group {
+            g.member_sid = "S-1-5-21-1-2-3-1001".to_owned();
+        }
+        let errs = validate(&with_member_sid).unwrap_err();
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            ConformanceError::InvalidField {
+                field: "group.member_sid",
+                ..
+            }
+        )));
     }
 }

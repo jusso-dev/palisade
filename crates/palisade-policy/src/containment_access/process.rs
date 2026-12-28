@@ -45,6 +45,8 @@ pub enum ProcessRight {
     VmOperation,
     /// `PROCESS_CREATE_THREAD`.
     CreateThread,
+    /// `PROCESS_CREATE_PROCESS` (parent spoofing and handle inheritance).
+    CreateProcess,
     /// `PROCESS_DUP_HANDLE`.
     DupHandle,
     /// `PROCESS_SUSPEND_RESUME` / `THREAD_SUSPEND_RESUME`.
@@ -52,6 +54,8 @@ pub enum ProcessRight {
     /// `PROCESS_SET_INFORMATION` / `THREAD_SET_INFORMATION` and
     /// `THREAD_SET_CONTEXT`.
     SetInfo,
+    /// `WRITE_DAC` / `WRITE_OWNER` (ACL or ownership modification).
+    WriteSecurity,
     /// `PROCESS_QUERY_LIMITED_INFORMATION`. Listing it in a `deny` rule
     /// keeps it: it is the right a denied open is left with.
     QueryLimitedOk,
@@ -87,10 +91,16 @@ pub mod mask {
     pub const THREAD_TERMINATE: u32 = 0x0001;
     /// `THREAD_SUSPEND_RESUME`.
     pub const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    /// `THREAD_ALERT`.
+    pub const THREAD_ALERT: u32 = 0x0004;
+    /// `THREAD_GET_CONTEXT`.
+    pub const THREAD_GET_CONTEXT: u32 = 0x0008;
     /// `THREAD_SET_CONTEXT`.
     pub const THREAD_SET_CONTEXT: u32 = 0x0010;
     /// `THREAD_SET_INFORMATION`.
     pub const THREAD_SET_INFORMATION: u32 = 0x0020;
+    /// `THREAD_QUERY_INFORMATION`.
+    pub const THREAD_QUERY_INFORMATION: u32 = 0x0040;
     /// `THREAD_SET_THREAD_TOKEN`.
     pub const THREAD_SET_THREAD_TOKEN: u32 = 0x0080;
     /// `THREAD_IMPERSONATE`.
@@ -99,16 +109,105 @@ pub mod mask {
     pub const THREAD_DIRECT_IMPERSONATION: u32 = 0x0200;
     /// `THREAD_QUERY_LIMITED_INFORMATION`.
     pub const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
-    /// `SYNCHRONIZE`.
-    pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    /// `DELETE`.
+    pub const DELETE: u32 = 0x0001_0000;
     /// `READ_CONTROL`.
     pub const READ_CONTROL: u32 = 0x0002_0000;
+    /// `WRITE_DAC`.
+    pub const WRITE_DAC: u32 = 0x0004_0000;
+    /// `WRITE_OWNER`.
+    pub const WRITE_OWNER: u32 = 0x0008_0000;
+    /// `SYNCHRONIZE`.
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    /// `MAXIMUM_ALLOWED` (delivered unexpanded to object callbacks).
+    pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    /// `GENERIC_ALL`.
+    pub const GENERIC_ALL: u32 = 0x1000_0000;
+    /// `GENERIC_EXECUTE`.
+    pub const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    /// `GENERIC_WRITE`.
+    pub const GENERIC_WRITE: u32 = 0x4000_0000;
+    /// `GENERIC_READ`.
+    pub const GENERIC_READ: u32 = 0x8000_0000;
+    /// `PsProcessType` mapping for `GENERIC_READ`.
+    pub const PROCESS_GENERIC_READ: u32 =
+        READ_CONTROL | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION;
+    /// `PsProcessType` mapping for `GENERIC_WRITE`.
+    pub const PROCESS_GENERIC_WRITE: u32 = READ_CONTROL
+        | PROCESS_TERMINATE
+        | PROCESS_CREATE_THREAD
+        | PROCESS_VM_OPERATION
+        | PROCESS_VM_WRITE
+        | PROCESS_DUP_HANDLE
+        | PROCESS_CREATE_PROCESS
+        | PROCESS_SET_QUOTA
+        | PROCESS_SET_INFORMATION
+        | PROCESS_SUSPEND_RESUME;
+    /// `PsProcessType` mapping for `GENERIC_EXECUTE`.
+    pub const PROCESS_GENERIC_EXECUTE: u32 =
+        READ_CONTROL | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    /// `PROCESS_ALL_ACCESS` (`PsProcessType` mapping for `GENERIC_ALL`).
+    pub const PROCESS_ALL_ACCESS: u32 =
+        DELETE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | SYNCHRONIZE | 0xFFFF;
+    /// `PsThreadType` mapping for `GENERIC_READ`.
+    pub const THREAD_GENERIC_READ: u32 =
+        READ_CONTROL | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+    /// `PsThreadType` mapping for `GENERIC_WRITE`.
+    pub const THREAD_GENERIC_WRITE: u32 = READ_CONTROL
+        | THREAD_TERMINATE
+        | THREAD_SUSPEND_RESUME
+        | THREAD_ALERT
+        | THREAD_SET_CONTEXT
+        | THREAD_SET_INFORMATION;
+    /// `PsThreadType` mapping for `GENERIC_EXECUTE`.
+    pub const THREAD_GENERIC_EXECUTE: u32 =
+        READ_CONTROL | SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION;
+    /// `THREAD_ALL_ACCESS` (`PsThreadType` mapping for `GENERIC_ALL`).
+    pub const THREAD_ALL_ACCESS: u32 =
+        DELETE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | SYNCHRONIZE | 0xFFFF;
     /// What a denied process open keeps.
     pub const PROCESS_DENIED_KEEPS: u32 =
         PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL;
     /// What a denied thread open keeps.
     pub const THREAD_DENIED_KEEPS: u32 =
         THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL;
+}
+
+/// Expands `GENERIC_*` bits to their `PsProcessType` or `PsThreadType`
+/// specific and standard masks (mirroring `RtlMapGenericMask`) and clears the
+/// generic bits.
+#[must_use]
+pub const fn expand_generic(access: u32, thread: bool) -> u32 {
+    use mask::*;
+    let mut out = access & !(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL);
+    if thread {
+        if access & GENERIC_READ != 0 {
+            out |= THREAD_GENERIC_READ;
+        }
+        if access & GENERIC_WRITE != 0 {
+            out |= THREAD_GENERIC_WRITE;
+        }
+        if access & GENERIC_EXECUTE != 0 {
+            out |= THREAD_GENERIC_EXECUTE;
+        }
+        if access & GENERIC_ALL != 0 {
+            out |= THREAD_ALL_ACCESS;
+        }
+    } else {
+        if access & GENERIC_READ != 0 {
+            out |= PROCESS_GENERIC_READ;
+        }
+        if access & GENERIC_WRITE != 0 {
+            out |= PROCESS_GENERIC_WRITE;
+        }
+        if access & GENERIC_EXECUTE != 0 {
+            out |= PROCESS_GENERIC_EXECUTE;
+        }
+        if access & GENERIC_ALL != 0 {
+            out |= PROCESS_ALL_ACCESS;
+        }
+    }
+    out
 }
 
 impl ProcessRight {
@@ -122,9 +221,11 @@ impl ProcessRight {
             Self::VmWrite => PROCESS_VM_WRITE,
             Self::VmOperation => PROCESS_VM_OPERATION,
             Self::CreateThread => PROCESS_CREATE_THREAD,
+            Self::CreateProcess => PROCESS_CREATE_PROCESS,
             Self::DupHandle => PROCESS_DUP_HANDLE,
             Self::SuspendResume => PROCESS_SUSPEND_RESUME,
             Self::SetInfo => PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA,
+            Self::WriteSecurity => WRITE_DAC | WRITE_OWNER,
             Self::QueryLimitedOk => 0,
         }
     }
@@ -145,7 +246,12 @@ impl ProcessRight {
             }
             // Writing a thread's context is how code is run in it.
             Self::CreateThread | Self::VmWrite => THREAD_SET_CONTEXT,
-            Self::VmRead | Self::VmOperation | Self::DupHandle | Self::QueryLimitedOk => 0,
+            Self::WriteSecurity => WRITE_DAC | WRITE_OWNER,
+            Self::VmRead
+            | Self::VmOperation
+            | Self::CreateProcess
+            | Self::DupHandle
+            | Self::QueryLimitedOk => 0,
         }
     }
 
@@ -158,23 +264,27 @@ impl ProcessRight {
             Self::VmWrite => "vm_write",
             Self::VmOperation => "vm_operation",
             Self::CreateThread => "create_thread",
+            Self::CreateProcess => "create_process",
             Self::DupHandle => "dup_handle",
             Self::SuspendResume => "suspend_resume",
             Self::SetInfo => "set_info",
+            Self::WriteSecurity => "write_security",
             Self::QueryLimitedOk => "query_limited_ok",
         }
     }
 
     /// Every right.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Terminate,
         Self::VmRead,
         Self::VmWrite,
         Self::VmOperation,
         Self::CreateThread,
+        Self::CreateProcess,
         Self::DupHandle,
         Self::SuspendResume,
         Self::SetInfo,
+        Self::WriteSecurity,
         Self::QueryLimitedOk,
     ];
 }
@@ -191,9 +301,12 @@ pub fn rights_mask(rights: &[ProcessRight], thread: bool) -> u32 {
     })
 }
 
-/// The rights a requested mask asks for (for reports).
+/// The rights a requested mask asks for (for reports), expanding `GENERIC_*`
+/// and treating `MAXIMUM_ALLOWED` as requesting every right.
 #[must_use]
-pub fn rights_in(mask: u32, thread: bool) -> Vec<ProcessRight> {
+pub fn rights_in(access: u32, thread: bool) -> Vec<ProcessRight> {
+    let expanded = expand_generic(access, thread);
+    let max_allowed = expanded & mask::MAXIMUM_ALLOWED != 0;
     ProcessRight::ALL
         .into_iter()
         .filter(|r| {
@@ -202,7 +315,7 @@ pub fn rights_in(mask: u32, thread: bool) -> Vec<ProcessRight> {
             } else {
                 r.process_bits()
             };
-            bits != 0 && mask & bits != 0
+            bits != 0 && (max_allowed || expanded & bits != 0)
         })
         .collect()
 }
@@ -369,10 +482,12 @@ impl Default for ProcessAccessSection {
 }
 
 /// The rights `deny_injection` removes.
-pub const INJECTION_RIGHTS: [ProcessRight; 3] = [
+pub const INJECTION_RIGHTS: [ProcessRight; 5] = [
     ProcessRight::VmWrite,
     ProcessRight::VmOperation,
     ProcessRight::CreateThread,
+    ProcessRight::CreateProcess,
+    ProcessRight::WriteSecurity,
 ];
 
 /// One handle open to decide.
@@ -438,7 +553,10 @@ impl ProcessAccessSection {
         } else {
             mask::PROCESS_DENIED_KEEPS
         };
-        let mut granted = req.desired_access;
+        let expanded = expand_generic(req.desired_access, req.thread);
+        let mut granted = expanded;
+        let mut allowed_bits = 0u32;
+        let mut all_allowed = false;
         let mut decided = false;
         for (i, rule) in self.rules.iter().enumerate() {
             if req.thread && !rule.include_threads {
@@ -447,17 +565,36 @@ impl ProcessAccessSection {
             if !rule.target_process_match.matches(&req.target_image, env) {
                 continue;
             }
+            let any_right = rule.rights.is_empty();
             let bits = rights_mask(&rule.rights, req.thread);
             match rule.action {
                 RuleAction::Allow => {
-                    if bits == 0 || req.desired_access & bits != 0 {
+                    if any_right {
+                        allowed_bits = u32::MAX;
+                        all_allowed = true;
                         d.matched = MatchedBy::Exception(i);
                         decided = true;
+                    } else {
+                        let has_max = granted & mask::MAXIMUM_ALLOWED != 0;
+                        let matches_rule = (bits != 0 && (has_max || expanded & bits != 0))
+                            || (rule.rights.contains(&ProcessRight::QueryLimitedOk)
+                                && (has_max || expanded & keeps != 0));
+                        if matches_rule {
+                            allowed_bits |= bits;
+                            if expanded & !(allowed_bits | keeps) == 0 {
+                                d.matched = MatchedBy::Exception(i);
+                                decided = true;
+                            }
+                        }
                     }
                 }
                 RuleAction::Deny => {
-                    if req.desired_access & !keeps != 0
-                        && (bits == 0 || req.desired_access & bits != 0)
+                    let unallowed = granted & !allowed_bits;
+                    let deny_bits = bits & !allowed_bits;
+                    let has_max = unallowed & mask::MAXIMUM_ALLOWED != 0;
+                    if unallowed & !keeps != 0
+                        && (any_right
+                            || (deny_bits != 0 && (has_max || unallowed & deny_bits != 0)))
                     {
                         granted &= keeps;
                         d.matched = MatchedBy::Exception(i);
@@ -466,8 +603,10 @@ impl ProcessAccessSection {
                     }
                 }
                 RuleAction::Strip => {
-                    if req.desired_access & bits != 0 {
-                        granted &= !bits;
+                    let strip_bits = bits & !allowed_bits;
+                    let has_max = granted & mask::MAXIMUM_ALLOWED != 0;
+                    if strip_bits != 0 && (has_max || granted & strip_bits != 0) {
+                        granted &= !(strip_bits | mask::MAXIMUM_ALLOWED);
                         d.matched = MatchedBy::Exception(i);
                         d.verdict = Verdict::Strip;
                         decided = true;
@@ -478,11 +617,11 @@ impl ProcessAccessSection {
                 break;
             }
         }
-        let allowed_by_rule = decided && d.verdict == Verdict::Allow;
-        if self.deny_injection && !req.target_is_descendant && !allowed_by_rule {
-            let bits = rights_mask(&INJECTION_RIGHTS, req.thread);
-            if granted & bits != 0 {
-                granted &= !bits;
+        if self.deny_injection && !req.target_is_descendant && !all_allowed {
+            let bits = rights_mask(&INJECTION_RIGHTS, req.thread) & !allowed_bits;
+            let has_max = granted & mask::MAXIMUM_ALLOWED != 0;
+            if bits != 0 && (has_max || granted & bits != 0) {
+                granted &= !(bits | mask::MAXIMUM_ALLOWED);
                 if d.verdict == Verdict::Allow {
                     d.verdict = Verdict::Strip;
                     d.matched = MatchedBy::DenyInjection;
@@ -689,6 +828,395 @@ mod tests {
             rights_in(PROCESS_VM_WRITE | PROCESS_TERMINATE, false),
             vec![ProcessRight::Terminate, ProcessRight::VmWrite]
         );
-        assert_eq!(rights_mask(&INJECTION_RIGHTS, false), 0x002A);
+        assert_eq!(
+            rights_mask(&INJECTION_RIGHTS, false),
+            PROCESS_VM_WRITE
+                | PROCESS_VM_OPERATION
+                | PROCESS_CREATE_THREAD
+                | PROCESS_CREATE_PROCESS
+                | WRITE_DAC
+                | WRITE_OWNER
+        );
+        assert_eq!(
+            rights_mask(&INJECTION_RIGHTS, true),
+            THREAD_SET_CONTEXT | WRITE_DAC | WRITE_OWNER
+        );
+    }
+
+    #[test]
+    fn allow_rule_only_exempts_listed_rights_and_never_widens_zero_bit_lists() {
+        // 1. Allow [VmRead] must NOT exempt unlisted injection rights from deny_injection.
+        let s = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Image(vec!["helper.exe".to_owned()]),
+                rights: vec![ProcessRight::VmRead],
+                include_threads: true,
+            }],
+            deny_injection: true,
+        };
+        let d = s.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_TERMINATE,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Strip);
+        assert_eq!(d.matched, MatchedBy::DenyInjection);
+        assert_eq!(d.granted_access, Some(PROCESS_VM_READ | PROCESS_TERMINATE));
+
+        // 2. Allow [VmRead] followed by Deny [Terminate] / Strip [Terminate] still enforces later rules
+        //    on unlisted rights while preserving allowed VmRead against Strip.
+        let s_deny = ProcessAccessSection {
+            rules: vec![
+                ProcessAccessRule {
+                    action: RuleAction::Allow,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmRead],
+                    include_threads: false,
+                },
+                ProcessAccessRule {
+                    action: RuleAction::Deny,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::Terminate],
+                    include_threads: false,
+                },
+            ],
+            deny_injection: true,
+        };
+        let d = s_deny.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_READ | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Deny);
+        assert_eq!(d.matched, MatchedBy::Exception(1));
+        assert_eq!(d.granted_access, Some(PROCESS_QUERY_LIMITED_INFORMATION));
+
+        let s_strip = ProcessAccessSection {
+            rules: vec![
+                ProcessAccessRule {
+                    action: RuleAction::Allow,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmRead],
+                    include_threads: false,
+                },
+                ProcessAccessRule {
+                    action: RuleAction::Strip,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmRead, ProcessRight::Terminate],
+                    include_threads: false,
+                },
+            ],
+            deny_injection: true,
+        };
+        let d = s_strip.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_TERMINATE,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Strip);
+        assert_eq!(d.matched, MatchedBy::Exception(1));
+        assert_eq!(d.granted_access, Some(PROCESS_VM_READ));
+
+        // 3. Allow [VmWrite] exempts VmWrite from deny_injection but still strips CreateThread.
+        let s_partial_inj = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Any,
+                rights: vec![ProcessRight::VmWrite],
+                include_threads: false,
+            }],
+            deny_injection: true,
+        };
+        let d = s_partial_inj.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_WRITE | PROCESS_CREATE_THREAD,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Strip);
+        assert_eq!(d.matched, MatchedBy::DenyInjection);
+        assert_eq!(d.granted_access, Some(PROCESS_VM_WRITE));
+
+        // 4. Multiple Allow rules compose cleanly when together covering all requested bits.
+        let s_multi_allow = ProcessAccessSection {
+            rules: vec![
+                ProcessAccessRule {
+                    action: RuleAction::Allow,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmRead],
+                    include_threads: false,
+                },
+                ProcessAccessRule {
+                    action: RuleAction::Allow,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmWrite],
+                    include_threads: false,
+                },
+            ],
+            deny_injection: true,
+        };
+        let d = s_multi_allow.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_LIMITED_INFORMATION,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Allow);
+        assert_eq!(d.matched, MatchedBy::Exception(1));
+
+        // 5. Explicit empty `rights: vec![]` Allow remains an intentional wildcard.
+        let s_wild_allow = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Image(vec!["debugger.exe".to_owned()]),
+                rights: Vec::new(),
+                include_threads: true,
+            }],
+            deny_injection: true,
+        };
+        let d = s_wild_allow.evaluate(
+            &open(
+                r"C:\Apps\debugger.exe",
+                PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_TERMINATE,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Allow);
+        assert_eq!(d.matched, MatchedBy::Exception(0));
+
+        // 6. Non-empty `rights` mapping to `bits == 0` (QueryLimitedOk, or VmRead on thread)
+        //    must NOT act as an ALL_ACCESS wildcard for Allow or Deny.
+        let s_qlo_allow = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Any,
+                rights: vec![ProcessRight::QueryLimitedOk],
+                include_threads: false,
+            }],
+            deny_injection: true,
+        };
+        let d_qlo_only = s_qlo_allow.evaluate(
+            &open(r"C:\Apps\helper.exe", PROCESS_QUERY_LIMITED_INFORMATION),
+            &env(),
+        );
+        assert_eq!(d_qlo_only.verdict, Verdict::Allow);
+        assert_eq!(d_qlo_only.matched, MatchedBy::Exception(0));
+
+        let d_qlo_inj = s_qlo_allow.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_WRITE,
+            ),
+            &env(),
+        );
+        assert_eq!(d_qlo_inj.verdict, Verdict::Strip);
+        assert_eq!(d_qlo_inj.matched, MatchedBy::DenyInjection);
+        assert_eq!(
+            d_qlo_inj.granted_access,
+            Some(PROCESS_QUERY_LIMITED_INFORMATION)
+        );
+
+        let mut thread_req = open(r"C:\Apps\helper.exe", THREAD_SET_CONTEXT);
+        thread_req.thread = true;
+        let d_thread_allow = s.evaluate(&thread_req, &env());
+        assert_eq!(d_thread_allow.verdict, Verdict::Strip);
+        assert_eq!(d_thread_allow.matched, MatchedBy::DenyInjection);
+        assert_eq!(d_thread_allow.granted_access, Some(0));
+
+        let s_thread_deny = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Deny,
+                target_process_match: TargetMatch::Any,
+                rights: vec![ProcessRight::VmRead],
+                include_threads: true,
+            }],
+            deny_injection: false,
+        };
+        let mut thread_term = open(r"C:\Apps\helper.exe", THREAD_TERMINATE);
+        thread_term.thread = true;
+        assert_eq!(
+            s_thread_deny.evaluate(&thread_term, &env()).verdict,
+            Verdict::Allow
+        );
+
+        let s_qlo_deny = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Deny,
+                target_process_match: TargetMatch::Any,
+                rights: vec![ProcessRight::QueryLimitedOk],
+                include_threads: false,
+            }],
+            deny_injection: false,
+        };
+        assert_eq!(
+            s_qlo_deny
+                .evaluate(&open(r"C:\Apps\helper.exe", PROCESS_TERMINATE), &env())
+                .verdict,
+            Verdict::Allow
+        );
+    }
+
+    #[test]
+    fn generic_maximum_allowed_create_process_and_write_security_cannot_bypass() {
+        let s_default = ProcessAccessSection::default();
+
+        // 1. GENERIC_ALL / GENERIC_WRITE expand and have injection bits + generic bit removed.
+        for generic in [GENERIC_ALL, GENERIC_WRITE] {
+            let d = s_default.evaluate(&open(r"C:\Windows\explorer.exe", generic), &env());
+            assert_eq!(d.verdict, Verdict::Strip);
+            assert_eq!(d.matched, MatchedBy::DenyInjection);
+            let granted = d.granted_access.unwrap();
+            assert_eq!(granted & generic, 0);
+            assert_eq!(granted & rights_mask(&INJECTION_RIGHTS, false), 0);
+            assert!(!d.requested.is_empty());
+        }
+
+        // GENERIC_EXECUTE expands to query-limited + synchronize + read-control (no injection).
+        let d_exec = s_default.evaluate(&open(r"C:\Windows\explorer.exe", GENERIC_EXECUTE), &env());
+        assert_eq!(d_exec.verdict, Verdict::Allow);
+
+        // GENERIC_READ on LSASS hits Deny [VmRead] and strips VmRead + GENERIC_READ.
+        let s_lsass = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Deny,
+                target_process_match: TargetMatch::Group(TargetGroup::Lsass),
+                rights: vec![ProcessRight::VmRead],
+                include_threads: false,
+            }],
+            deny_injection: false,
+        };
+        let d_read = s_lsass.evaluate(
+            &open(r"C:\Windows\System32\lsass.exe", GENERIC_READ),
+            &env(),
+        );
+        assert_eq!(d_read.verdict, Verdict::Deny);
+        assert_eq!(d_read.matched, MatchedBy::Exception(0));
+        assert_eq!(d_read.granted_access, Some(READ_CONTROL));
+        assert!(d_read.requested.contains(&"vm_read".to_owned()));
+
+        // 2. MAXIMUM_ALLOWED triggers Deny [VmRead], Strip [VmRead], and deny_injection,
+        //    always stripping MAXIMUM_ALLOWED and populating requested telemetry.
+        let d_max_deny = s_lsass.evaluate(
+            &open(
+                r"C:\Windows\System32\lsass.exe",
+                MAXIMUM_ALLOWED | PROCESS_QUERY_LIMITED_INFORMATION,
+            ),
+            &env(),
+        );
+        assert_eq!(d_max_deny.verdict, Verdict::Deny);
+        assert_eq!(
+            d_max_deny.granted_access,
+            Some(PROCESS_QUERY_LIMITED_INFORMATION)
+        );
+        assert!(d_max_deny.requested.contains(&"vm_read".to_owned()));
+        assert!(d_max_deny.requested.contains(&"create_process".to_owned()));
+        assert!(d_max_deny.requested.contains(&"write_security".to_owned()));
+
+        let s_strip = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Strip,
+                target_process_match: TargetMatch::Group(TargetGroup::Browsers),
+                rights: vec![ProcessRight::VmRead],
+                include_threads: false,
+            }],
+            deny_injection: false,
+        };
+        let d_max_strip = s_strip.evaluate(
+            &open(
+                r"C:\Apps\chrome.exe",
+                MAXIMUM_ALLOWED | PROCESS_QUERY_INFORMATION,
+            ),
+            &env(),
+        );
+        assert_eq!(d_max_strip.verdict, Verdict::Strip);
+        assert_eq!(d_max_strip.matched, MatchedBy::Exception(0));
+        assert_eq!(d_max_strip.granted_access, Some(PROCESS_QUERY_INFORMATION));
+
+        let d_max_inj =
+            s_default.evaluate(&open(r"C:\Windows\explorer.exe", MAXIMUM_ALLOWED), &env());
+        assert_eq!(d_max_inj.verdict, Verdict::Strip);
+        assert_eq!(d_max_inj.matched, MatchedBy::DenyInjection);
+        assert_eq!(d_max_inj.granted_access, Some(0));
+
+        // Allow [VmRead] does NOT short-circuit MAXIMUM_ALLOWED against deny_injection or later Deny.
+        let s_partial_max = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Any,
+                rights: vec![ProcessRight::VmRead],
+                include_threads: false,
+            }],
+            deny_injection: true,
+        };
+        let d_partial =
+            s_partial_max.evaluate(&open(r"C:\Windows\explorer.exe", MAXIMUM_ALLOWED), &env());
+        assert_eq!(d_partial.verdict, Verdict::Strip);
+        assert_eq!(d_partial.matched, MatchedBy::DenyInjection);
+        assert_eq!(d_partial.granted_access, Some(0));
+
+        // Explicit wildcard Allow [] still permits MAXIMUM_ALLOWED.
+        let s_wild = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Any,
+                rights: Vec::new(),
+                include_threads: true,
+            }],
+            deny_injection: true,
+        };
+        assert_eq!(
+            s_wild
+                .evaluate(&open(r"C:\Windows\explorer.exe", MAXIMUM_ALLOWED), &env())
+                .verdict,
+            Verdict::Allow
+        );
+
+        // 3. PROCESS_CREATE_PROCESS and WRITE_DAC/WRITE_OWNER are stripped by deny_injection.
+        for bit in [PROCESS_CREATE_PROCESS, WRITE_DAC, WRITE_OWNER] {
+            let d = s_default.evaluate(
+                &open(
+                    r"C:\Windows\explorer.exe",
+                    bit | PROCESS_QUERY_LIMITED_INFORMATION,
+                ),
+                &env(),
+            );
+            assert_eq!(d.verdict, Verdict::Strip, "bit 0x{bit:x}");
+            assert_eq!(d.matched, MatchedBy::DenyInjection);
+            assert_eq!(d.granted_access, Some(PROCESS_QUERY_LIMITED_INFORMATION));
+        }
+
+        // 4. Thread GENERIC_* expansion and WRITE_DAC/WRITE_OWNER / MAXIMUM_ALLOWED handling.
+        assert_eq!(expand_generic(GENERIC_READ, true), THREAD_GENERIC_READ);
+        assert_eq!(
+            expand_generic(GENERIC_EXECUTE, true),
+            THREAD_GENERIC_EXECUTE
+        );
+        for access in [
+            GENERIC_ALL,
+            GENERIC_WRITE,
+            WRITE_DAC,
+            WRITE_OWNER,
+            MAXIMUM_ALLOWED,
+        ] {
+            let mut r = open(r"C:\Windows\explorer.exe", access);
+            r.thread = true;
+            let d = s_default.evaluate(&r, &env());
+            assert_eq!(d.verdict, Verdict::Strip, "thread access 0x{access:x}");
+            assert_eq!(d.matched, MatchedBy::DenyInjection);
+            let granted = d.granted_access.unwrap();
+            assert_eq!(
+                granted & (THREAD_SET_CONTEXT | WRITE_DAC | WRITE_OWNER | MAXIMUM_ALLOWED),
+                0
+            );
+        }
     }
 }
