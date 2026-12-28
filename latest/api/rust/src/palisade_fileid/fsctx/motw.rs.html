@@ -242,12 +242,12 @@
 <a href=#242 id=242 data-nosnippet>242</a>                        <span class="prelude-val">Some</span>(a) <span class="kw">if </span>a.strictness() &gt;= z.strictness() =&gt; a,
 <a href=#243 id=243 data-nosnippet>243</a>                        <span class="kw">_ </span>=&gt; z,
 <a href=#244 id=244 data-nosnippet>244</a>                    });
-<a href=#245 id=245 data-nosnippet>245</a>                    <span class="kw">if </span>first {
-<a href=#246 id=246 data-nosnippet>246</a>                        <span class="kw">if </span>key == <span class="string">"zoneid" </span>{
+<a href=#245 id=245 data-nosnippet>245</a>                    <span class="kw">if </span>key == <span class="string">"zoneid" </span>{
+<a href=#246 id=246 data-nosnippet>246</a>                        <span class="kw">if </span>motw.zone.is_none() {
 <a href=#247 id=247 data-nosnippet>247</a>                            motw.zone = <span class="prelude-val">Some</span>(z);
-<a href=#248 id=248 data-nosnippet>248</a>                        } <span class="kw">else </span>{
-<a href=#249 id=249 data-nosnippet>249</a>                            motw.app_zone = <span class="prelude-val">Some</span>(z);
-<a href=#250 id=250 data-nosnippet>250</a>                        }
+<a href=#248 id=248 data-nosnippet>248</a>                        }
+<a href=#249 id=249 data-nosnippet>249</a>                    } <span class="kw">else if </span>motw.app_zone.is_none() {
+<a href=#250 id=250 data-nosnippet>250</a>                        motw.app_zone = <span class="prelude-val">Some</span>(z);
 <a href=#251 id=251 data-nosnippet>251</a>                    }
 <a href=#252 id=252 data-nosnippet>252</a>                }
 <a href=#253 id=253 data-nosnippet>253</a>            }
@@ -313,108 +313,130 @@
 <a href=#313 id=313 data-nosnippet>313</a>        <span class="macro">assert_eq!</span>(m.warnings, <span class="macro">vec!</span>[MotwWarning::DuplicateKey(<span class="string">"zoneid"</span>.into())]);
 <a href=#314 id=314 data-nosnippet>314</a>        <span class="macro">assert!</span>(m.claims_external_origin());
 <a href=#315 id=315 data-nosnippet>315</a>
-<a href=#316 id=316 data-nosnippet>316</a>        <span class="kw">let </span><span class="kw-2">mut </span>u16_bytes = utf16le_bom(<span class="string">"[ZoneTransfer]\r\nZoneId=3\r\n"</span>);
-<a href=#317 id=317 data-nosnippet>317</a>        <span class="macro">assert_eq!</span>(parse_zone_identifier(<span class="kw-2">&amp;</span>u16_bytes).zone, <span class="prelude-val">Some</span>(Zone::Internet));
-<a href=#318 id=318 data-nosnippet>318</a>        <span class="kw">let </span>u8_bom = [
-<a href=#319 id=319 data-nosnippet>319</a>            <span class="string">b"\xEF\xBB\xBF"</span>.as_slice(),
-<a href=#320 id=320 data-nosnippet>320</a>            <span class="string">b"[ZoneTransfer]\r\nZoneId=3\r\n"</span>,
-<a href=#321 id=321 data-nosnippet>321</a>        ]
-<a href=#322 id=322 data-nosnippet>322</a>        .concat();
-<a href=#323 id=323 data-nosnippet>323</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="kw-2">&amp;</span>u8_bom);
-<a href=#324 id=324 data-nosnippet>324</a>        <span class="macro">assert_eq!</span>(m.zone, <span class="prelude-val">Some</span>(Zone::Internet));
-<a href=#325 id=325 data-nosnippet>325</a>        <span class="macro">assert!</span>(m.warnings.is_empty());
-<a href=#326 id=326 data-nosnippet>326</a>        u16_bytes.push(<span class="number">0x41</span>);
-<a href=#327 id=327 data-nosnippet>327</a>        <span class="macro">assert!</span>(
-<a href=#328 id=328 data-nosnippet>328</a>            parse_zone_identifier(<span class="kw-2">&amp;</span>u16_bytes)
-<a href=#329 id=329 data-nosnippet>329</a>                .warnings
-<a href=#330 id=330 data-nosnippet>330</a>                .contains(<span class="kw-2">&amp;</span>MotwWarning::InvalidEncoding)
-<a href=#331 id=331 data-nosnippet>331</a>        );
-<a href=#332 id=332 data-nosnippet>332</a>
-<a href=#333 id=333 data-nosnippet>333</a>        <span class="kw">let </span><span class="kw-2">mut </span>odd_val = utf16le_bom(<span class="string">"[ZoneTransfer]\r\nHostUrl=x\r\nZoneId=3"</span>);
-<a href=#334 id=334 data-nosnippet>334</a>        odd_val.push(<span class="number">0x41</span>);
-<a href=#335 id=335 data-nosnippet>335</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="kw-2">&amp;</span>odd_val);
-<a href=#336 id=336 data-nosnippet>336</a>        <span class="macro">assert_eq!</span>((m.zone, m.host_url.as_deref()), (<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(<span class="string">"x"</span>)));
-<a href=#337 id=337 data-nosnippet>337</a>        <span class="macro">assert!</span>(m.warnings.contains(<span class="kw-2">&amp;</span>MotwWarning::InvalidEncoding));
-<a href=#338 id=338 data-nosnippet>338</a>        <span class="macro">assert!</span>(
-<a href=#339 id=339 data-nosnippet>339</a>            m.warnings
-<a href=#340 id=340 data-nosnippet>340</a>                .iter()
-<a href=#341 id=341 data-nosnippet>341</a>                .any(|w| <span class="macro">matches!</span>(w, MotwWarning::InvalidZoneId(<span class="kw">_</span>)))
-<a href=#342 id=342 data-nosnippet>342</a>        );
-<a href=#343 id=343 data-nosnippet>343</a>    }
-<a href=#344 id=344 data-nosnippet>344</a>
-<a href=#345 id=345 data-nosnippet>345</a>    <span class="attr">#[test]
-<a href=#346 id=346 data-nosnippet>346</a>    </span><span class="kw">fn </span>edge_cases_limits_and_malformed_inputs() {
-<a href=#347 id=347 data-nosnippet>347</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=00000000003\n"</span>);
-<a href=#348 id=348 data-nosnippet>348</a>        <span class="macro">assert_eq!</span>(m.zone, <span class="prelude-val">Some</span>(Zone::Internet));
-<a href=#349 id=349 data-nosnippet>349</a>        <span class="macro">assert!</span>(m.warnings.is_empty());
-<a href=#350 id=350 data-nosnippet>350</a>        <span class="macro">assert_eq!</span>(
-<a href=#351 id=351 data-nosnippet>351</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=0004294967295\n"</span>).zone,
-<a href=#352 id=352 data-nosnippet>352</a>            <span class="prelude-val">Some</span>(Zone::Other(u32::MAX))
+<a href=#316 id=316 data-nosnippet>316</a>        <span class="comment">// An invalid leading ZoneId/AppZoneId must not suppress a subsequent valid one.
+<a href=#317 id=317 data-nosnippet>317</a>        </span><span class="kw">let </span>m = parse_zone_identifier(
+<a href=#318 id=318 data-nosnippet>318</a>            <span class="string">b"[ZoneTransfer]\nZoneId=bogus\nZoneId=3\nAppZoneId=bad\nAppZoneId=4\n"</span>,
+<a href=#319 id=319 data-nosnippet>319</a>        );
+<a href=#320 id=320 data-nosnippet>320</a>        <span class="macro">assert_eq!</span>(
+<a href=#321 id=321 data-nosnippet>321</a>            (m.zone, m.app_zone, m.strictest_zone),
+<a href=#322 id=322 data-nosnippet>322</a>            (
+<a href=#323 id=323 data-nosnippet>323</a>                <span class="prelude-val">Some</span>(Zone::Internet),
+<a href=#324 id=324 data-nosnippet>324</a>                <span class="prelude-val">Some</span>(Zone::Untrusted),
+<a href=#325 id=325 data-nosnippet>325</a>                <span class="prelude-val">Some</span>(Zone::Untrusted)
+<a href=#326 id=326 data-nosnippet>326</a>            )
+<a href=#327 id=327 data-nosnippet>327</a>        );
+<a href=#328 id=328 data-nosnippet>328</a>        <span class="macro">assert!</span>(m.claims_external_origin());
+<a href=#329 id=329 data-nosnippet>329</a>        <span class="macro">assert!</span>(
+<a href=#330 id=330 data-nosnippet>330</a>            m.warnings
+<a href=#331 id=331 data-nosnippet>331</a>                .contains(<span class="kw-2">&amp;</span>MotwWarning::DuplicateKey(<span class="string">"zoneid"</span>.into()))
+<a href=#332 id=332 data-nosnippet>332</a>        );
+<a href=#333 id=333 data-nosnippet>333</a>        <span class="macro">assert!</span>(
+<a href=#334 id=334 data-nosnippet>334</a>            m.warnings
+<a href=#335 id=335 data-nosnippet>335</a>                .contains(<span class="kw-2">&amp;</span>MotwWarning::DuplicateKey(<span class="string">"appzoneid"</span>.into()))
+<a href=#336 id=336 data-nosnippet>336</a>        );
+<a href=#337 id=337 data-nosnippet>337</a>
+<a href=#338 id=338 data-nosnippet>338</a>        <span class="kw">let </span><span class="kw-2">mut </span>u16_bytes = utf16le_bom(<span class="string">"[ZoneTransfer]\r\nZoneId=3\r\n"</span>);
+<a href=#339 id=339 data-nosnippet>339</a>        <span class="macro">assert_eq!</span>(parse_zone_identifier(<span class="kw-2">&amp;</span>u16_bytes).zone, <span class="prelude-val">Some</span>(Zone::Internet));
+<a href=#340 id=340 data-nosnippet>340</a>        <span class="kw">let </span>u8_bom = [
+<a href=#341 id=341 data-nosnippet>341</a>            <span class="string">b"\xEF\xBB\xBF"</span>.as_slice(),
+<a href=#342 id=342 data-nosnippet>342</a>            <span class="string">b"[ZoneTransfer]\r\nZoneId=3\r\n"</span>,
+<a href=#343 id=343 data-nosnippet>343</a>        ]
+<a href=#344 id=344 data-nosnippet>344</a>        .concat();
+<a href=#345 id=345 data-nosnippet>345</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="kw-2">&amp;</span>u8_bom);
+<a href=#346 id=346 data-nosnippet>346</a>        <span class="macro">assert_eq!</span>(m.zone, <span class="prelude-val">Some</span>(Zone::Internet));
+<a href=#347 id=347 data-nosnippet>347</a>        <span class="macro">assert!</span>(m.warnings.is_empty());
+<a href=#348 id=348 data-nosnippet>348</a>        u16_bytes.push(<span class="number">0x41</span>);
+<a href=#349 id=349 data-nosnippet>349</a>        <span class="macro">assert!</span>(
+<a href=#350 id=350 data-nosnippet>350</a>            parse_zone_identifier(<span class="kw-2">&amp;</span>u16_bytes)
+<a href=#351 id=351 data-nosnippet>351</a>                .warnings
+<a href=#352 id=352 data-nosnippet>352</a>                .contains(<span class="kw-2">&amp;</span>MotwWarning::InvalidEncoding)
 <a href=#353 id=353 data-nosnippet>353</a>        );
-<a href=#354 id=354 data-nosnippet>354</a>        <span class="macro">assert_eq!</span>(
-<a href=#355 id=355 data-nosnippet>355</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=4294967296\n"</span>).zone,
-<a href=#356 id=356 data-nosnippet>356</a>            <span class="prelude-val">None
-<a href=#357 id=357 data-nosnippet>357</a>        </span>);
-<a href=#358 id=358 data-nosnippet>358</a>
-<a href=#359 id=359 data-nosnippet>359</a>        <span class="kw">let </span><span class="kw-2">mut </span>cut = <span class="string">b"[ZoneTransfer]\n"</span>.to_vec();
-<a href=#360 id=360 data-nosnippet>360</a>        cut.extend(std::iter::repeat_n(
-<a href=#361 id=361 data-nosnippet>361</a>            <span class="string">b';'</span>,
-<a href=#362 id=362 data-nosnippet>362</a>            MAX_ZONE_IDENTIFIER_BYTES - cut.len() - <span class="string">"ZoneId=1"</span>.len() - <span class="number">1</span>,
-<a href=#363 id=363 data-nosnippet>363</a>        ));
-<a href=#364 id=364 data-nosnippet>364</a>        cut.extend_from_slice(<span class="string">b"\nZoneId=13\n"</span>);
-<a href=#365 id=365 data-nosnippet>365</a>        <span class="macro">assert_eq!</span>(cut[MAX_ZONE_IDENTIFIER_BYTES - <span class="number">1</span>], <span class="string">b'1'</span>);
-<a href=#366 id=366 data-nosnippet>366</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="kw-2">&amp;</span>cut);
-<a href=#367 id=367 data-nosnippet>367</a>        <span class="macro">assert_eq!</span>(m.zone, <span class="prelude-val">None</span>);
-<a href=#368 id=368 data-nosnippet>368</a>        <span class="macro">assert!</span>(m.warnings.contains(<span class="kw-2">&amp;</span>MotwWarning::Truncated));
-<a href=#369 id=369 data-nosnippet>369</a>        <span class="macro">assert_eq!</span>(
-<a href=#370 id=370 data-nosnippet>370</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=13"</span>).zone,
-<a href=#371 id=371 data-nosnippet>371</a>            <span class="prelude-val">Some</span>(Zone::Other(<span class="number">13</span>))
-<a href=#372 id=372 data-nosnippet>372</a>        );
-<a href=#373 id=373 data-nosnippet>373</a>
-<a href=#374 id=374 data-nosnippet>374</a>        <span class="macro">assert_eq!</span>(
-<a href=#375 id=375 data-nosnippet>375</a>            parse_zone_identifier(<span class="string">b""</span>).warnings,
-<a href=#376 id=376 data-nosnippet>376</a>            <span class="macro">vec!</span>[MotwWarning::MissingSection]
-<a href=#377 id=377 data-nosnippet>377</a>        );
-<a href=#378 id=378 data-nosnippet>378</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#379 id=379 data-nosnippet>379</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=three\nZoneId=-1\n"</span>).warnings[<span class="number">0</span>],
-<a href=#380 id=380 data-nosnippet>380</a>            MotwWarning::InvalidZoneId(<span class="kw">_</span>)
-<a href=#381 id=381 data-nosnippet>381</a>        ));
-<a href=#382 id=382 data-nosnippet>382</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#383 id=383 data-nosnippet>383</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=99999999999\n"</span>).warnings[<span class="number">0</span>],
-<a href=#384 id=384 data-nosnippet>384</a>            MotwWarning::InvalidZoneId(<span class="kw">_</span>)
+<a href=#354 id=354 data-nosnippet>354</a>
+<a href=#355 id=355 data-nosnippet>355</a>        <span class="kw">let </span><span class="kw-2">mut </span>odd_val = utf16le_bom(<span class="string">"[ZoneTransfer]\r\nHostUrl=x\r\nZoneId=3"</span>);
+<a href=#356 id=356 data-nosnippet>356</a>        odd_val.push(<span class="number">0x41</span>);
+<a href=#357 id=357 data-nosnippet>357</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="kw-2">&amp;</span>odd_val);
+<a href=#358 id=358 data-nosnippet>358</a>        <span class="macro">assert_eq!</span>((m.zone, m.host_url.as_deref()), (<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(<span class="string">"x"</span>)));
+<a href=#359 id=359 data-nosnippet>359</a>        <span class="macro">assert!</span>(m.warnings.contains(<span class="kw-2">&amp;</span>MotwWarning::InvalidEncoding));
+<a href=#360 id=360 data-nosnippet>360</a>        <span class="macro">assert!</span>(
+<a href=#361 id=361 data-nosnippet>361</a>            m.warnings
+<a href=#362 id=362 data-nosnippet>362</a>                .iter()
+<a href=#363 id=363 data-nosnippet>363</a>                .any(|w| <span class="macro">matches!</span>(w, MotwWarning::InvalidZoneId(<span class="kw">_</span>)))
+<a href=#364 id=364 data-nosnippet>364</a>        );
+<a href=#365 id=365 data-nosnippet>365</a>    }
+<a href=#366 id=366 data-nosnippet>366</a>
+<a href=#367 id=367 data-nosnippet>367</a>    <span class="attr">#[test]
+<a href=#368 id=368 data-nosnippet>368</a>    </span><span class="kw">fn </span>edge_cases_limits_and_malformed_inputs() {
+<a href=#369 id=369 data-nosnippet>369</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=00000000003\n"</span>);
+<a href=#370 id=370 data-nosnippet>370</a>        <span class="macro">assert_eq!</span>(m.zone, <span class="prelude-val">Some</span>(Zone::Internet));
+<a href=#371 id=371 data-nosnippet>371</a>        <span class="macro">assert!</span>(m.warnings.is_empty());
+<a href=#372 id=372 data-nosnippet>372</a>        <span class="macro">assert_eq!</span>(
+<a href=#373 id=373 data-nosnippet>373</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=0004294967295\n"</span>).zone,
+<a href=#374 id=374 data-nosnippet>374</a>            <span class="prelude-val">Some</span>(Zone::Other(u32::MAX))
+<a href=#375 id=375 data-nosnippet>375</a>        );
+<a href=#376 id=376 data-nosnippet>376</a>        <span class="macro">assert_eq!</span>(
+<a href=#377 id=377 data-nosnippet>377</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=4294967296\n"</span>).zone,
+<a href=#378 id=378 data-nosnippet>378</a>            <span class="prelude-val">None
+<a href=#379 id=379 data-nosnippet>379</a>        </span>);
+<a href=#380 id=380 data-nosnippet>380</a>
+<a href=#381 id=381 data-nosnippet>381</a>        <span class="kw">let </span><span class="kw-2">mut </span>cut = <span class="string">b"[ZoneTransfer]\n"</span>.to_vec();
+<a href=#382 id=382 data-nosnippet>382</a>        cut.extend(std::iter::repeat_n(
+<a href=#383 id=383 data-nosnippet>383</a>            <span class="string">b';'</span>,
+<a href=#384 id=384 data-nosnippet>384</a>            MAX_ZONE_IDENTIFIER_BYTES - cut.len() - <span class="string">"ZoneId=1"</span>.len() - <span class="number">1</span>,
 <a href=#385 id=385 data-nosnippet>385</a>        ));
-<a href=#386 id=386 data-nosnippet>386</a>        <span class="macro">assert!</span>(
-<a href=#387 id=387 data-nosnippet>387</a>            parse_zone_identifier(<span class="kw-2">&amp;</span>[<span class="number">0x5B</span>, <span class="number">0xFF</span>, <span class="number">0xFE</span>, <span class="number">0x00</span>, <span class="number">0x80</span>])
-<a href=#388 id=388 data-nosnippet>388</a>                .warnings
-<a href=#389 id=389 data-nosnippet>389</a>                .contains(<span class="kw-2">&amp;</span>MotwWarning::InvalidEncoding)
-<a href=#390 id=390 data-nosnippet>390</a>        );
+<a href=#386 id=386 data-nosnippet>386</a>        cut.extend_from_slice(<span class="string">b"\nZoneId=13\n"</span>);
+<a href=#387 id=387 data-nosnippet>387</a>        <span class="macro">assert_eq!</span>(cut[MAX_ZONE_IDENTIFIER_BYTES - <span class="number">1</span>], <span class="string">b'1'</span>);
+<a href=#388 id=388 data-nosnippet>388</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="kw-2">&amp;</span>cut);
+<a href=#389 id=389 data-nosnippet>389</a>        <span class="macro">assert_eq!</span>(m.zone, <span class="prelude-val">None</span>);
+<a href=#390 id=390 data-nosnippet>390</a>        <span class="macro">assert!</span>(m.warnings.contains(<span class="kw-2">&amp;</span>MotwWarning::Truncated));
 <a href=#391 id=391 data-nosnippet>391</a>        <span class="macro">assert_eq!</span>(
-<a href=#392 id=392 data-nosnippet>392</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nHostUrl=x\n"</span>).warnings,
-<a href=#393 id=393 data-nosnippet>393</a>            <span class="macro">vec!</span>[MotwWarning::MissingZoneId]
+<a href=#392 id=392 data-nosnippet>392</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=13"</span>).zone,
+<a href=#393 id=393 data-nosnippet>393</a>            <span class="prelude-val">Some</span>(Zone::Other(<span class="number">13</span>))
 <a href=#394 id=394 data-nosnippet>394</a>        );
 <a href=#395 id=395 data-nosnippet>395</a>
-<a href=#396 id=396 data-nosnippet>396</a>        <span class="kw">let </span>custom = parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=1000\n"</span>);
-<a href=#397 id=397 data-nosnippet>397</a>        <span class="macro">assert_eq!</span>(custom.zone, <span class="prelude-val">Some</span>(Zone::Other(<span class="number">1000</span>)));
-<a href=#398 id=398 data-nosnippet>398</a>        <span class="macro">assert!</span>(custom.claims_external_origin() &amp;&amp; Zone::from_id(<span class="number">3</span>).id() == <span class="number">3</span>);
-<a href=#399 id=399 data-nosnippet>399</a>        <span class="kw">let </span>nul = parse_zone_identifier(<span class="string">b"[ZoneTransfer]\r\nZoneId=3\0\0"</span>);
-<a href=#400 id=400 data-nosnippet>400</a>        <span class="macro">assert_eq!</span>(nul.zone, <span class="prelude-val">Some</span>(Zone::Internet));
-<a href=#401 id=401 data-nosnippet>401</a>        <span class="macro">assert!</span>(nul.warnings.is_empty());
-<a href=#402 id=402 data-nosnippet>402</a>
-<a href=#403 id=403 data-nosnippet>403</a>        <span class="kw">let </span><span class="kw-2">mut </span>flood = String::from(<span class="string">"[ZoneTransfer]\n"</span>);
-<a href=#404 id=404 data-nosnippet>404</a>        <span class="kw">for </span>i <span class="kw">in </span><span class="number">0</span>..<span class="number">10_000 </span>{
-<a href=#405 id=405 data-nosnippet>405</a>            flood.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"ZoneId=x{i}\nUnknownKey{i}=1\n"</span>));
-<a href=#406 id=406 data-nosnippet>406</a>        }
-<a href=#407 id=407 data-nosnippet>407</a>        <span class="macro">assert_eq!</span>(
-<a href=#408 id=408 data-nosnippet>408</a>            parse_zone_identifier(flood.as_bytes()).warnings.len(),
-<a href=#409 id=409 data-nosnippet>409</a>            MAX_MOTW_WARNINGS
-<a href=#410 id=410 data-nosnippet>410</a>        );
-<a href=#411 id=411 data-nosnippet>411</a>
-<a href=#412 id=412 data-nosnippet>412</a>        <span class="kw">let </span><span class="kw-2">mut </span>big = <span class="string">b"[ZoneTransfer]\nZoneId=3\n"</span>.to_vec();
-<a href=#413 id=413 data-nosnippet>413</a>        big.resize(MAX_ZONE_IDENTIFIER_BYTES + <span class="number">10</span>, <span class="string">b' '</span>);
-<a href=#414 id=414 data-nosnippet>414</a>        big.extend_from_slice(<span class="string">b"\nZoneId=0\n"</span>);
-<a href=#415 id=415 data-nosnippet>415</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="kw-2">&amp;</span>big);
-<a href=#416 id=416 data-nosnippet>416</a>        <span class="macro">assert_eq!</span>(m.zone, <span class="prelude-val">Some</span>(Zone::Internet));
-<a href=#417 id=417 data-nosnippet>417</a>        <span class="macro">assert!</span>(m.warnings.contains(<span class="kw-2">&amp;</span>MotwWarning::Truncated));
-<a href=#418 id=418 data-nosnippet>418</a>    }
-<a href=#419 id=419 data-nosnippet>419</a>}
+<a href=#396 id=396 data-nosnippet>396</a>        <span class="macro">assert_eq!</span>(
+<a href=#397 id=397 data-nosnippet>397</a>            parse_zone_identifier(<span class="string">b""</span>).warnings,
+<a href=#398 id=398 data-nosnippet>398</a>            <span class="macro">vec!</span>[MotwWarning::MissingSection]
+<a href=#399 id=399 data-nosnippet>399</a>        );
+<a href=#400 id=400 data-nosnippet>400</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#401 id=401 data-nosnippet>401</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=three\nZoneId=-1\n"</span>).warnings[<span class="number">0</span>],
+<a href=#402 id=402 data-nosnippet>402</a>            MotwWarning::InvalidZoneId(<span class="kw">_</span>)
+<a href=#403 id=403 data-nosnippet>403</a>        ));
+<a href=#404 id=404 data-nosnippet>404</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#405 id=405 data-nosnippet>405</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=99999999999\n"</span>).warnings[<span class="number">0</span>],
+<a href=#406 id=406 data-nosnippet>406</a>            MotwWarning::InvalidZoneId(<span class="kw">_</span>)
+<a href=#407 id=407 data-nosnippet>407</a>        ));
+<a href=#408 id=408 data-nosnippet>408</a>        <span class="macro">assert!</span>(
+<a href=#409 id=409 data-nosnippet>409</a>            parse_zone_identifier(<span class="kw-2">&amp;</span>[<span class="number">0x5B</span>, <span class="number">0xFF</span>, <span class="number">0xFE</span>, <span class="number">0x00</span>, <span class="number">0x80</span>])
+<a href=#410 id=410 data-nosnippet>410</a>                .warnings
+<a href=#411 id=411 data-nosnippet>411</a>                .contains(<span class="kw-2">&amp;</span>MotwWarning::InvalidEncoding)
+<a href=#412 id=412 data-nosnippet>412</a>        );
+<a href=#413 id=413 data-nosnippet>413</a>        <span class="macro">assert_eq!</span>(
+<a href=#414 id=414 data-nosnippet>414</a>            parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nHostUrl=x\n"</span>).warnings,
+<a href=#415 id=415 data-nosnippet>415</a>            <span class="macro">vec!</span>[MotwWarning::MissingZoneId]
+<a href=#416 id=416 data-nosnippet>416</a>        );
+<a href=#417 id=417 data-nosnippet>417</a>
+<a href=#418 id=418 data-nosnippet>418</a>        <span class="kw">let </span>custom = parse_zone_identifier(<span class="string">b"[ZoneTransfer]\nZoneId=1000\n"</span>);
+<a href=#419 id=419 data-nosnippet>419</a>        <span class="macro">assert_eq!</span>(custom.zone, <span class="prelude-val">Some</span>(Zone::Other(<span class="number">1000</span>)));
+<a href=#420 id=420 data-nosnippet>420</a>        <span class="macro">assert!</span>(custom.claims_external_origin() &amp;&amp; Zone::from_id(<span class="number">3</span>).id() == <span class="number">3</span>);
+<a href=#421 id=421 data-nosnippet>421</a>        <span class="kw">let </span>nul = parse_zone_identifier(<span class="string">b"[ZoneTransfer]\r\nZoneId=3\0\0"</span>);
+<a href=#422 id=422 data-nosnippet>422</a>        <span class="macro">assert_eq!</span>(nul.zone, <span class="prelude-val">Some</span>(Zone::Internet));
+<a href=#423 id=423 data-nosnippet>423</a>        <span class="macro">assert!</span>(nul.warnings.is_empty());
+<a href=#424 id=424 data-nosnippet>424</a>
+<a href=#425 id=425 data-nosnippet>425</a>        <span class="kw">let </span><span class="kw-2">mut </span>flood = String::from(<span class="string">"[ZoneTransfer]\n"</span>);
+<a href=#426 id=426 data-nosnippet>426</a>        <span class="kw">for </span>i <span class="kw">in </span><span class="number">0</span>..<span class="number">10_000 </span>{
+<a href=#427 id=427 data-nosnippet>427</a>            flood.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"ZoneId=x{i}\nUnknownKey{i}=1\n"</span>));
+<a href=#428 id=428 data-nosnippet>428</a>        }
+<a href=#429 id=429 data-nosnippet>429</a>        <span class="macro">assert_eq!</span>(
+<a href=#430 id=430 data-nosnippet>430</a>            parse_zone_identifier(flood.as_bytes()).warnings.len(),
+<a href=#431 id=431 data-nosnippet>431</a>            MAX_MOTW_WARNINGS
+<a href=#432 id=432 data-nosnippet>432</a>        );
+<a href=#433 id=433 data-nosnippet>433</a>
+<a href=#434 id=434 data-nosnippet>434</a>        <span class="kw">let </span><span class="kw-2">mut </span>big = <span class="string">b"[ZoneTransfer]\nZoneId=3\n"</span>.to_vec();
+<a href=#435 id=435 data-nosnippet>435</a>        big.resize(MAX_ZONE_IDENTIFIER_BYTES + <span class="number">10</span>, <span class="string">b' '</span>);
+<a href=#436 id=436 data-nosnippet>436</a>        big.extend_from_slice(<span class="string">b"\nZoneId=0\n"</span>);
+<a href=#437 id=437 data-nosnippet>437</a>        <span class="kw">let </span>m = parse_zone_identifier(<span class="kw-2">&amp;</span>big);
+<a href=#438 id=438 data-nosnippet>438</a>        <span class="macro">assert_eq!</span>(m.zone, <span class="prelude-val">Some</span>(Zone::Internet));
+<a href=#439 id=439 data-nosnippet>439</a>        <span class="macro">assert!</span>(m.warnings.contains(<span class="kw-2">&amp;</span>MotwWarning::Truncated));
+<a href=#440 id=440 data-nosnippet>440</a>    }
+<a href=#441 id=441 data-nosnippet>441</a>}
 </code></pre></div></section></main></body></html>
