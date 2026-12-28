@@ -232,6 +232,108 @@ fn secret_length_and_attempt_limit_lint() {
     assert!(AttemptLimit::Unlimited.lint_warning().is_some());
 }
 
+#[test]
+fn custom_profile_shadowing_and_envelope_invariants_are_rejected() {
+    // Custom("full_admin") must never shadow built-in variants or bypass allow_full_admin=false.
+    let mut policy = AllowedProfilesPolicy::default();
+    policy.allowed_custom.push("full_admin".to_string());
+    policy.allowed_custom.push("ops_team".to_string());
+    assert!(!policy.is_allowed(&ElevationProfileId::Custom("full_admin".to_string())));
+    assert!(!policy.is_allowed(&ElevationProfileId::Custom("bad name".to_string())));
+    assert!(policy.is_allowed(&ElevationProfileId::Custom("ops_team".to_string())));
+
+    // Mode L request and claims reject non-canonical/invalid Custom profile names on encode.
+    let mut req = ModeLRequestPayload {
+        device_id: "host-01".to_string(),
+        user_sid: "S-1-5-21-9-1001".to_string(),
+        target_sha256: [0x44; 32],
+        signer: None,
+        product: None,
+        version: None,
+        requested_action: ElevationAction::Elevate,
+        requested_profile: ElevationProfileId::Custom("full_admin".to_string()),
+        nonce: [0x55; 16],
+        timestamp_unix_secs: 1_750_000_000,
+    };
+    assert_eq!(
+        req.encode_canonical(),
+        Err(ElevationCrError::InvalidProfile)
+    );
+    req.requested_profile = ElevationProfileId::Custom("a".repeat(65));
+    assert_eq!(
+        req.encode_canonical(),
+        Err(ElevationCrError::InvalidProfile)
+    );
+
+    // Mode S canonical inputs also reject shadowing/invalid custom profiles.
+    let bad_ctx = ModeSContext {
+        device_id: "dev-1".to_string(),
+        user_sid: "S-1-5-21-100-1001".to_string(),
+        target_digest: [0xaa; 32],
+        profile_id: ElevationProfileId::Custom("reduced_admin".to_string()),
+    };
+    let ch = ModeSChallenge::from_parts(123, 45_678).unwrap();
+    assert_eq!(
+        canonical_context_digest_input(&bad_ctx),
+        Err(ElevationCrError::InvalidProfile)
+    );
+    assert_eq!(
+        canonical_response_input(ch, &bad_ctx, ModeSPeriodSpec::Once, 100),
+        Err(ElevationCrError::InvalidProfile)
+    );
+
+    // Claims validate_bounds rejects Until deadline <= issued_at and invalid Custom profile.
+    let mut claims = SignedAuthorisationClaims {
+        mode: ElevationCrMode::ModeL,
+        jti: [0x77; 16],
+        device_id: "dev-1".to_string(),
+        user_sid: Some("S-1-5-21-1-1001".to_string()),
+        target_sha256: Some([0x99; 32]),
+        action: ElevationAction::Elevate,
+        profile_id: ElevationProfileId::ReducedAdmin,
+        period: AuthorisationPeriod::Until {
+            expires_at_unix_secs: 1_750_000_000,
+        },
+        children: ChildrenPolicy::None,
+        request_nonce: Some([0x12; 16]),
+        issued_at_unix_secs: 1_750_000_000,
+        not_after_unix_secs: 1_750_003_600,
+        issuer_id: "helpdesk@example.org".to_string(),
+    };
+    assert!(matches!(
+        claims.validate_bounds(),
+        Err(ElevationCrError::LifetimeOutOfBounds(_))
+    ));
+    claims.period = AuthorisationPeriod::Once;
+    claims.profile_id = ElevationProfileId::Custom("support".to_string());
+    assert_eq!(
+        claims.validate_bounds(),
+        Err(ElevationCrError::InvalidProfile)
+    );
+
+    // SignedAuthorisationEnvelope::to_base32_blob enforces version and claims length bounds.
+    let empty_env = SignedAuthorisationEnvelope::new([0xaa; 8], Vec::new(), [0xbb; 64]);
+    assert!(matches!(
+        empty_env.to_base32_blob(),
+        Err(ElevationCrError::Malformed(_))
+    ));
+    let mut bad_ver = SignedAuthorisationEnvelope::new([0xaa; 8], vec![1, 2, 3], [0xbb; 64]);
+    bad_ver.version = 2;
+    assert!(matches!(
+        bad_ver.to_base32_blob(),
+        Err(ElevationCrError::Malformed(_))
+    ));
+    let oversized = SignedAuthorisationEnvelope::new(
+        [0xaa; 8],
+        vec![0u8; MODE_L_MAX_BLOB_BYTES + 1],
+        [0xbb; 64],
+    );
+    assert!(matches!(
+        oversized.to_base32_blob(),
+        Err(ElevationCrError::Malformed(_))
+    ));
+}
+
 proptest! {
     #[test]
     fn base32_round_trips_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..512)) {

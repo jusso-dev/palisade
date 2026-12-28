@@ -183,6 +183,34 @@ impl ElevationProfileId {
         }
     }
 
+    /// Validates that this profile identifier is canonical and safe for wire encoding.
+    ///
+    /// Built-in variants are always valid. [`Self::Custom`] names must be 1..=64
+    /// ASCII characters in `[A-Za-z0-9._-]` and must not shadow a built-in name
+    /// (`reduced_admin`, `full_admin`, `support`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElevationCrError::InvalidProfile`] if a custom name is empty,
+    /// too long, contains disallowed characters, or shadows a built-in profile.
+    pub fn validate(&self) -> Result<(), ElevationCrError> {
+        match self {
+            Self::ReducedAdmin | Self::FullAdmin | Self::Support => Ok(()),
+            Self::Custom(name) => {
+                if name.is_empty()
+                    || name.len() > 64
+                    || matches!(name.as_str(), "reduced_admin" | "full_admin" | "support")
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    return Err(ElevationCrError::InvalidProfile);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Parses a profile name, validating that custom names are non-empty ASCII
     /// identifiers (`[A-Za-z0-9._-]`, at most 64 bytes).
     ///
@@ -197,15 +225,9 @@ impl ElevationProfileId {
             "full_admin" => Ok(Self::FullAdmin),
             "support" => Ok(Self::Support),
             other => {
-                if other.is_empty()
-                    || other.len() > 64
-                    || !other
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                {
-                    return Err(ElevationCrError::InvalidProfile);
-                }
-                Ok(Self::Custom(other.to_string()))
+                let custom = Self::Custom(other.to_string());
+                custom.validate()?;
+                Ok(custom)
             }
         }
     }
@@ -264,7 +286,9 @@ impl AllowedProfilesPolicy {
             ElevationProfileId::ReducedAdmin => self.allow_reduced_admin,
             ElevationProfileId::FullAdmin => self.allow_full_admin,
             ElevationProfileId::Support => self.allow_support,
-            ElevationProfileId::Custom(name) => self.allowed_custom.iter().any(|p| p == name),
+            ElevationProfileId::Custom(name) => {
+                profile.validate().is_ok() && self.allowed_custom.iter().any(|p| p == name)
+            }
         }
     }
 
