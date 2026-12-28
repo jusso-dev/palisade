@@ -81,11 +81,22 @@ impl Entries {
         }
     }
 
-    fn note(&mut self, name: &[u8]) {
+    fn note(&mut self, mut name: &[u8]) {
+        // Strip leading `./`, `.\`, `/`, or `\` prefixes so prefixed member
+        // names cannot evade JAR/MSIX/AppX/zipapp/macro classification.
+        while let Some(rest) = name
+            .strip_prefix(b"./")
+            .or_else(|| name.strip_prefix(b".\\"))
+            .or_else(|| name.strip_prefix(b"/"))
+            .or_else(|| name.strip_prefix(b"\\"))
+        {
+            name = rest;
+        }
         let is = |want: &[u8]| same_name(name, want);
         match name.len() {
             11 => self.python_main |= name == b"__main__.py",
             12 => self.python_main |= name == b"__main__.pyc",
+            14 => self.vba_project |= is(b"vbaProject.bin"),
             16 => self.appx_manifest |= is(b"AppxManifest.xml"),
             17 => self.appx_signature |= is(b"AppxSignature.p7x"),
             20 => self.jar_manifest |= is(b"META-INF/MANIFEST.MF"),
@@ -368,7 +379,7 @@ fn find_directory<R: Read + Seek + ?Sized>(
             if disk != 0 || dir_disk != 0 || here != total {
                 return Err(ParseError::ZipDirectoryAmbiguous);
             }
-            if size == u32::MAX || offset == u32::MAX {
+            if total == u16::MAX || size == u32::MAX || offset == u32::MAX {
                 return Err(ParseError::ZipDirectoryMalformed);
             }
             (
