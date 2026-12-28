@@ -396,7 +396,11 @@ fn parse_journal_record(
         .iter()
         .map(|c| u16::from_le_bytes(*c))
         .collect();
-    if units.is_empty() || units.iter().any(|&u| u == 0 || u == u16::from(b'\\')) {
+    if units.is_empty()
+        || units
+            .iter()
+            .any(|&u| u == 0 || u == u16::from(b'\\') || u == u16::from(b'/'))
+    {
         return Err(bad_name);
     }
     let (name, name_lossy) = match String::from_utf16(&units) {
@@ -786,7 +790,7 @@ mod tests {
             r[58..60].copy_from_slice(&off.to_le_bytes());
             check(r, what);
         }
-        for bad in ["a\\b", "a\0b"] {
+        for bad in ["a\\b", "a/b", "a\0b"] {
             check(journal_record(2, 1, 1, 0, 0, bad), bad);
         }
         let mut cut = with_cursor(0, std::slice::from_ref(&good));

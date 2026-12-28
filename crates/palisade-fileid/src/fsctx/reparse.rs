@@ -180,15 +180,19 @@ fn is_volume_target(substitute: &str) -> bool {
         .strip_prefix(r"\??\")
         .unwrap_or(substitute)
         .trim_end_matches('\\');
-    rest.len() > 7
+    let Some(prefix) = rest.get(..6) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("Volume")
         && rest
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
-        && rest.ends_with('}')
-        && !rest.contains('\\')
+            .get(6..)
+            .is_some_and(|braced| palisade_core::Guid::parse_braced(braced).is_ok())
 }
 
 fn alias_strings(data: &[u8]) -> Result<Vec<String>, ReparseError> {
+    if !data.len().is_multiple_of(2) {
+        return Err(ReparseError::BadString);
+    }
     let (mut out, mut current) = (Vec::new(), Vec::new());
     for c in data.as_chunks::<2>().0 {
         let u = u16::from_le_bytes(*c);
@@ -201,6 +205,9 @@ fn alias_strings(data: &[u8]) -> Result<Vec<String>, ReparseError> {
             }
             current.push(u);
         }
+    }
+    if !current.is_empty() {
+        return Err(ReparseError::BadString);
     }
     Ok(out)
 }
@@ -371,6 +378,16 @@ mod tests {
             .kind,
             ReparseKind::Junction
         );
+        // Empty or non-GUID Volume{...} targets must remain junctions, not mount points.
+        for non_guid in [r"\??\Volume{}\", r"\??\Volume{not-a-guid}\"] {
+            assert_eq!(
+                parse_reparse_point(&link_buffer(TAG_MOUNT_POINT, non_guid, "", None))
+                    .unwrap()
+                    .kind,
+                ReparseKind::Junction,
+                "{non_guid}"
+            );
+        }
 
         let r = parse_reparse_point(&alias_buffer(&[
             "Example.App_8wekyb3d8bbwe",
@@ -436,6 +453,25 @@ mod tests {
         let at = b.len() - 4;
         b[at..at + 2].copy_from_slice(&0xD800_u16.to_le_bytes());
         assert_eq!(parse_reparse_point(&b), Err(ReparseError::BadString));
+
+        // Unterminated trailing UTF-16 string and odd byte length in AppExecLink must fail.
+        let mut unterminated = alias_buffer(&["a", "b", "c"]);
+        unterminated.truncate(unterminated.len() - 2);
+        let new_len = u16::try_from(unterminated.len() - 8).unwrap();
+        unterminated[4..6].copy_from_slice(&new_len.to_le_bytes());
+        assert_eq!(
+            parse_reparse_point(&unterminated),
+            Err(ReparseError::BadString)
+        );
+
+        let mut odd_alias = alias_buffer(&["a", "b", "c"]);
+        odd_alias.push(0x41);
+        let odd_len = u16::try_from(odd_alias.len() - 8).unwrap();
+        odd_alias[4..6].copy_from_slice(&odd_len.to_le_bytes());
+        assert_eq!(
+            parse_reparse_point(&odd_alias),
+            Err(ReparseError::BadString)
+        );
 
         for full in [
             link_buffer(TAG_SYMLINK, r"\??\C:\x", r"C:\x", Some(0)),

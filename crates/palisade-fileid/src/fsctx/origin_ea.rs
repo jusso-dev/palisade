@@ -311,13 +311,23 @@ pub fn parse_full_ea_information(buf: &[u8]) -> Result<Vec<RawEaEntry<'_>>, Orig
         let name_end = name_start
             .checked_add(name_len)
             .ok_or(OriginEaError::Truncated)?;
+        if name_len == 0 {
+            return Err(OriginEaError::InvalidField("ea_name"));
+        }
         let name_bytes = buf
             .get(name_start..name_end)
             .ok_or(OriginEaError::Truncated)?;
         let name =
             std::str::from_utf8(name_bytes).map_err(|_| OriginEaError::InvalidField("ea_name"))?;
+        if name.contains('\0') {
+            return Err(OriginEaError::InvalidField("ea_name"));
+        }
 
         // A NUL terminator sits between the name and the value in FILE_FULL_EA_INFORMATION.
+        let nul = *buf.get(name_end).ok_or(OriginEaError::Truncated)?;
+        if nul != 0 {
+            return Err(OriginEaError::InvalidField("ea_name"));
+        }
         let value_start = name_end.checked_add(1).ok_or(OriginEaError::Truncated)?;
         let value_end = value_start
             .checked_add(value_len)
@@ -337,7 +347,7 @@ pub fn parse_full_ea_information(buf: &[u8]) -> Result<Vec<RawEaEntry<'_>>, Orig
             return Err(OriginEaError::InvalidField("next_entry_offset"));
         }
         offset = offset.checked_add(step).ok_or(OriginEaError::Truncated)?;
-        if offset > buf.len() {
+        if offset >= buf.len() {
             return Err(OriginEaError::Truncated);
         }
     }
@@ -621,6 +631,42 @@ pub fn encode_origin_ea(
     if record.source_id.len() > MAX_ORIGIN_TEXT_BYTES {
         return Err(OriginEaError::InvalidField("source_id"));
     }
+    if record
+        .session_id
+        .as_deref()
+        .is_some_and(|s| s.len() > MAX_ORIGIN_TEXT_BYTES)
+    {
+        return Err(OriginEaError::InvalidField("session_id"));
+    }
+    if record
+        .user_sid
+        .as_deref()
+        .is_some_and(|s| s.len() > MAX_ORIGIN_TEXT_BYTES)
+    {
+        return Err(OriginEaError::InvalidField("user_sid"));
+    }
+    for writer in [&record.writer, &record.writer_parent]
+        .into_iter()
+        .flatten()
+    {
+        if writer.image_path.is_empty() || writer.image_path.len() > MAX_ORIGIN_TEXT_BYTES {
+            return Err(OriginEaError::InvalidField("writer.image_path"));
+        }
+        if writer
+            .signer
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_ORIGIN_TEXT_BYTES)
+        {
+            return Err(OriginEaError::InvalidField("writer.signer"));
+        }
+        if writer
+            .process_key
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_ORIGIN_TEXT_BYTES)
+        {
+            return Err(OriginEaError::InvalidField("writer.process_key"));
+        }
+    }
 
     let mut working = record.clone();
     if let Some(u) = working.url.as_ref()
@@ -704,6 +750,9 @@ pub fn decode_and_verify_origin_ea(
         return Err(OriginEaError::UnsupportedVersion(u32::from(version)));
     }
     let flags = u16_le(&header, 6).ok_or(OriginEaError::Truncated)?;
+    if (flags & !FLAG_TRUNCATED) != 0 {
+        return Err(OriginEaError::InvalidField("flags"));
+    }
     let mac = bytes
         .get(8..PALISADE_ORIGIN_HEADER_LEN)
         .ok_or(OriginEaError::Truncated)?;
@@ -851,27 +900,53 @@ impl<'a> CborReader<'a> {
     fn read_arg(&mut self, ai: u8) -> Result<u64, OriginEaError> {
         match ai {
             0..=23 => Ok(u64::from(ai)),
-            24 => Ok(u64::from(self.read_byte()?)),
+            24 => {
+                let v = self.read_byte()?;
+                if v < 24 {
+                    return Err(OriginEaError::MalformedCbor(
+                        "non-canonical integer encoding",
+                    ));
+                }
+                Ok(u64::from(v))
+            }
             25 => {
                 let b = self.read_exact(2)?;
                 let arr: [u8; 2] = b
                     .try_into()
                     .map_err(|_| OriginEaError::MalformedCbor("short u16"))?;
-                Ok(u64::from(u16::from_be_bytes(arr)))
+                let v = u16::from_be_bytes(arr);
+                if u8::try_from(v).is_ok() {
+                    return Err(OriginEaError::MalformedCbor(
+                        "non-canonical integer encoding",
+                    ));
+                }
+                Ok(u64::from(v))
             }
             26 => {
                 let b = self.read_exact(4)?;
                 let arr: [u8; 4] = b
                     .try_into()
                     .map_err(|_| OriginEaError::MalformedCbor("short u32"))?;
-                Ok(u64::from(u32::from_be_bytes(arr)))
+                let v = u32::from_be_bytes(arr);
+                if u16::try_from(v).is_ok() {
+                    return Err(OriginEaError::MalformedCbor(
+                        "non-canonical integer encoding",
+                    ));
+                }
+                Ok(u64::from(v))
             }
             27 => {
                 let b = self.read_exact(8)?;
                 let arr: [u8; 8] = b
                     .try_into()
                     .map_err(|_| OriginEaError::MalformedCbor("short u64"))?;
-                Ok(u64::from_be_bytes(arr))
+                let v = u64::from_be_bytes(arr);
+                if u32::try_from(v).is_ok() {
+                    return Err(OriginEaError::MalformedCbor(
+                        "non-canonical integer encoding",
+                    ));
+                }
+                Ok(v)
             }
             _ => Err(OriginEaError::MalformedCbor(
                 "unsupported additional info / indefinite length",
@@ -1475,6 +1550,89 @@ mod tests {
         assert_eq!(
             redact_url_query("https://downloads.example.internal/a/b.exe?token=secret#frag"),
             "https://downloads.example.internal/a/b.exe"
+        );
+    }
+
+    #[test]
+    fn rejects_non_canonical_cbor_unknown_flags_bad_ea_chain_and_invalid_encode_fields() {
+        let key = test_key();
+
+        // Non-canonical CBOR integer (ai=24 encoding value 1 instead of inline 0x01).
+        let non_canonical = [0xA1, 0x61, b'v', 0x18, 0x01];
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&PALISADE_ORIGIN_MAGIC);
+        header[4..6].copy_from_slice(&PALISADE_ORIGIN_FORMAT_VERSION.to_le_bytes());
+        let mac = key.sign(&header, &non_canonical);
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(&mac);
+        packet.extend_from_slice(&non_canonical);
+        assert_eq!(
+            decode_and_verify_origin_ea(&packet, &key),
+            Err(OriginEaError::MalformedCbor(
+                "non-canonical integer encoding"
+            ))
+        );
+
+        // Unknown header flag bits are rejected.
+        let mut encoded = encode_origin_ea(&sample_record(), &key).unwrap();
+        encoded[6..8].copy_from_slice(&0x0002u16.to_le_bytes());
+        let mut bad_hdr = [0u8; 8];
+        bad_hdr.copy_from_slice(&encoded[0..8]);
+        let bad_mac = key.sign(&bad_hdr, &encoded[PALISADE_ORIGIN_HEADER_LEN..]);
+        encoded[8..PALISADE_ORIGIN_HEADER_LEN].copy_from_slice(&bad_mac);
+        assert_eq!(
+            decode_and_verify_origin_ea(&encoded, &key),
+            Err(OriginEaError::InvalidField("flags"))
+        );
+
+        // encode_origin_ea validates writer/session/user_sid text bounds upfront.
+        let mut bad_rec = sample_record();
+        bad_rec.writer.as_mut().unwrap().image_path.clear();
+        assert_eq!(
+            encode_origin_ea(&bad_rec, &key),
+            Err(OriginEaError::InvalidField("writer.image_path"))
+        );
+        let mut bad_sid = sample_record();
+        bad_sid.user_sid = Some("S".repeat(MAX_ORIGIN_TEXT_BYTES + 1));
+        assert_eq!(
+            encode_origin_ea(&bad_sid, &key),
+            Err(OriginEaError::InvalidField("user_sid"))
+        );
+
+        // FILE_FULL_EA_INFORMATION: missing NUL separator after name, embedded NUL, and dangling next_off.
+        let mut missing_nul = Vec::new();
+        missing_nul.extend_from_slice(&0u32.to_le_bytes());
+        missing_nul.push(0);
+        missing_nul.push(3);
+        missing_nul.extend_from_slice(&1u16.to_le_bytes());
+        missing_nul.extend_from_slice(b"FOOX\x42");
+        assert_eq!(
+            parse_full_ea_information(&missing_nul),
+            Err(OriginEaError::InvalidField("ea_name"))
+        );
+
+        let mut embedded_nul = Vec::new();
+        embedded_nul.extend_from_slice(&0u32.to_le_bytes());
+        embedded_nul.push(0);
+        embedded_nul.push(3);
+        embedded_nul.extend_from_slice(&1u16.to_le_bytes());
+        embedded_nul.extend_from_slice(b"A\0B\0\x42");
+        assert_eq!(
+            parse_full_ea_information(&embedded_nul),
+            Err(OriginEaError::InvalidField("ea_name"))
+        );
+
+        let mut dangling_next = Vec::new();
+        dangling_next.extend_from_slice(&16u32.to_le_bytes());
+        dangling_next.push(0);
+        dangling_next.push(3);
+        dangling_next.extend_from_slice(&1u16.to_le_bytes());
+        dangling_next.extend_from_slice(b"FOO\0\x42\0\0\0");
+        assert_eq!(dangling_next.len(), 16);
+        assert_eq!(
+            parse_full_ea_information(&dangling_next),
+            Err(OriginEaError::Truncated)
         );
     }
 }
