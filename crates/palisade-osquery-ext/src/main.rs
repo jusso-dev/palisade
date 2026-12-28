@@ -79,7 +79,7 @@ fn main() -> ExitCode {
         }
         Command::Generate { table, constraints } => {
             let Some(table) = tables::find(&table) else {
-                eprintln!("unknown table `{table}`");
+                eprintln!("unknown table `{}`", tables::text(&table));
                 return ExitCode::from(2);
             };
             let result = parse_constraints(table, &constraints)
@@ -91,7 +91,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("{}: {e}", table.name);
+                    eprintln!("{}: {}", table.name, tables::text(&e));
                     ExitCode::FAILURE
                 }
             }

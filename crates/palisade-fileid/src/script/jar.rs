@@ -412,14 +412,17 @@ fn verify_one_signer(
     signer.signature_algorithm = Some(parsed.sig_alg.clone());
 
     let mut matched_cert_key = None;
+    let mut matched_count = 0usize;
     for raw_cert in &parsed.certificates {
         if let Ok(summary) = CertSummary::from_der(raw_cert) {
             if let Ok(c) = pkcs7::parse_certificate(raw_cert)
                 && pkcs7::matches(&c, &parsed.sid)
-                && signer.signer_cert.is_none()
             {
-                signer.signer_cert = Some(summary.clone());
-                matched_cert_key = c.key;
+                matched_count += 1;
+                if signer.signer_cert.is_none() {
+                    signer.signer_cert = Some(summary.clone());
+                    matched_cert_key = c.key;
+                }
             }
             signer.certificates.push(summary);
         } else {
@@ -429,6 +432,12 @@ fn verify_one_signer(
         }
     }
 
+    if matched_count > 1 {
+        signer.status = JarSignerStatus::Invalid(JarInvalidReason::MalformedPkcs7(
+            "ambiguous signer certificate matches in PKCS#7 block".to_owned(),
+        ));
+        return signer;
+    }
     let Some(cert_key) = matched_cert_key else {
         signer.status = JarSignerStatus::Invalid(JarInvalidReason::MissingSignerCertificate);
         return signer;
@@ -560,6 +569,7 @@ struct DetachedSignedData<'a> {
 fn parse_detached_pkcs7(der: &[u8]) -> Result<DetachedSignedData<'_>, SignatureError> {
     let mut outer = Reader::new(der, 0);
     let content_info = outer.read(tag::SEQUENCE)?;
+    outer.finish()?;
     let mut ci = content_info.reader();
     let outer_type = read_oid(&mut ci)?;
     if outer_type != oid::SIGNED_DATA {
@@ -575,7 +585,8 @@ fn parse_detached_pkcs7(der: &[u8]) -> Result<DetachedSignedData<'_>, SignatureE
     read_small_uint(&mut r)?; // version
     let _digest_algorithms = r.read(tag::SET)?;
 
-    // encapContentInfo: SEQUENCE { contentType OID (id-data), [0] EXPLICIT OPTIONAL }
+    // encapContentInfo: SEQUENCE { contentType OID (id-data) } — detached JAR
+    // signatures must not carry embedded eContent.
     let mut encap = r.read(tag::SEQUENCE)?.reader();
     let content_type = read_oid(&mut encap)?;
     if content_type != oid::DATA {
@@ -583,7 +594,6 @@ fn parse_detached_pkcs7(der: &[u8]) -> Result<DetachedSignedData<'_>, SignatureE
             content_type,
         )));
     }
-    let _ = encap.read_optional(tag::context_cons(0))?;
     encap.finish()?;
 
     // Optional certificates [0] IMPLICIT
@@ -723,8 +733,10 @@ fn parse_manifest_sections(bytes: &[u8]) -> Option<ManifestSections> {
             first = false;
             main_headers = headers;
             main_raw = section_bytes.to_vec();
-        } else if let Some(name) = headers.get("name").cloned() {
-            if !seen_names.insert(name.clone()) {
+        } else {
+            // Every non-main section must identify an entry via `Name:`.
+            let name = headers.get("name").cloned()?;
+            if name.is_empty() || !seen_names.insert(name.clone()) {
                 return None;
             }
             entries.push((name, headers, section_bytes.to_vec()));
@@ -801,8 +813,10 @@ fn parse_headers(section: &[u8]) -> Option<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for line in unfolded {
         let line = String::from_utf8(line).ok()?;
-        if let Some((k, v)) = line.split_once(':') {
-            map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        let (k, v) = line.split_once(':')?;
+        let key = k.trim().to_ascii_lowercase();
+        if key.is_empty() || map.insert(key, v.trim().to_owned()).is_some() {
+            return None;
         }
     }
     Some(map)
@@ -901,10 +915,10 @@ fn verify_sf_against_manifest(
 }
 
 /// Returns `true` for JAR signing-related files directly under `META-INF/`
-/// (which cannot self-digest) and directory entries.
-fn is_signing_related_or_dir(name: &str) -> bool {
+/// (which cannot self-digest) and zero-byte directory entries.
+fn is_signing_related_or_dir(name: &str, size: u64) -> bool {
     if name.ends_with('/') {
-        return true;
+        return size == 0;
     }
     let Some(rest) = strip_meta_inf_prefix(name) else {
         return false;
@@ -916,11 +930,18 @@ fn is_signing_related_or_dir(name: &str) -> bool {
         return true;
     }
     // `get`, as byte 4 of an untrusted name may fall inside a character.
+    // Match Java's `SignatureFileVerifier.isSigningRelated`: `SIG-*` with no
+    // extension or a 1..=3 ASCII alphanumeric extension (never e.g. `.class`).
     if rest
         .get(..4)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SIG-"))
     {
-        return true;
+        return match rest.rsplit_once('.') {
+            None => true,
+            Some((_, ext)) => {
+                (1..=3).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            }
+        };
     }
     if let Some((base, ext)) = rest.rsplit_once('.')
         && !base.is_empty()
@@ -991,7 +1012,9 @@ fn verify_manifest_entries(
     // Every non-directory archive member outside signing-related META-INF files
     // MUST be covered by a verified digest in META-INF/MANIFEST.MF.
     for member in &archive.members {
-        if !is_signing_related_or_dir(&member.name) && !covered.contains(member.name.as_str()) {
+        if !is_signing_related_or_dir(&member.name, member.size)
+            && !covered.contains(member.name.as_str())
+        {
             failed.push(member.name.clone());
         }
     }
@@ -1489,11 +1512,90 @@ mod tests {
     #[test]
     fn signing_related_names_may_hold_multibyte_characters() {
         // Byte 4 after `META-INF/` falls inside the last character.
-        assert!(!is_signing_related_or_dir("META-INF/aaa\u{e9}"));
-        assert!(!is_signing_related_or_dir("META-INF/a\u{1f600}"));
-        assert!(!is_signing_related_or_dir("META-INF/SIG"));
-        assert!(is_signing_related_or_dir("META-INF/sig-\u{e9}"));
-        assert!(is_signing_related_or_dir("meta-inf/SIG-key"));
+        assert!(!is_signing_related_or_dir("META-INF/aaa\u{e9}", 0));
+        assert!(!is_signing_related_or_dir("META-INF/a\u{1f600}", 0));
+        assert!(!is_signing_related_or_dir("META-INF/SIG", 0));
+        assert!(is_signing_related_or_dir("META-INF/sig-\u{e9}", 0));
+        assert!(is_signing_related_or_dir("meta-inf/SIG-key", 0));
+        assert!(is_signing_related_or_dir("META-INF/SIG-key.RSA", 16));
+        assert!(!is_signing_related_or_dir("META-INF/SIG-evil.class", 16));
+        assert!(is_signing_related_or_dir("app/", 0));
+        assert!(!is_signing_related_or_dir("app/", 4));
+    }
+
+    #[test]
+    fn rejects_pkcs7_trailing_bytes_duplicate_headers_nonempty_dirs_and_sig_class() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let (cert, issuer, serial) = build_self_signed_ec_cert(&key, "Test JAR Signer");
+        let class_bytes = b"\xCA\xFE\xBA\xBEgood";
+        let manifest = format!(
+            "Manifest-Version: 1.0\r\n\r\nName: app/Main.class\r\nSHA-256-Digest: {}\r\n\r\n",
+            sha256_b64(class_bytes)
+        );
+        let sf = format!(
+            "Signature-Version: 1.0\r\nSHA-256-Digest-Manifest: {}\r\n\r\n",
+            sha256_b64(manifest.as_bytes())
+        );
+        let pkcs7 = build_detached_pkcs7(&key, &cert, &issuer, &serial, sf.as_bytes(), true);
+
+        // 1. Trailing garbage after PKCS#7 ContentInfo must fail closed.
+        let mut trailing_p7 = pkcs7.clone();
+        trailing_p7.extend_from_slice(b"junk");
+        let jar_trailing = build_zip(&[
+            ("META-INF/MANIFEST.MF", manifest.as_bytes()),
+            ("META-INF/CERT.SF", sf.as_bytes()),
+            ("META-INF/CERT.EC", &trailing_p7),
+            ("app/Main.class", class_bytes),
+        ]);
+        assert!(matches!(
+            verify_jar(&jar_trailing, &JarOptions::default()).signing_state,
+            JarSigningState::Invalid(JarInvalidReason::MalformedPkcs7(_))
+        ));
+
+        // 2. Non-empty trailing-slash "directory" entry must not bypass manifest coverage.
+        let jar_nonempty_dir = build_zip(&[
+            ("META-INF/MANIFEST.MF", manifest.as_bytes()),
+            ("META-INF/CERT.SF", sf.as_bytes()),
+            ("META-INF/CERT.EC", &pkcs7),
+            ("app/Main.class", class_bytes),
+            ("evil/", b"smuggled-payload"),
+        ]);
+        let r_dir = verify_jar(&jar_nonempty_dir, &JarOptions::default());
+        assert_eq!(r_dir.signing_state, JarSigningState::DigestMismatch);
+        assert_eq!(r_dir.signers[0].entries_failed, vec!["evil/".to_owned()]);
+
+        // 3. `META-INF/SIG-*.class` must not be exempted as signing-related.
+        let jar_sig_class = build_zip(&[
+            ("META-INF/MANIFEST.MF", manifest.as_bytes()),
+            ("META-INF/CERT.SF", sf.as_bytes()),
+            ("META-INF/CERT.EC", &pkcs7),
+            ("app/Main.class", class_bytes),
+            ("META-INF/SIG-evil.class", b"\xCA\xFE\xBA\xBE"),
+        ]);
+        let r_sig = verify_jar(&jar_sig_class, &JarOptions::default());
+        assert_eq!(r_sig.signing_state, JarSigningState::DigestMismatch);
+        assert_eq!(
+            r_sig.signers[0].entries_failed,
+            vec!["META-INF/SIG-evil.class".to_owned()]
+        );
+
+        // 4. Duplicate header keys, missing colons, and unnamed non-main sections are rejected.
+        assert!(
+            parse_manifest_sections(
+                b"Manifest-Version: 1.0\r\n\r\nName: a\r\nSHA-256-Digest: x\r\nSHA-256-Digest: y\r\n"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_manifest_sections(b"Manifest-Version: 1.0\r\ngarbage-no-colon\r\n").is_none()
+        );
+        assert!(
+            parse_manifest_sections(b"Manifest-Version: 1.0\r\n\r\nSHA-256-Digest: orphan\r\n")
+                .is_none()
+        );
     }
 
     #[test]
