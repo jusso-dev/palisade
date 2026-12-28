@@ -411,11 +411,19 @@ fn extract_zip(
 ) -> Result<Vec<(String, Vec<u8>)>, CrawlError> {
     let err = |msg: &str| malformed(ArchiveKind::Zip, container_path, msg);
     let eocd = find_zip_eocd(data).ok_or_else(|| err("missing EOCD record"))?;
-    let total_entries = usize::from(u16_le(data, eocd + 10).ok_or_else(|| err("short EOCD"))?);
-    let cd_size = usize::try_from(u32_le(data, eocd + 12).ok_or_else(|| err("short EOCD"))?)
-        .map_err(|_| err("invalid CD size"))?;
-    let cd_offset = usize::try_from(u32_le(data, eocd + 16).ok_or_else(|| err("short EOCD"))?)
-        .map_err(|_| err("invalid CD offset"))?;
+    let total_entries_u16 = u16_le(data, eocd + 10).ok_or_else(|| err("short EOCD"))?;
+    let cd_size_u32 = u32_le(data, eocd + 12).ok_or_else(|| err("short EOCD"))?;
+    let cd_offset_u32 = u32_le(data, eocd + 16).ok_or_else(|| err("short EOCD"))?;
+    if total_entries_u16 == u16::MAX || cd_size_u32 == u32::MAX || cd_offset_u32 == u32::MAX {
+        return Err(CrawlError::Unsupported {
+            kind: ArchiveKind::Zip,
+            path: container_path.to_owned(),
+            detail: "ZIP64 records are not supported".to_owned(),
+        });
+    }
+    let total_entries = usize::from(total_entries_u16);
+    let cd_size = usize::try_from(cd_size_u32).map_err(|_| err("invalid CD size"))?;
+    let cd_offset = usize::try_from(cd_offset_u32).map_err(|_| err("invalid CD offset"))?;
     let cd_end = cd_offset
         .checked_add(cd_size)
         .filter(|&end| end <= eocd)
@@ -432,14 +440,24 @@ fn extract_zip(
         let flags = u16_cd(8)?;
         let method = u16_cd(10)?;
         let expected_crc = u32_cd(16)?;
-        let comp_size = u64::from(u32_cd(20)?);
-        let uncomp_size = u64::from(u32_cd(24)?);
+        let comp_u32 = u32_cd(20)?;
+        let uncomp_u32 = u32_cd(24)?;
         let (name_len, extra_len, comment_len) = (
             usize::from(u16_cd(28)?),
             usize::from(u16_cd(30)?),
             usize::from(u16_cd(32)?),
         );
-        let local_off = usize::try_from(u32_cd(42)?).map_err(|_| err("invalid local offset"))?;
+        let local_off_u32 = u32_cd(42)?;
+        if comp_u32 == u32::MAX || uncomp_u32 == u32::MAX || local_off_u32 == u32::MAX {
+            return Err(CrawlError::Unsupported {
+                kind: ArchiveKind::Zip,
+                path: container_path.to_owned(),
+                detail: "ZIP64 member fields are not supported".to_owned(),
+            });
+        }
+        let comp_size = u64::from(comp_u32);
+        let uncomp_size = u64::from(uncomp_u32);
+        let local_off = usize::try_from(local_off_u32).map_err(|_| err("invalid local offset"))?;
 
         let name_start = cursor
             .checked_add(46)
@@ -457,7 +475,10 @@ fn extract_zip(
             .ok_or_else(|| err("CD entry past end"))?;
 
         let raw_name = std::str::from_utf8(name_bytes).map_err(|_| err("non-UTF-8 entry name"))?;
-        if raw_name.ends_with('/') || raw_name.ends_with('\\') {
+        if (raw_name.ends_with('/') || raw_name.ends_with('\\'))
+            && uncomp_size == 0
+            && comp_size == 0
+        {
             continue;
         }
         let clean_name = sanitise_member_path(raw_name).ok_or_else(|| {
@@ -488,14 +509,25 @@ fn extract_zip(
         if u32_le(data, local_off) != Some(ZIP_LOCAL_SIG) {
             return Err(verr("invalid local file header signature"));
         }
+        let l_method = u16_le(data, local_off + 8).ok_or_else(|| verr("short local header"))?;
         let l_name_len =
             usize::from(u16_le(data, local_off + 26).ok_or_else(|| verr("short local header"))?);
         let l_extra_len =
             usize::from(u16_le(data, local_off + 28).ok_or_else(|| verr("short local header"))?);
-        let data_start = local_off
+        let l_name_start = local_off
             .checked_add(30)
-            .and_then(|v| v.checked_add(l_name_len))
-            .and_then(|v| v.checked_add(l_extra_len))
+            .ok_or_else(|| verr("local header overflow"))?;
+        let l_name_end = l_name_start
+            .checked_add(l_name_len)
+            .ok_or_else(|| verr("local header overflow"))?;
+        let local_name = data
+            .get(l_name_start..l_name_end)
+            .ok_or_else(|| verr("truncated local header name"))?;
+        if l_method != method || local_name != name_bytes {
+            return Err(verr("local header disagrees with central directory"));
+        }
+        let data_start = l_name_end
+            .checked_add(l_extra_len)
             .ok_or_else(|| verr("local header overflow"))?;
         let comp_usize =
             usize::try_from(comp_size).map_err(|_| verr("compressed size overflow"))?;
@@ -1932,5 +1964,100 @@ mod tests {
             "reserved {} bytes",
             decoded.capacity()
         );
+    }
+
+    #[test]
+    fn zip_rejects_zip64_sentinels_local_header_mismatch_and_crawls_nonempty_dir() {
+        // 1. EOCD with ZIP64 sentinel count (0xffff) must fail as Unsupported.
+        let mut z64 = vec![0_u8; 22];
+        z64[0..4].copy_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+        set16(&mut z64, 8, u16::MAX);
+        set16(&mut z64, 10, u16::MAX);
+        let (mut budget, mut out) = (
+            CrawlBudget::new(CrawlLimits::default()),
+            CrawlOutput::default(),
+        );
+        assert!(matches!(
+            crawl_archive("z64.zip", &z64, &mut budget, &mut out),
+            Err(CrawlError::Unsupported {
+                kind: ArchiveKind::Zip,
+                ..
+            })
+        ));
+
+        // Helper to build a single-entry stored ZIP with independent local/central names.
+        let make_zip = |local_name: &[u8], cd_name: &[u8], body: &[u8]| -> Vec<u8> {
+            let mut z = Vec::new();
+            let c = crc32(body);
+            let sz = u32::try_from(body.len()).unwrap();
+            z.extend_from_slice(&ZIP_LOCAL_SIG.to_le_bytes());
+            z.extend_from_slice(&20_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&c.to_le_bytes());
+            z.extend_from_slice(&sz.to_le_bytes());
+            z.extend_from_slice(&sz.to_le_bytes());
+            z.extend_from_slice(&u16::try_from(local_name.len()).unwrap().to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(local_name);
+            z.extend_from_slice(body);
+            let cd_off = u32::try_from(z.len()).unwrap();
+            let cd_start = z.len();
+            z.extend_from_slice(&ZIP_CENTRAL_SIG.to_le_bytes());
+            z.extend_from_slice(&20_u16.to_le_bytes());
+            z.extend_from_slice(&20_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&c.to_le_bytes());
+            z.extend_from_slice(&sz.to_le_bytes());
+            z.extend_from_slice(&sz.to_le_bytes());
+            z.extend_from_slice(&u16::try_from(cd_name.len()).unwrap().to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u32.to_le_bytes());
+            z.extend_from_slice(&0_u32.to_le_bytes());
+            z.extend_from_slice(cd_name);
+            let cd_size = u32::try_from(z.len() - cd_start).unwrap();
+            z.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z.extend_from_slice(&1_u16.to_le_bytes());
+            z.extend_from_slice(&1_u16.to_le_bytes());
+            z.extend_from_slice(&cd_size.to_le_bytes());
+            z.extend_from_slice(&cd_off.to_le_bytes());
+            z.extend_from_slice(&0_u16.to_le_bytes());
+            z
+        };
+
+        // 2. Local header filename mismatch against central directory must fail closed.
+        let mismatch = make_zip(b"evil.exe", b"benign.txt", b"MZ");
+        let (mut budget, mut out) = (
+            CrawlBudget::new(CrawlLimits::default()),
+            CrawlOutput::default(),
+        );
+        assert!(matches!(
+            crawl_archive("mismatch.zip", &mismatch, &mut budget, &mut out),
+            Err(CrawlError::Malformed {
+                kind: ArchiveKind::Zip,
+                ..
+            })
+        ));
+
+        // 3. Non-empty trailing-slash entry must not be silently skipped.
+        let dir_payload = make_zip(b"hidden.exe/", b"hidden.exe/", b"MZ-payload");
+        let (mut budget, mut out) = (
+            CrawlBudget::new(CrawlLimits::default()),
+            CrawlOutput::default(),
+        );
+        crawl_archive("dir.zip", &dir_payload, &mut budget, &mut out).unwrap();
+        assert_eq!(out.entries.len(), 1);
+        assert_eq!(out.entries[0].virtual_path, "dir.zip!hidden.exe");
+        assert_eq!(out.entries[0].bytes, b"MZ-payload");
     }
 }

@@ -1154,6 +1154,20 @@ fn zip_containers_zipapps_and_clean_layouts() {
         kind(&zip(b"", &["META-INF/MANIFEST.MF", "a.class"]), None),
         FileKind::Jar
     );
+    // Leading `./` or `/` prefixes must not hide JAR/MSIX/macro markers.
+    assert_eq!(
+        kind(&zip(b"", &["./META-INF/MANIFEST.MF", "a.class"]), None),
+        FileKind::Jar
+    );
+    assert_eq!(
+        kind(&zip(b"", &["/AppxManifest.xml"]), None),
+        FileKind::Msix
+    );
+    assert!(
+        classify(&zip(b"", &["vbaProject.bin"]), Some("a.docm"))
+            .flags
+            .macro_capable_container
+    );
     assert_eq!(kind(&zip(b"", &["readme.txt"]), None), FileKind::Zip);
     assert_eq!(kind(&zip(b"", &[]), None), FileKind::Zip);
     assert_eq!(
