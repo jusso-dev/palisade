@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["server_name"],"struct":["DriveMap"]};
+window.SIDEBAR_ITEMS = {"enum":["ShareResolution"],"fn":["server_name"],"struct":["DriveMap"]};

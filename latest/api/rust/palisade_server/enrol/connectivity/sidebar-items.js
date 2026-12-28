@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["OFFLINE_AFTER_INTERVALS"],"enum":["Connectivity"],"fn":["classify","via"],"struct":["PushGuard","PushRegistry"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_STREAMS_PER_DEVICE","OFFLINE_AFTER_INTERVALS"],"enum":["Connectivity"],"fn":["classify","via"],"struct":["PushGuard","PushRegistry"]};

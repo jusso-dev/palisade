@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["IpcClientError"],"struct":["InMemoryTransport","TrayIpcClient"],"trait":["TrayTransport"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_CONSECUTIVE_UNKNOWN_FRAMES"],"enum":["IpcClientError"],"struct":["InMemoryTransport","TrayIpcClient"],"trait":["TrayTransport"]};

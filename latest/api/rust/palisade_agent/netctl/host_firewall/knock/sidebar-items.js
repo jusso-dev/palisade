@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_LIFETIME_SECS","DEFAULT_OPEN_SECS","DEFAULT_REVALIDATE_SECS","MAX_KEYWORD_BYTES"],"enum":["KnockOutcome","KnockRefusal"],"struct":["KeywordEvent","KeywordRecord","KnockConfig","KnockGate","KnockRequest"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_LIFETIME_SECS","DEFAULT_OPEN_SECS","DEFAULT_REVALIDATE_SECS","MAX_ACTIVE_GRANTS","MAX_KEYWORD_BYTES","MAX_TRACKED_SOURCES"],"enum":["KnockOutcome","KnockRefusal"],"struct":["KeywordEvent","KeywordRecord","KnockConfig","KnockGate","KnockRequest"]};

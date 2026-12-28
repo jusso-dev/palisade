@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["AGENT_KEY_PREFIXES","IFEO_FRAGMENT"],"enum":["RegistryTarget","RegistryVerdict"],"fn":["classify","decide","record"],"struct":["RegistryWrite"]};
+window.SIDEBAR_ITEMS = {"constant":["AGENT_KEY_PREFIXES","IFEO_FRAGMENT"],"enum":["RegistryTarget","RegistryVerdict"],"fn":["classify","classify_subtree_op","decide","is_ancestor_of_protected_key","join_registry_path","normalize_registry_path","normalize_registry_relative_utf16","normalize_registry_utf16","record","rename_destination_path"],"struct":["RegistryWrite"]};

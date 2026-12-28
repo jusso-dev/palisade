@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_RESPONSE_BYTES","OTLP_USER_AGENT"],"fn":["scoped_secret_name"],"struct":["HttpOtlpTransport","OtlpEnvSecrets"]};

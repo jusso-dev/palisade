@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ApprovalOpError","ArmedInstallStatus"],"fn":["routes"],"struct":["ApprovalStore","ArmedInstallRecord","ChallengeResponseRecord","CreateApprovalInput","RuleDraftPreview"]};
+window.SIDEBAR_ITEMS = {"enum":["ApprovalOpError","ArmedInstallStatus"],"fn":["routes"],"struct":["ApprovalPruneReport","ApprovalStore","ArmedInstallRecord","ChallengeResponseRecord","CreateApprovalInput","RuleDraftPreview"]};

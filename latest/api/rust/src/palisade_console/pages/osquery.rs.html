@@ -5,7 +5,7 @@
 <a href=#5 id=5 data-nosnippet>5</a>
 <a href=#6 id=6 data-nosnippet>6</a></span><span class="kw">use </span>serde::{Deserialize, Serialize};
 <a href=#7 id=7 data-nosnippet>7</a>
-<a href=#8 id=8 data-nosnippet>8</a><span class="kw">use </span><span class="kw">crate</span>::html::{Html, bidi_ltr_code, el};
+<a href=#8 id=8 data-nosnippet>8</a><span class="kw">use </span><span class="kw">crate</span>::html::{Html, bidi_ltr_code, el, url_encode};
 <a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span><span class="kw">crate</span>::shell::{ConsoleContext, render_app_shell, render_badge};
 <a href=#10 id=10 data-nosnippet>10</a>
 <a href=#11 id=11 data-nosnippet>11</a><span class="doccomment">/// An enrolled `osqueryd` node.
@@ -306,7 +306,7 @@
 <a href=#306 id=306 data-nosnippet>306</a>                .elem(
 <a href=#307 id=307 data-nosnippet>307</a>                    el(<span class="string">"td"</span>).elem(
 <a href=#308 id=308 data-nosnippet>308</a>                        el(<span class="string">"a"</span>)
-<a href=#309 id=309 data-nosnippet>309</a>                            .attr(<span class="string">"href"</span>, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"/osquery?query={}"</span>, q.id))
+<a href=#309 id=309 data-nosnippet>309</a>                            .attr(<span class="string">"href"</span>, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"/osquery?query={}"</span>, url_encode(<span class="kw-2">&amp;</span>q.id)))
 <a href=#310 id=310 data-nosnippet>310</a>                            .text(<span class="kw-2">&amp;</span>q.name),
 <a href=#311 id=311 data-nosnippet>311</a>                    ),
 <a href=#312 id=312 data-nosnippet>312</a>                )

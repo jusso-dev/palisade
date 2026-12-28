@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["DevModeEndReason","DevModeError","DevModeEventKind","DevModeState","DeviceRiskLevel"],"struct":["ActivationRequest","ClockSample","DevModeSession","DevModeTransitionEvent","RenewalRequest"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_CUMULATIVE_SESSION_DURATION_SECS","MAX_SESSION_RENEWALS"],"enum":["DevModeEndReason","DevModeError","DevModeEventKind","DevModeState","DeviceRiskLevel"],"struct":["ActivationRequest","ClockSample","DevModeSession","DevModeTransitionEvent","RenewalRequest"]};

@@ -782,199 +782,201 @@
 <a href=#782 id=782 data-nosnippet>782</a>
 <a href=#783 id=783 data-nosnippet>783</a><span class="doccomment">/// Writes `bytes` to `&lt;path&gt;.tmp`, flushes it, then renames it over `path`.
 <a href=#784 id=784 data-nosnippet>784</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>write_atomic(dir: <span class="kw-2">&amp;</span>Path, path: <span class="kw-2">&amp;</span>Path, bytes: <span class="kw-2">&amp;</span>[u8]) -&gt; io::Result&lt;()&gt; {
-<a href=#785 id=785 data-nosnippet>785</a>    <span class="kw">let </span>tmp = path.with_extension(<span class="string">"tmp"</span>);
-<a href=#786 id=786 data-nosnippet>786</a>    {
-<a href=#787 id=787 data-nosnippet>787</a>        <span class="kw">let </span><span class="kw-2">mut </span>file = OpenOptions::new()
-<a href=#788 id=788 data-nosnippet>788</a>            .write(<span class="bool-val">true</span>)
-<a href=#789 id=789 data-nosnippet>789</a>            .create(<span class="bool-val">true</span>)
-<a href=#790 id=790 data-nosnippet>790</a>            .truncate(<span class="bool-val">true</span>)
-<a href=#791 id=791 data-nosnippet>791</a>            .open(<span class="kw-2">&amp;</span>tmp)<span class="question-mark">?</span>;
-<a href=#792 id=792 data-nosnippet>792</a>        file.write_all(bytes)<span class="question-mark">?</span>;
-<a href=#793 id=793 data-nosnippet>793</a>        file.sync_all()<span class="question-mark">?</span>;
-<a href=#794 id=794 data-nosnippet>794</a>    }
-<a href=#795 id=795 data-nosnippet>795</a>    replace_durably(<span class="kw-2">&amp;</span>tmp, path, dir)
-<a href=#796 id=796 data-nosnippet>796</a>}
-<a href=#797 id=797 data-nosnippet>797</a>
-<a href=#798 id=798 data-nosnippet>798</a><span class="doccomment">/// Renames `from` over `to`, and returns once the rename is on disk.
-<a href=#799 id=799 data-nosnippet>799</a></span><span class="attr">#[cfg(windows)]
-<a href=#800 id=800 data-nosnippet>800</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>replace_durably(from: <span class="kw-2">&amp;</span>Path, to: <span class="kw-2">&amp;</span>Path, _dir: <span class="kw-2">&amp;</span>Path) -&gt; io::Result&lt;()&gt; {
-<a href=#801 id=801 data-nosnippet>801</a>    <span class="kw">crate</span>::ffi::replace_file_durably(from, to)
-<a href=#802 id=802 data-nosnippet>802</a>}
-<a href=#803 id=803 data-nosnippet>803</a>
-<a href=#804 id=804 data-nosnippet>804</a><span class="doccomment">/// Renames `from` over `to`, and returns once the rename is on disk.
-<a href=#805 id=805 data-nosnippet>805</a></span><span class="attr">#[cfg(not(windows))]
-<a href=#806 id=806 data-nosnippet>806</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>replace_durably(from: <span class="kw-2">&amp;</span>Path, to: <span class="kw-2">&amp;</span>Path, dir: <span class="kw-2">&amp;</span>Path) -&gt; io::Result&lt;()&gt; {
-<a href=#807 id=807 data-nosnippet>807</a>    fs::rename(from, to)<span class="question-mark">?</span>;
-<a href=#808 id=808 data-nosnippet>808</a>    File::open(dir)<span class="question-mark">?</span>.sync_all()
-<a href=#809 id=809 data-nosnippet>809</a>}
-<a href=#810 id=810 data-nosnippet>810</a>
-<a href=#811 id=811 data-nosnippet>811</a><span class="attr">#[cfg(test)]
-<a href=#812 id=812 data-nosnippet>812</a></span><span class="kw">mod </span>tests {
-<a href=#813 id=813 data-nosnippet>813</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#814 id=814 data-nosnippet>814</a>
-<a href=#815 id=815 data-nosnippet>815</a>    <span class="attr">#[test]
-<a href=#816 id=816 data-nosnippet>816</a>    </span><span class="kw">fn </span>read_limited_refuses_a_file_over_the_limit() {
-<a href=#817 id=817 data-nosnippet>817</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"limit"</span>);
-<a href=#818 id=818 data-nosnippet>818</a>        <span class="kw">let </span>path = dir.path().join(<span class="string">"f"</span>);
-<a href=#819 id=819 data-nosnippet>819</a>        fs::write(<span class="kw-2">&amp;</span>path, [<span class="number">0_u8</span>; <span class="number">5</span>]).unwrap();
-<a href=#820 id=820 data-nosnippet>820</a>        <span class="macro">assert_eq!</span>(read_limited(<span class="kw-2">&amp;</span>path, <span class="number">5</span>).unwrap().unwrap().len(), <span class="number">5</span>);
-<a href=#821 id=821 data-nosnippet>821</a>        <span class="kw">let </span>err = read_limited(<span class="kw-2">&amp;</span>path, <span class="number">4</span>).unwrap_err();
-<a href=#822 id=822 data-nosnippet>822</a>        <span class="macro">assert_eq!</span>(err.kind(), io::ErrorKind::InvalidData);
-<a href=#823 id=823 data-nosnippet>823</a>        <span class="macro">assert!</span>(
-<a href=#824 id=824 data-nosnippet>824</a>            read_limited(<span class="kw-2">&amp;</span>dir.path().join(<span class="string">"missing"</span>), <span class="number">4</span>)
-<a href=#825 id=825 data-nosnippet>825</a>                .unwrap()
-<a href=#826 id=826 data-nosnippet>826</a>                .is_none()
-<a href=#827 id=827 data-nosnippet>827</a>        );
-<a href=#828 id=828 data-nosnippet>828</a>    }
-<a href=#829 id=829 data-nosnippet>829</a>
-<a href=#830 id=830 data-nosnippet>830</a>    <span class="attr">#[test]
-<a href=#831 id=831 data-nosnippet>831</a>    </span><span class="kw">fn </span>writes_replace_and_leave_no_temporary_file() {
-<a href=#832 id=832 data-nosnippet>832</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"write"</span>);
-<a href=#833 id=833 data-nosnippet>833</a>        <span class="kw">let </span>store = PolicyStore::open(dir.path().join(<span class="string">"policy"</span>)).unwrap();
-<a href=#834 id=834 data-nosnippet>834</a>        store.write(CacheFile::Pending, <span class="string">b"one"</span>).unwrap();
-<a href=#835 id=835 data-nosnippet>835</a>        store.write(CacheFile::Pending, <span class="string">b"two"</span>).unwrap();
-<a href=#836 id=836 data-nosnippet>836</a>        store.promote_pending().unwrap();
-<a href=#837 id=837 data-nosnippet>837</a>        <span class="macro">assert_eq!</span>(store.read(CacheFile::Active).unwrap().unwrap(), <span class="string">b"two"</span>);
-<a href=#838 id=838 data-nosnippet>838</a>        <span class="macro">assert!</span>(store.read(CacheFile::Pending).unwrap().is_none());
-<a href=#839 id=839 data-nosnippet>839</a>        <span class="kw">let </span>names: Vec&lt;<span class="kw">_</span>&gt; = fs::read_dir(store.dir())
-<a href=#840 id=840 data-nosnippet>840</a>            .unwrap()
-<a href=#841 id=841 data-nosnippet>841</a>            .map(|e| e.unwrap().file_name())
-<a href=#842 id=842 data-nosnippet>842</a>            .collect();
-<a href=#843 id=843 data-nosnippet>843</a>        <span class="macro">assert_eq!</span>(names, [<span class="string">"active"</span>]);
-<a href=#844 id=844 data-nosnippet>844</a>        store.remove(CacheFile::Active).unwrap();
-<a href=#845 id=845 data-nosnippet>845</a>        store.remove(CacheFile::Active).unwrap();
-<a href=#846 id=846 data-nosnippet>846</a>        <span class="macro">assert!</span>(store.read(CacheFile::Active).unwrap().is_none());
-<a href=#847 id=847 data-nosnippet>847</a>    }
-<a href=#848 id=848 data-nosnippet>848</a>
-<a href=#849 id=849 data-nosnippet>849</a>    <span class="kw">fn </span>memory() -&gt; Box&lt;<span class="kw">dyn </span>Protector&gt; {
-<a href=#850 id=850 data-nosnippet>850</a>        Box::new(<span class="kw">super</span>::<span class="kw">super</span>::protect::MemoryProtector::new().unwrap())
-<a href=#851 id=851 data-nosnippet>851</a>    }
-<a href=#852 id=852 data-nosnippet>852</a>
-<a href=#853 id=853 data-nosnippet>853</a>    <span class="attr">#[test]
-<a href=#854 id=854 data-nosnippet>854</a>    </span><span class="kw">fn </span>a_sealed_store_round_trips_and_never_writes_plaintext() {
-<a href=#855 id=855 data-nosnippet>855</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"sealed"</span>);
-<a href=#856 id=856 data-nosnippet>856</a>        <span class="kw">let </span>sealer = Arc::new(Sealer::open(dir.path(), memory()).unwrap());
-<a href=#857 id=857 data-nosnippet>857</a>        <span class="kw">let </span>store = PolicyStore::open(dir.path().join(<span class="string">"policy"</span>))
-<a href=#858 id=858 data-nosnippet>858</a>            .unwrap()
-<a href=#859 id=859 data-nosnippet>859</a>            .sealed(Arc::clone(<span class="kw-2">&amp;</span>sealer));
-<a href=#860 id=860 data-nosnippet>860</a>        store.write(CacheFile::Pending, <span class="string">b"envelope"</span>).unwrap();
-<a href=#861 id=861 data-nosnippet>861</a>        <span class="kw">let </span>raw = fs::read(store.path(CacheFile::Pending)).unwrap();
-<a href=#862 id=862 data-nosnippet>862</a>        <span class="macro">assert!</span>(at_rest::looks_sealed(<span class="kw-2">&amp;</span>raw));
-<a href=#863 id=863 data-nosnippet>863</a>        <span class="macro">assert!</span>(!raw.windows(<span class="number">8</span>).any(|w| w == <span class="string">b"envelope"</span>));
-<a href=#864 id=864 data-nosnippet>864</a>        <span class="macro">assert_eq!</span>(
-<a href=#865 id=865 data-nosnippet>865</a>            store.read(CacheFile::Pending).unwrap().unwrap(),
-<a href=#866 id=866 data-nosnippet>866</a>            <span class="string">b"envelope"
-<a href=#867 id=867 data-nosnippet>867</a>        </span>);
-<a href=#868 id=868 data-nosnippet>868</a>        store.promote_pending().unwrap();
-<a href=#869 id=869 data-nosnippet>869</a>        <span class="macro">assert_eq!</span>(store.read(CacheFile::Active).unwrap().unwrap(), <span class="string">b"envelope"</span>);
-<a href=#870 id=870 data-nosnippet>870</a>        <span class="macro">assert_eq!</span>(
-<a href=#871 id=871 data-nosnippet>871</a>            sealer
-<a href=#872 id=872 data-nosnippet>872</a>                .open_file(<span class="kw-2">&amp;</span>fs::read(store.path(CacheFile::Active)).unwrap())
-<a href=#873 id=873 data-nosnippet>873</a>                .unwrap(),
-<a href=#874 id=874 data-nosnippet>874</a>            <span class="string">b"envelope"
-<a href=#875 id=875 data-nosnippet>875</a>        </span>);
-<a href=#876 id=876 data-nosnippet>876</a>
-<a href=#877 id=877 data-nosnippet>877</a>        <span class="comment">// A plaintext or damaged file does not open: invalid data.
-<a href=#878 id=878 data-nosnippet>878</a>        </span>fs::write(store.path(CacheFile::Previous), <span class="string">b"envelope"</span>).unwrap();
-<a href=#879 id=879 data-nosnippet>879</a>        <span class="macro">assert_eq!</span>(
-<a href=#880 id=880 data-nosnippet>880</a>            store.read(CacheFile::Previous).unwrap_err().kind(),
-<a href=#881 id=881 data-nosnippet>881</a>            io::ErrorKind::InvalidData
-<a href=#882 id=882 data-nosnippet>882</a>        );
-<a href=#883 id=883 data-nosnippet>883</a>        <span class="macro">assert!</span>(store.read(CacheFile::Pending).unwrap().is_none());
-<a href=#884 id=884 data-nosnippet>884</a>    }
-<a href=#885 id=885 data-nosnippet>885</a>
-<a href=#886 id=886 data-nosnippet>886</a>    <span class="attr">#[test]
-<a href=#887 id=887 data-nosnippet>887</a>    </span><span class="kw">fn </span>the_keyring_persists_its_seal_count_before_each_seal() {
-<a href=#888 id=888 data-nosnippet>888</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"keyring"</span>);
-<a href=#889 id=889 data-nosnippet>889</a>        <span class="kw">let </span>protector = std::sync::Arc::new(<span class="kw">super</span>::<span class="kw">super</span>::protect::MemoryProtector::new().unwrap());
-<a href=#890 id=890 data-nosnippet>890</a>        <span class="attr">#[derive(Debug)]
-<a href=#891 id=891 data-nosnippet>891</a>        </span><span class="kw">struct </span>Shared(std::sync::Arc&lt;<span class="kw">super</span>::<span class="kw">super</span>::protect::MemoryProtector&gt;);
-<a href=#892 id=892 data-nosnippet>892</a>        <span class="kw">impl </span>Protector <span class="kw">for </span>Shared {
-<a href=#893 id=893 data-nosnippet>893</a>            <span class="kw">fn </span>protect(<span class="kw-2">&amp;</span><span class="self">self</span>, d: <span class="kw-2">&amp;</span>[u8], p: <span class="kw-2">&amp;</span>[u8]) -&gt; io::Result&lt;Vec&lt;u8&gt;&gt; {
-<a href=#894 id=894 data-nosnippet>894</a>                <span class="self">self</span>.<span class="number">0</span>.protect(d, p)
-<a href=#895 id=895 data-nosnippet>895</a>            }
-<a href=#896 id=896 data-nosnippet>896</a>            <span class="kw">fn </span>unprotect(<span class="kw-2">&amp;</span><span class="self">self</span>, d: <span class="kw-2">&amp;</span>[u8], p: <span class="kw-2">&amp;</span>[u8]) -&gt; io::Result&lt;Vec&lt;u8&gt;&gt; {
-<a href=#897 id=897 data-nosnippet>897</a>                <span class="self">self</span>.<span class="number">0</span>.unprotect(d, p)
-<a href=#898 id=898 data-nosnippet>898</a>            }
-<a href=#899 id=899 data-nosnippet>899</a>        }
-<a href=#900 id=900 data-nosnippet>900</a>        <span class="kw">let </span>sealer = Sealer::open(dir.path(), Box::new(Shared(protector.clone()))).unwrap();
-<a href=#901 id=901 data-nosnippet>901</a>        <span class="kw">let </span>first = sealer.seal(<span class="string">b"one"</span>).unwrap();
-<a href=#902 id=902 data-nosnippet>902</a>        sealer.seal(<span class="string">b"two"</span>).unwrap();
-<a href=#903 id=903 data-nosnippet>903</a>        <span class="kw">let </span>read_count = || {
-<a href=#904 id=904 data-nosnippet>904</a>            <span class="kw">let </span>blob = fs::read(dir.path().join(<span class="string">"keyring"</span>)).unwrap();
-<a href=#905 id=905 data-nosnippet>905</a>            KeyRing::decode(<span class="kw-2">&amp;</span>protector.unprotect(<span class="kw-2">&amp;</span>blob, KEYRING_PURPOSE).unwrap())
-<a href=#906 id=906 data-nosnippet>906</a>                .unwrap()
-<a href=#907 id=907 data-nosnippet>907</a>                .seals()
-<a href=#908 id=908 data-nosnippet>908</a>        };
-<a href=#909 id=909 data-nosnippet>909</a>        <span class="macro">assert_eq!</span>(read_count(), <span class="number">2</span>);
-<a href=#910 id=910 data-nosnippet>910</a>        <span class="comment">// Reopened with the same protector: the same key, so old files open.
-<a href=#911 id=911 data-nosnippet>911</a>        </span><span class="kw">let </span>again = Sealer::open(dir.path(), Box::new(Shared(protector.clone()))).unwrap();
-<a href=#912 id=912 data-nosnippet>912</a>        <span class="macro">assert_eq!</span>(again.open_file(<span class="kw-2">&amp;</span>first).unwrap(), <span class="string">b"one"</span>);
-<a href=#913 id=913 data-nosnippet>913</a>        again.seal(<span class="string">b"three"</span>).unwrap();
-<a href=#914 id=914 data-nosnippet>914</a>        <span class="macro">assert_eq!</span>(read_count(), <span class="number">3</span>);
-<a href=#915 id=915 data-nosnippet>915</a>
-<a href=#916 id=916 data-nosnippet>916</a>        <span class="comment">// A keyring that does not unprotect (another machine, or replaced)
-<a href=#917 id=917 data-nosnippet>917</a>        // is replaced: old files no longer open.
-<a href=#918 id=918 data-nosnippet>918</a>        </span><span class="kw">let </span>replaced = Sealer::open(dir.path(), memory()).unwrap();
-<a href=#919 id=919 data-nosnippet>919</a>        <span class="macro">assert!</span>(replaced.open_file(<span class="kw-2">&amp;</span>first).is_err());
-<a href=#920 id=920 data-nosnippet>920</a>
-<a href=#921 id=921 data-nosnippet>921</a>        <span class="comment">// A keyring that cannot be persisted refuses to seal.
-<a href=#922 id=922 data-nosnippet>922</a>        </span><span class="kw">let </span>ro = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"keyring-ro"</span>);
-<a href=#923 id=923 data-nosnippet>923</a>        <span class="kw">let </span>s = Sealer::open(ro.path(), memory()).unwrap();
-<a href=#924 id=924 data-nosnippet>924</a>        fs::remove_file(ro.path().join(<span class="string">"keyring"</span>)).unwrap();
-<a href=#925 id=925 data-nosnippet>925</a>        fs::create_dir(ro.path().join(<span class="string">"keyring"</span>)).unwrap();
-<a href=#926 id=926 data-nosnippet>926</a>        fs::write(ro.path().join(<span class="string">"keyring"</span>).join(<span class="string">"x"</span>), <span class="string">b"x"</span>).unwrap();
-<a href=#927 id=927 data-nosnippet>927</a>        <span class="macro">assert!</span>(s.seal(<span class="string">b"x"</span>).is_err());
-<a href=#928 id=928 data-nosnippet>928</a>    }
-<a href=#929 id=929 data-nosnippet>929</a>
-<a href=#930 id=930 data-nosnippet>930</a>    <span class="attr">#[test]
-<a href=#931 id=931 data-nosnippet>931</a>    </span><span class="kw">fn </span>protected_record_copies_read_back_and_damage_reads_as_corrupt() {
-<a href=#932 id=932 data-nosnippet>932</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"protected-records"</span>);
-<a href=#933 id=933 data-nosnippet>933</a>        <span class="kw">let </span>slots: Vec&lt;Box&lt;<span class="kw">dyn </span>RecordSlot&gt;&gt; = <span class="macro">vec!</span>[
-<a href=#934 id=934 data-nosnippet>934</a>            Box::new(FileSlot::new(dir.path().join(<span class="string">"a/record"</span>)).unwrap()),
-<a href=#935 id=935 data-nosnippet>935</a>            Box::new(FileSlot::new(dir.path().join(<span class="string">"b/record"</span>)).unwrap()),
-<a href=#936 id=936 data-nosnippet>936</a>        ];
-<a href=#937 id=937 data-nosnippet>937</a>        <span class="kw">let </span>store = ProtectedRecordStore::new(slots, memory());
-<a href=#938 id=938 data-nosnippet>938</a>        <span class="macro">assert_eq!</span>(store.read(), [<span class="prelude-val">None</span>, <span class="prelude-val">None</span>]);
-<a href=#939 id=939 data-nosnippet>939</a>        store.write(<span class="string">b"sealed"</span>).unwrap();
-<a href=#940 id=940 data-nosnippet>940</a>        <span class="macro">assert_eq!</span>(
-<a href=#941 id=941 data-nosnippet>941</a>            store.read(),
-<a href=#942 id=942 data-nosnippet>942</a>            [<span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec()), <span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec())]
-<a href=#943 id=943 data-nosnippet>943</a>        );
-<a href=#944 id=944 data-nosnippet>944</a>        <span class="kw">let </span>raw = fs::read(dir.path().join(<span class="string">"a/record"</span>)).unwrap();
-<a href=#945 id=945 data-nosnippet>945</a>        <span class="macro">assert!</span>(!raw.windows(<span class="number">6</span>).any(|w| w == <span class="string">b"sealed"</span>));
-<a href=#946 id=946 data-nosnippet>946</a>        <span class="comment">// A copy replaced with one from elsewhere, or garbage, is corrupt.
-<a href=#947 id=947 data-nosnippet>947</a>        </span>fs::write(dir.path().join(<span class="string">"b/record"</span>), <span class="string">b"sealed"</span>).unwrap();
-<a href=#948 id=948 data-nosnippet>948</a>        <span class="macro">assert_eq!</span>(store.read()[<span class="number">1</span>], <span class="prelude-val">Some</span>(Vec::new()));
-<a href=#949 id=949 data-nosnippet>949</a>        <span class="comment">// One that cannot be read is corrupt too; the write still reaches
-<a href=#950 id=950 data-nosnippet>950</a>        // the other and reports the failure.
-<a href=#951 id=951 data-nosnippet>951</a>        </span>fs::remove_file(dir.path().join(<span class="string">"b/record"</span>)).unwrap();
-<a href=#952 id=952 data-nosnippet>952</a>        fs::create_dir(dir.path().join(<span class="string">"b/record"</span>)).unwrap();
-<a href=#953 id=953 data-nosnippet>953</a>        fs::write(dir.path().join(<span class="string">"b/record/x"</span>), <span class="string">b"x"</span>).unwrap();
-<a href=#954 id=954 data-nosnippet>954</a>        <span class="macro">assert_eq!</span>(store.read()[<span class="number">1</span>], <span class="prelude-val">Some</span>(Vec::new()));
-<a href=#955 id=955 data-nosnippet>955</a>        <span class="macro">assert!</span>(store.write(<span class="string">b"next"</span>).is_err());
-<a href=#956 id=956 data-nosnippet>956</a>        <span class="macro">assert_eq!</span>(store.read()[<span class="number">0</span>], <span class="prelude-val">Some</span>(<span class="string">b"next"</span>.to_vec()));
-<a href=#957 id=957 data-nosnippet>957</a>        <span class="comment">// A slot path with no parent still works.
-<a href=#958 id=958 data-nosnippet>958</a>        </span><span class="macro">assert!</span>(FileSlot::new(<span class="string">"relative-record"</span>).is_ok());
-<a href=#959 id=959 data-nosnippet>959</a>    }
-<a href=#960 id=960 data-nosnippet>960</a>
-<a href=#961 id=961 data-nosnippet>961</a>    <span class="attr">#[test]
-<a href=#962 id=962 data-nosnippet>962</a>    </span><span class="kw">fn </span>a_record_copy_that_cannot_be_read_counts_as_corrupt() {
-<a href=#963 id=963 data-nosnippet>963</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"records"</span>);
-<a href=#964 id=964 data-nosnippet>964</a>        <span class="kw">let </span>records = FileRecordStore::open(dir.path()).unwrap();
-<a href=#965 id=965 data-nosnippet>965</a>        <span class="macro">assert_eq!</span>(records.read(), [<span class="prelude-val">None</span>, <span class="prelude-val">None</span>]);
-<a href=#966 id=966 data-nosnippet>966</a>        records.write(<span class="string">b"sealed"</span>).unwrap();
-<a href=#967 id=967 data-nosnippet>967</a>        <span class="macro">assert_eq!</span>(
-<a href=#968 id=968 data-nosnippet>968</a>            records.read(),
-<a href=#969 id=969 data-nosnippet>969</a>            [<span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec()), <span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec())]
-<a href=#970 id=970 data-nosnippet>970</a>        );
-<a href=#971 id=971 data-nosnippet>971</a>        <span class="comment">// A directory where a copy should be cannot be read as a file.
-<a href=#972 id=972 data-nosnippet>972</a>        </span>fs::remove_file(dir.path().join(<span class="string">"record.2"</span>)).unwrap();
-<a href=#973 id=973 data-nosnippet>973</a>        fs::create_dir(dir.path().join(<span class="string">"record.2"</span>)).unwrap();
-<a href=#974 id=974 data-nosnippet>974</a>        <span class="macro">assert_eq!</span>(records.read(), [<span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec()), <span class="prelude-val">Some</span>(Vec::new())]);
-<a href=#975 id=975 data-nosnippet>975</a>        <span class="comment">// The write still reaches the first copy, and reports the failure.
-<a href=#976 id=976 data-nosnippet>976</a>        </span><span class="macro">assert!</span>(records.write(<span class="string">b"next"</span>).is_err());
-<a href=#977 id=977 data-nosnippet>977</a>        <span class="macro">assert_eq!</span>(records.read()[<span class="number">0</span>], <span class="prelude-val">Some</span>(<span class="string">b"next"</span>.to_vec()));
-<a href=#978 id=978 data-nosnippet>978</a>    }
-<a href=#979 id=979 data-nosnippet>979</a>}
+<a href=#785 id=785 data-nosnippet>785</a>    <span class="kw">let </span><span class="kw-2">mut </span>tmp_os = path.as_os_str().to_os_string();
+<a href=#786 id=786 data-nosnippet>786</a>    tmp_os.push(<span class="string">".tmp"</span>);
+<a href=#787 id=787 data-nosnippet>787</a>    <span class="kw">let </span>tmp = PathBuf::from(tmp_os);
+<a href=#788 id=788 data-nosnippet>788</a>    {
+<a href=#789 id=789 data-nosnippet>789</a>        <span class="kw">let </span><span class="kw-2">mut </span>file = OpenOptions::new()
+<a href=#790 id=790 data-nosnippet>790</a>            .write(<span class="bool-val">true</span>)
+<a href=#791 id=791 data-nosnippet>791</a>            .create(<span class="bool-val">true</span>)
+<a href=#792 id=792 data-nosnippet>792</a>            .truncate(<span class="bool-val">true</span>)
+<a href=#793 id=793 data-nosnippet>793</a>            .open(<span class="kw-2">&amp;</span>tmp)<span class="question-mark">?</span>;
+<a href=#794 id=794 data-nosnippet>794</a>        file.write_all(bytes)<span class="question-mark">?</span>;
+<a href=#795 id=795 data-nosnippet>795</a>        file.sync_all()<span class="question-mark">?</span>;
+<a href=#796 id=796 data-nosnippet>796</a>    }
+<a href=#797 id=797 data-nosnippet>797</a>    replace_durably(<span class="kw-2">&amp;</span>tmp, path, dir)
+<a href=#798 id=798 data-nosnippet>798</a>}
+<a href=#799 id=799 data-nosnippet>799</a>
+<a href=#800 id=800 data-nosnippet>800</a><span class="doccomment">/// Renames `from` over `to`, and returns once the rename is on disk.
+<a href=#801 id=801 data-nosnippet>801</a></span><span class="attr">#[cfg(windows)]
+<a href=#802 id=802 data-nosnippet>802</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>replace_durably(from: <span class="kw-2">&amp;</span>Path, to: <span class="kw-2">&amp;</span>Path, _dir: <span class="kw-2">&amp;</span>Path) -&gt; io::Result&lt;()&gt; {
+<a href=#803 id=803 data-nosnippet>803</a>    <span class="kw">crate</span>::ffi::replace_file_durably(from, to)
+<a href=#804 id=804 data-nosnippet>804</a>}
+<a href=#805 id=805 data-nosnippet>805</a>
+<a href=#806 id=806 data-nosnippet>806</a><span class="doccomment">/// Renames `from` over `to`, and returns once the rename is on disk.
+<a href=#807 id=807 data-nosnippet>807</a></span><span class="attr">#[cfg(not(windows))]
+<a href=#808 id=808 data-nosnippet>808</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>replace_durably(from: <span class="kw-2">&amp;</span>Path, to: <span class="kw-2">&amp;</span>Path, dir: <span class="kw-2">&amp;</span>Path) -&gt; io::Result&lt;()&gt; {
+<a href=#809 id=809 data-nosnippet>809</a>    fs::rename(from, to)<span class="question-mark">?</span>;
+<a href=#810 id=810 data-nosnippet>810</a>    File::open(dir)<span class="question-mark">?</span>.sync_all()
+<a href=#811 id=811 data-nosnippet>811</a>}
+<a href=#812 id=812 data-nosnippet>812</a>
+<a href=#813 id=813 data-nosnippet>813</a><span class="attr">#[cfg(test)]
+<a href=#814 id=814 data-nosnippet>814</a></span><span class="kw">mod </span>tests {
+<a href=#815 id=815 data-nosnippet>815</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#816 id=816 data-nosnippet>816</a>
+<a href=#817 id=817 data-nosnippet>817</a>    <span class="attr">#[test]
+<a href=#818 id=818 data-nosnippet>818</a>    </span><span class="kw">fn </span>read_limited_refuses_a_file_over_the_limit() {
+<a href=#819 id=819 data-nosnippet>819</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"limit"</span>);
+<a href=#820 id=820 data-nosnippet>820</a>        <span class="kw">let </span>path = dir.path().join(<span class="string">"f"</span>);
+<a href=#821 id=821 data-nosnippet>821</a>        fs::write(<span class="kw-2">&amp;</span>path, [<span class="number">0_u8</span>; <span class="number">5</span>]).unwrap();
+<a href=#822 id=822 data-nosnippet>822</a>        <span class="macro">assert_eq!</span>(read_limited(<span class="kw-2">&amp;</span>path, <span class="number">5</span>).unwrap().unwrap().len(), <span class="number">5</span>);
+<a href=#823 id=823 data-nosnippet>823</a>        <span class="kw">let </span>err = read_limited(<span class="kw-2">&amp;</span>path, <span class="number">4</span>).unwrap_err();
+<a href=#824 id=824 data-nosnippet>824</a>        <span class="macro">assert_eq!</span>(err.kind(), io::ErrorKind::InvalidData);
+<a href=#825 id=825 data-nosnippet>825</a>        <span class="macro">assert!</span>(
+<a href=#826 id=826 data-nosnippet>826</a>            read_limited(<span class="kw-2">&amp;</span>dir.path().join(<span class="string">"missing"</span>), <span class="number">4</span>)
+<a href=#827 id=827 data-nosnippet>827</a>                .unwrap()
+<a href=#828 id=828 data-nosnippet>828</a>                .is_none()
+<a href=#829 id=829 data-nosnippet>829</a>        );
+<a href=#830 id=830 data-nosnippet>830</a>    }
+<a href=#831 id=831 data-nosnippet>831</a>
+<a href=#832 id=832 data-nosnippet>832</a>    <span class="attr">#[test]
+<a href=#833 id=833 data-nosnippet>833</a>    </span><span class="kw">fn </span>writes_replace_and_leave_no_temporary_file() {
+<a href=#834 id=834 data-nosnippet>834</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"write"</span>);
+<a href=#835 id=835 data-nosnippet>835</a>        <span class="kw">let </span>store = PolicyStore::open(dir.path().join(<span class="string">"policy"</span>)).unwrap();
+<a href=#836 id=836 data-nosnippet>836</a>        store.write(CacheFile::Pending, <span class="string">b"one"</span>).unwrap();
+<a href=#837 id=837 data-nosnippet>837</a>        store.write(CacheFile::Pending, <span class="string">b"two"</span>).unwrap();
+<a href=#838 id=838 data-nosnippet>838</a>        store.promote_pending().unwrap();
+<a href=#839 id=839 data-nosnippet>839</a>        <span class="macro">assert_eq!</span>(store.read(CacheFile::Active).unwrap().unwrap(), <span class="string">b"two"</span>);
+<a href=#840 id=840 data-nosnippet>840</a>        <span class="macro">assert!</span>(store.read(CacheFile::Pending).unwrap().is_none());
+<a href=#841 id=841 data-nosnippet>841</a>        <span class="kw">let </span>names: Vec&lt;<span class="kw">_</span>&gt; = fs::read_dir(store.dir())
+<a href=#842 id=842 data-nosnippet>842</a>            .unwrap()
+<a href=#843 id=843 data-nosnippet>843</a>            .map(|e| e.unwrap().file_name())
+<a href=#844 id=844 data-nosnippet>844</a>            .collect();
+<a href=#845 id=845 data-nosnippet>845</a>        <span class="macro">assert_eq!</span>(names, [<span class="string">"active"</span>]);
+<a href=#846 id=846 data-nosnippet>846</a>        store.remove(CacheFile::Active).unwrap();
+<a href=#847 id=847 data-nosnippet>847</a>        store.remove(CacheFile::Active).unwrap();
+<a href=#848 id=848 data-nosnippet>848</a>        <span class="macro">assert!</span>(store.read(CacheFile::Active).unwrap().is_none());
+<a href=#849 id=849 data-nosnippet>849</a>    }
+<a href=#850 id=850 data-nosnippet>850</a>
+<a href=#851 id=851 data-nosnippet>851</a>    <span class="kw">fn </span>memory() -&gt; Box&lt;<span class="kw">dyn </span>Protector&gt; {
+<a href=#852 id=852 data-nosnippet>852</a>        Box::new(<span class="kw">super</span>::<span class="kw">super</span>::protect::MemoryProtector::new().unwrap())
+<a href=#853 id=853 data-nosnippet>853</a>    }
+<a href=#854 id=854 data-nosnippet>854</a>
+<a href=#855 id=855 data-nosnippet>855</a>    <span class="attr">#[test]
+<a href=#856 id=856 data-nosnippet>856</a>    </span><span class="kw">fn </span>a_sealed_store_round_trips_and_never_writes_plaintext() {
+<a href=#857 id=857 data-nosnippet>857</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"sealed"</span>);
+<a href=#858 id=858 data-nosnippet>858</a>        <span class="kw">let </span>sealer = Arc::new(Sealer::open(dir.path(), memory()).unwrap());
+<a href=#859 id=859 data-nosnippet>859</a>        <span class="kw">let </span>store = PolicyStore::open(dir.path().join(<span class="string">"policy"</span>))
+<a href=#860 id=860 data-nosnippet>860</a>            .unwrap()
+<a href=#861 id=861 data-nosnippet>861</a>            .sealed(Arc::clone(<span class="kw-2">&amp;</span>sealer));
+<a href=#862 id=862 data-nosnippet>862</a>        store.write(CacheFile::Pending, <span class="string">b"envelope"</span>).unwrap();
+<a href=#863 id=863 data-nosnippet>863</a>        <span class="kw">let </span>raw = fs::read(store.path(CacheFile::Pending)).unwrap();
+<a href=#864 id=864 data-nosnippet>864</a>        <span class="macro">assert!</span>(at_rest::looks_sealed(<span class="kw-2">&amp;</span>raw));
+<a href=#865 id=865 data-nosnippet>865</a>        <span class="macro">assert!</span>(!raw.windows(<span class="number">8</span>).any(|w| w == <span class="string">b"envelope"</span>));
+<a href=#866 id=866 data-nosnippet>866</a>        <span class="macro">assert_eq!</span>(
+<a href=#867 id=867 data-nosnippet>867</a>            store.read(CacheFile::Pending).unwrap().unwrap(),
+<a href=#868 id=868 data-nosnippet>868</a>            <span class="string">b"envelope"
+<a href=#869 id=869 data-nosnippet>869</a>        </span>);
+<a href=#870 id=870 data-nosnippet>870</a>        store.promote_pending().unwrap();
+<a href=#871 id=871 data-nosnippet>871</a>        <span class="macro">assert_eq!</span>(store.read(CacheFile::Active).unwrap().unwrap(), <span class="string">b"envelope"</span>);
+<a href=#872 id=872 data-nosnippet>872</a>        <span class="macro">assert_eq!</span>(
+<a href=#873 id=873 data-nosnippet>873</a>            sealer
+<a href=#874 id=874 data-nosnippet>874</a>                .open_file(<span class="kw-2">&amp;</span>fs::read(store.path(CacheFile::Active)).unwrap())
+<a href=#875 id=875 data-nosnippet>875</a>                .unwrap(),
+<a href=#876 id=876 data-nosnippet>876</a>            <span class="string">b"envelope"
+<a href=#877 id=877 data-nosnippet>877</a>        </span>);
+<a href=#878 id=878 data-nosnippet>878</a>
+<a href=#879 id=879 data-nosnippet>879</a>        <span class="comment">// A plaintext or damaged file does not open: invalid data.
+<a href=#880 id=880 data-nosnippet>880</a>        </span>fs::write(store.path(CacheFile::Previous), <span class="string">b"envelope"</span>).unwrap();
+<a href=#881 id=881 data-nosnippet>881</a>        <span class="macro">assert_eq!</span>(
+<a href=#882 id=882 data-nosnippet>882</a>            store.read(CacheFile::Previous).unwrap_err().kind(),
+<a href=#883 id=883 data-nosnippet>883</a>            io::ErrorKind::InvalidData
+<a href=#884 id=884 data-nosnippet>884</a>        );
+<a href=#885 id=885 data-nosnippet>885</a>        <span class="macro">assert!</span>(store.read(CacheFile::Pending).unwrap().is_none());
+<a href=#886 id=886 data-nosnippet>886</a>    }
+<a href=#887 id=887 data-nosnippet>887</a>
+<a href=#888 id=888 data-nosnippet>888</a>    <span class="attr">#[test]
+<a href=#889 id=889 data-nosnippet>889</a>    </span><span class="kw">fn </span>the_keyring_persists_its_seal_count_before_each_seal() {
+<a href=#890 id=890 data-nosnippet>890</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"keyring"</span>);
+<a href=#891 id=891 data-nosnippet>891</a>        <span class="kw">let </span>protector = std::sync::Arc::new(<span class="kw">super</span>::<span class="kw">super</span>::protect::MemoryProtector::new().unwrap());
+<a href=#892 id=892 data-nosnippet>892</a>        <span class="attr">#[derive(Debug)]
+<a href=#893 id=893 data-nosnippet>893</a>        </span><span class="kw">struct </span>Shared(std::sync::Arc&lt;<span class="kw">super</span>::<span class="kw">super</span>::protect::MemoryProtector&gt;);
+<a href=#894 id=894 data-nosnippet>894</a>        <span class="kw">impl </span>Protector <span class="kw">for </span>Shared {
+<a href=#895 id=895 data-nosnippet>895</a>            <span class="kw">fn </span>protect(<span class="kw-2">&amp;</span><span class="self">self</span>, d: <span class="kw-2">&amp;</span>[u8], p: <span class="kw-2">&amp;</span>[u8]) -&gt; io::Result&lt;Vec&lt;u8&gt;&gt; {
+<a href=#896 id=896 data-nosnippet>896</a>                <span class="self">self</span>.<span class="number">0</span>.protect(d, p)
+<a href=#897 id=897 data-nosnippet>897</a>            }
+<a href=#898 id=898 data-nosnippet>898</a>            <span class="kw">fn </span>unprotect(<span class="kw-2">&amp;</span><span class="self">self</span>, d: <span class="kw-2">&amp;</span>[u8], p: <span class="kw-2">&amp;</span>[u8]) -&gt; io::Result&lt;Vec&lt;u8&gt;&gt; {
+<a href=#899 id=899 data-nosnippet>899</a>                <span class="self">self</span>.<span class="number">0</span>.unprotect(d, p)
+<a href=#900 id=900 data-nosnippet>900</a>            }
+<a href=#901 id=901 data-nosnippet>901</a>        }
+<a href=#902 id=902 data-nosnippet>902</a>        <span class="kw">let </span>sealer = Sealer::open(dir.path(), Box::new(Shared(protector.clone()))).unwrap();
+<a href=#903 id=903 data-nosnippet>903</a>        <span class="kw">let </span>first = sealer.seal(<span class="string">b"one"</span>).unwrap();
+<a href=#904 id=904 data-nosnippet>904</a>        sealer.seal(<span class="string">b"two"</span>).unwrap();
+<a href=#905 id=905 data-nosnippet>905</a>        <span class="kw">let </span>read_count = || {
+<a href=#906 id=906 data-nosnippet>906</a>            <span class="kw">let </span>blob = fs::read(dir.path().join(<span class="string">"keyring"</span>)).unwrap();
+<a href=#907 id=907 data-nosnippet>907</a>            KeyRing::decode(<span class="kw-2">&amp;</span>protector.unprotect(<span class="kw-2">&amp;</span>blob, KEYRING_PURPOSE).unwrap())
+<a href=#908 id=908 data-nosnippet>908</a>                .unwrap()
+<a href=#909 id=909 data-nosnippet>909</a>                .seals()
+<a href=#910 id=910 data-nosnippet>910</a>        };
+<a href=#911 id=911 data-nosnippet>911</a>        <span class="macro">assert_eq!</span>(read_count(), <span class="number">2</span>);
+<a href=#912 id=912 data-nosnippet>912</a>        <span class="comment">// Reopened with the same protector: the same key, so old files open.
+<a href=#913 id=913 data-nosnippet>913</a>        </span><span class="kw">let </span>again = Sealer::open(dir.path(), Box::new(Shared(protector.clone()))).unwrap();
+<a href=#914 id=914 data-nosnippet>914</a>        <span class="macro">assert_eq!</span>(again.open_file(<span class="kw-2">&amp;</span>first).unwrap(), <span class="string">b"one"</span>);
+<a href=#915 id=915 data-nosnippet>915</a>        again.seal(<span class="string">b"three"</span>).unwrap();
+<a href=#916 id=916 data-nosnippet>916</a>        <span class="macro">assert_eq!</span>(read_count(), <span class="number">3</span>);
+<a href=#917 id=917 data-nosnippet>917</a>
+<a href=#918 id=918 data-nosnippet>918</a>        <span class="comment">// A keyring that does not unprotect (another machine, or replaced)
+<a href=#919 id=919 data-nosnippet>919</a>        // is replaced: old files no longer open.
+<a href=#920 id=920 data-nosnippet>920</a>        </span><span class="kw">let </span>replaced = Sealer::open(dir.path(), memory()).unwrap();
+<a href=#921 id=921 data-nosnippet>921</a>        <span class="macro">assert!</span>(replaced.open_file(<span class="kw-2">&amp;</span>first).is_err());
+<a href=#922 id=922 data-nosnippet>922</a>
+<a href=#923 id=923 data-nosnippet>923</a>        <span class="comment">// A keyring that cannot be persisted refuses to seal.
+<a href=#924 id=924 data-nosnippet>924</a>        </span><span class="kw">let </span>ro = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"keyring-ro"</span>);
+<a href=#925 id=925 data-nosnippet>925</a>        <span class="kw">let </span>s = Sealer::open(ro.path(), memory()).unwrap();
+<a href=#926 id=926 data-nosnippet>926</a>        fs::remove_file(ro.path().join(<span class="string">"keyring"</span>)).unwrap();
+<a href=#927 id=927 data-nosnippet>927</a>        fs::create_dir(ro.path().join(<span class="string">"keyring"</span>)).unwrap();
+<a href=#928 id=928 data-nosnippet>928</a>        fs::write(ro.path().join(<span class="string">"keyring"</span>).join(<span class="string">"x"</span>), <span class="string">b"x"</span>).unwrap();
+<a href=#929 id=929 data-nosnippet>929</a>        <span class="macro">assert!</span>(s.seal(<span class="string">b"x"</span>).is_err());
+<a href=#930 id=930 data-nosnippet>930</a>    }
+<a href=#931 id=931 data-nosnippet>931</a>
+<a href=#932 id=932 data-nosnippet>932</a>    <span class="attr">#[test]
+<a href=#933 id=933 data-nosnippet>933</a>    </span><span class="kw">fn </span>protected_record_copies_read_back_and_damage_reads_as_corrupt() {
+<a href=#934 id=934 data-nosnippet>934</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"protected-records"</span>);
+<a href=#935 id=935 data-nosnippet>935</a>        <span class="kw">let </span>slots: Vec&lt;Box&lt;<span class="kw">dyn </span>RecordSlot&gt;&gt; = <span class="macro">vec!</span>[
+<a href=#936 id=936 data-nosnippet>936</a>            Box::new(FileSlot::new(dir.path().join(<span class="string">"a/record"</span>)).unwrap()),
+<a href=#937 id=937 data-nosnippet>937</a>            Box::new(FileSlot::new(dir.path().join(<span class="string">"b/record"</span>)).unwrap()),
+<a href=#938 id=938 data-nosnippet>938</a>        ];
+<a href=#939 id=939 data-nosnippet>939</a>        <span class="kw">let </span>store = ProtectedRecordStore::new(slots, memory());
+<a href=#940 id=940 data-nosnippet>940</a>        <span class="macro">assert_eq!</span>(store.read(), [<span class="prelude-val">None</span>, <span class="prelude-val">None</span>]);
+<a href=#941 id=941 data-nosnippet>941</a>        store.write(<span class="string">b"sealed"</span>).unwrap();
+<a href=#942 id=942 data-nosnippet>942</a>        <span class="macro">assert_eq!</span>(
+<a href=#943 id=943 data-nosnippet>943</a>            store.read(),
+<a href=#944 id=944 data-nosnippet>944</a>            [<span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec()), <span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec())]
+<a href=#945 id=945 data-nosnippet>945</a>        );
+<a href=#946 id=946 data-nosnippet>946</a>        <span class="kw">let </span>raw = fs::read(dir.path().join(<span class="string">"a/record"</span>)).unwrap();
+<a href=#947 id=947 data-nosnippet>947</a>        <span class="macro">assert!</span>(!raw.windows(<span class="number">6</span>).any(|w| w == <span class="string">b"sealed"</span>));
+<a href=#948 id=948 data-nosnippet>948</a>        <span class="comment">// A copy replaced with one from elsewhere, or garbage, is corrupt.
+<a href=#949 id=949 data-nosnippet>949</a>        </span>fs::write(dir.path().join(<span class="string">"b/record"</span>), <span class="string">b"sealed"</span>).unwrap();
+<a href=#950 id=950 data-nosnippet>950</a>        <span class="macro">assert_eq!</span>(store.read()[<span class="number">1</span>], <span class="prelude-val">Some</span>(Vec::new()));
+<a href=#951 id=951 data-nosnippet>951</a>        <span class="comment">// One that cannot be read is corrupt too; the write still reaches
+<a href=#952 id=952 data-nosnippet>952</a>        // the other and reports the failure.
+<a href=#953 id=953 data-nosnippet>953</a>        </span>fs::remove_file(dir.path().join(<span class="string">"b/record"</span>)).unwrap();
+<a href=#954 id=954 data-nosnippet>954</a>        fs::create_dir(dir.path().join(<span class="string">"b/record"</span>)).unwrap();
+<a href=#955 id=955 data-nosnippet>955</a>        fs::write(dir.path().join(<span class="string">"b/record/x"</span>), <span class="string">b"x"</span>).unwrap();
+<a href=#956 id=956 data-nosnippet>956</a>        <span class="macro">assert_eq!</span>(store.read()[<span class="number">1</span>], <span class="prelude-val">Some</span>(Vec::new()));
+<a href=#957 id=957 data-nosnippet>957</a>        <span class="macro">assert!</span>(store.write(<span class="string">b"next"</span>).is_err());
+<a href=#958 id=958 data-nosnippet>958</a>        <span class="macro">assert_eq!</span>(store.read()[<span class="number">0</span>], <span class="prelude-val">Some</span>(<span class="string">b"next"</span>.to_vec()));
+<a href=#959 id=959 data-nosnippet>959</a>        <span class="comment">// A slot path with no parent still works.
+<a href=#960 id=960 data-nosnippet>960</a>        </span><span class="macro">assert!</span>(FileSlot::new(<span class="string">"relative-record"</span>).is_ok());
+<a href=#961 id=961 data-nosnippet>961</a>    }
+<a href=#962 id=962 data-nosnippet>962</a>
+<a href=#963 id=963 data-nosnippet>963</a>    <span class="attr">#[test]
+<a href=#964 id=964 data-nosnippet>964</a>    </span><span class="kw">fn </span>a_record_copy_that_cannot_be_read_counts_as_corrupt() {
+<a href=#965 id=965 data-nosnippet>965</a>        <span class="kw">let </span>dir = <span class="kw">super</span>::<span class="kw">super</span>::tests::TempDir::new(<span class="string">"records"</span>);
+<a href=#966 id=966 data-nosnippet>966</a>        <span class="kw">let </span>records = FileRecordStore::open(dir.path()).unwrap();
+<a href=#967 id=967 data-nosnippet>967</a>        <span class="macro">assert_eq!</span>(records.read(), [<span class="prelude-val">None</span>, <span class="prelude-val">None</span>]);
+<a href=#968 id=968 data-nosnippet>968</a>        records.write(<span class="string">b"sealed"</span>).unwrap();
+<a href=#969 id=969 data-nosnippet>969</a>        <span class="macro">assert_eq!</span>(
+<a href=#970 id=970 data-nosnippet>970</a>            records.read(),
+<a href=#971 id=971 data-nosnippet>971</a>            [<span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec()), <span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec())]
+<a href=#972 id=972 data-nosnippet>972</a>        );
+<a href=#973 id=973 data-nosnippet>973</a>        <span class="comment">// A directory where a copy should be cannot be read as a file.
+<a href=#974 id=974 data-nosnippet>974</a>        </span>fs::remove_file(dir.path().join(<span class="string">"record.2"</span>)).unwrap();
+<a href=#975 id=975 data-nosnippet>975</a>        fs::create_dir(dir.path().join(<span class="string">"record.2"</span>)).unwrap();
+<a href=#976 id=976 data-nosnippet>976</a>        <span class="macro">assert_eq!</span>(records.read(), [<span class="prelude-val">Some</span>(<span class="string">b"sealed"</span>.to_vec()), <span class="prelude-val">Some</span>(Vec::new())]);
+<a href=#977 id=977 data-nosnippet>977</a>        <span class="comment">// The write still reaches the first copy, and reports the failure.
+<a href=#978 id=978 data-nosnippet>978</a>        </span><span class="macro">assert!</span>(records.write(<span class="string">b"next"</span>).is_err());
+<a href=#979 id=979 data-nosnippet>979</a>        <span class="macro">assert_eq!</span>(records.read()[<span class="number">0</span>], <span class="prelude-val">Some</span>(<span class="string">b"next"</span>.to_vec()));
+<a href=#980 id=980 data-nosnippet>980</a>    }
+<a href=#981 id=981 data-nosnippet>981</a>}
 </code></pre></div></section></main></body></html>

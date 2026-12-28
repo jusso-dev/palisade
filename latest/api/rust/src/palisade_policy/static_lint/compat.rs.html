@@ -184,7 +184,7 @@
 <a href=#184 id=184 data-nosnippet>184</a>            }
 <a href=#185 id=185 data-nosnippet>185</a>
 <a href=#186 id=186 data-nosnippet>186</a>            <span class="comment">// PAL5003: runtime file-path protection ignores user-writable path rules.
-<a href=#187 id=187 data-nosnippet>187</a>            </span><span class="kw">if </span><span class="macro">matches!</span>(rule.action, Action::Allow {}) {
+<a href=#187 id=187 data-nosnippet>187</a>            </span><span class="kw">if </span><span class="macro">matches!</span>(rule.action, Action::Allow {} | Action::Ignore {}) {
 <a href=#188 id=188 data-nosnippet>188</a>                <span class="kw">for </span>crit <span class="kw">in </span><span class="kw-2">&amp;</span>criteria {
 <a href=#189 id=189 data-nosnippet>189</a>                    <span class="kw">if </span>crit.operator.is_positive()
 <a href=#190 id=190 data-nosnippet>190</a>                        &amp;&amp; <span class="macro">matches!</span>(crit.field.class(), FieldClass::Path)

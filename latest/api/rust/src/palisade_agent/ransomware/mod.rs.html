@@ -271,12 +271,22 @@
 <a href=#271 id=271 data-nosnippet>271</a>
 <a href=#272 id=272 data-nosnippet>272</a><span class="doccomment">/// The extension of a file name, lowercase, without the dot. `None` when the
 <a href=#273 id=273 data-nosnippet>273</a>/// name has no dot, or only a leading one.
-<a href=#274 id=274 data-nosnippet>274</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>extension(path: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
-<a href=#275 id=275 data-nosnippet>275</a>    <span class="kw">let </span>name = file_name(path);
-<a href=#276 id=276 data-nosnippet>276</a>    <span class="kw">let </span>dot = name.rfind(<span class="string">'.'</span>)<span class="question-mark">?</span>;
-<a href=#277 id=277 data-nosnippet>277</a>    (dot &gt; <span class="number">0 </span>&amp;&amp; dot + <span class="number">1 </span>&lt; name.len()).then(|| name[dot + <span class="number">1</span>..].to_lowercase())
-<a href=#278 id=278 data-nosnippet>278</a>}
-<a href=#279 id=279 data-nosnippet>279</a>
-<a href=#280 id=280 data-nosnippet>280</a><span class="attr">#[cfg(test)]
-<a href=#281 id=281 data-nosnippet>281</a></span><span class="kw">mod </span>tests;
+<a href=#274 id=274 data-nosnippet>274</a>///
+<a href=#275 id=275 data-nosnippet>275</a>/// Normalises the path first so NTFS stream specifiers (such as `::$DATA` or
+<a href=#276 id=276 data-nosnippet>276</a>/// `:alt`) and non-verbatim trailing dots/spaces cannot hide a protected
+<a href=#277 id=277 data-nosnippet>277</a>/// extension.
+<a href=#278 id=278 data-nosnippet>278</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>extension(path: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
+<a href=#279 id=279 data-nosnippet>279</a>    <span class="kw">let </span>norm = palisade_core::path::normalize(path);
+<a href=#280 id=280 data-nosnippet>280</a>    <span class="kw">let </span>name = norm.file_name()<span class="question-mark">?</span>;
+<a href=#281 id=281 data-nosnippet>281</a>    <span class="kw">let </span>name = <span class="kw">if </span>path.starts_with(<span class="string">r"\\?\"</span>) {
+<a href=#282 id=282 data-nosnippet>282</a>        name
+<a href=#283 id=283 data-nosnippet>283</a>    } <span class="kw">else </span>{
+<a href=#284 id=284 data-nosnippet>284</a>        name.trim_end_matches([<span class="string">'.'</span>, <span class="string">' '</span>])
+<a href=#285 id=285 data-nosnippet>285</a>    };
+<a href=#286 id=286 data-nosnippet>286</a>    <span class="kw">let </span>dot = name.rfind(<span class="string">'.'</span>)<span class="question-mark">?</span>;
+<a href=#287 id=287 data-nosnippet>287</a>    (dot &gt; <span class="number">0 </span>&amp;&amp; dot + <span class="number">1 </span>&lt; name.len()).then(|| name[dot + <span class="number">1</span>..].to_lowercase())
+<a href=#288 id=288 data-nosnippet>288</a>}
+<a href=#289 id=289 data-nosnippet>289</a>
+<a href=#290 id=290 data-nosnippet>290</a><span class="attr">#[cfg(test)]
+<a href=#291 id=291 data-nosnippet>291</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

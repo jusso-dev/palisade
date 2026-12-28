@@ -499,63 +499,72 @@
 <a href=#499 id=499 data-nosnippet>499</a>        <span class="prelude-val">Ok</span>(m) =&gt; m,
 <a href=#500 id=500 data-nosnippet>500</a>        <span class="prelude-val">Err</span>(e) =&gt; <span class="kw">return </span>fail(report, PackageSignatureIssue::BlockMap(e)),
 <a href=#501 id=501 data-nosnippet>501</a>    };
-<a href=#502 id=502 data-nosnippet>502</a>    <span class="kw">for </span>sig <span class="kw">in </span>report.signatures.iter().filter(|s| s.status.is_valid()) {
-<a href=#503 id=503 data-nosnippet>503</a>        <span class="kw">let </span>cert = sig
-<a href=#504 id=504 data-nosnippet>504</a>            .signer
-<a href=#505 id=505 data-nosnippet>505</a>            .as_ref()
-<a href=#506 id=506 data-nosnippet>506</a>            .and_then(|s| sig.certs_in_blob.get(s.signer_cert))
-<a href=#507 id=507 data-nosnippet>507</a>            .and_then(|der| CertSummary::from_der(der).ok());
-<a href=#508 id=508 data-nosnippet>508</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(cert) = cert <span class="kw">else </span>{
-<a href=#509 id=509 data-nosnippet>509</a>            <span class="kw">return </span>fail(report, PackageSignatureIssue::SignerUnreadable);
-<a href=#510 id=510 data-nosnippet>510</a>        };
-<a href=#511 id=511 data-nosnippet>511</a>        <span class="kw">if </span>!cert.subject.attributes().all(|a| a.is_clean())
-<a href=#512 id=512 data-nosnippet>512</a>            || cert.subject.canonical != id.publisher_dn
-<a href=#513 id=513 data-nosnippet>513</a>        {
-<a href=#514 id=514 data-nosnippet>514</a>            <span class="kw">return </span>fail(
-<a href=#515 id=515 data-nosnippet>515</a>                report,
-<a href=#516 id=516 data-nosnippet>516</a>                PackageSignatureIssue::PublisherMismatch {
-<a href=#517 id=517 data-nosnippet>517</a>                    signer: cert.subject.canonical,
-<a href=#518 id=518 data-nosnippet>518</a>                    publisher: id.publisher_dn.clone(),
-<a href=#519 id=519 data-nosnippet>519</a>                },
-<a href=#520 id=520 data-nosnippet>520</a>            );
-<a href=#521 id=521 data-nosnippet>521</a>        }
-<a href=#522 id=522 data-nosnippet>522</a>    }
-<a href=#523 id=523 data-nosnippet>523</a>    <span class="kw">if </span>report.primary.is_some() {
-<a href=#524 id=524 data-nosnippet>524</a>        <span class="kw">let </span>checked = <span class="kw">if </span>id.is_bundle {
-<a href=#525 id=525 data-nosnippet>525</a>            <span class="kw">let </span>payloads: Vec&lt;blockmap::Payload&lt;<span class="lifetime">'_</span>&gt;&gt; = id
-<a href=#526 id=526 data-nosnippet>526</a>                .members
-<a href=#527 id=527 data-nosnippet>527</a>                .iter()
-<a href=#528 id=528 data-nosnippet>528</a>                .map(|m| blockmap::Payload {
-<a href=#529 id=529 data-nosnippet>529</a>                    file_name: <span class="kw-2">&amp;</span>m.file_name,
-<a href=#530 id=530 data-nosnippet>530</a>                    offset: m.offset,
-<a href=#531 id=531 data-nosnippet>531</a>                    size: m.size,
-<a href=#532 id=532 data-nosnippet>532</a>                })
-<a href=#533 id=533 data-nosnippet>533</a>                .collect();
-<a href=#534 id=534 data-nosnippet>534</a>            blockmap::verify_bundle(<span class="kw-2">&amp;</span>map, archive, <span class="kw-2">&amp;</span>payloads)
-<a href=#535 id=535 data-nosnippet>535</a>        } <span class="kw">else </span>{
-<a href=#536 id=536 data-nosnippet>536</a>            blockmap::verify(<span class="kw-2">&amp;</span>map, archive)
-<a href=#537 id=537 data-nosnippet>537</a>        };
-<a href=#538 id=538 data-nosnippet>538</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = checked {
-<a href=#539 id=539 data-nosnippet>539</a>            <span class="kw">return </span>fail(report, PackageSignatureIssue::BlockMap(e));
-<a href=#540 id=540 data-nosnippet>540</a>        }
-<a href=#541 id=541 data-nosnippet>541</a>    }
-<a href=#542 id=542 data-nosnippet>542</a>    <span class="prelude-val">Some</span>(PackageSignature {
-<a href=#543 id=543 data-nosnippet>543</a>        report,
-<a href=#544 id=544 data-nosnippet>544</a>        issue: <span class="prelude-val">None</span>,
-<a href=#545 id=545 data-nosnippet>545</a>    })
-<a href=#546 id=546 data-nosnippet>546</a>}
-<a href=#547 id=547 data-nosnippet>547</a>
-<a href=#548 id=548 data-nosnippet>548</a><span class="kw">fn </span>demote(report: <span class="kw-2">&amp;mut </span>SignatureReport) {
-<a href=#549 id=549 data-nosnippet>549</a>    <span class="kw">for </span>sig <span class="kw">in </span><span class="kw-2">&amp;mut </span>report.signatures {
-<a href=#550 id=550 data-nosnippet>550</a>        <span class="kw">if </span>sig.status.is_valid() {
-<a href=#551 id=551 data-nosnippet>551</a>            sig.status = SignatureStatus::DigestMismatch;
-<a href=#552 id=552 data-nosnippet>552</a>            sig.signer = <span class="prelude-val">None</span>;
-<a href=#553 id=553 data-nosnippet>553</a>        }
-<a href=#554 id=554 data-nosnippet>554</a>    }
-<a href=#555 id=555 data-nosnippet>555</a>    report.primary = <span class="prelude-val">None</span>;
-<a href=#556 id=556 data-nosnippet>556</a>    report.signing_state = <span class="kw">match </span>report.signatures.first() {
-<a href=#557 id=557 data-nosnippet>557</a>        <span class="prelude-val">Some</span>(first) =&gt; SigningState::Invalid(InvalidReason::Signature(first.status.clone())),
-<a href=#558 id=558 data-nosnippet>558</a>        <span class="prelude-val">None </span>=&gt; SigningState::Invalid(InvalidReason::Signature(SignatureStatus::DigestMismatch)),
-<a href=#559 id=559 data-nosnippet>559</a>    };
-<a href=#560 id=560 data-nosnippet>560</a>}
+<a href=#502 id=502 data-nosnippet>502</a>    <span class="kw">let </span><span class="kw-2">mut </span>self_signed = <span class="bool-val">false</span>;
+<a href=#503 id=503 data-nosnippet>503</a>    <span class="kw">for </span>sig <span class="kw">in </span>report.signatures.iter().filter(|s| s.status.is_valid()) {
+<a href=#504 id=504 data-nosnippet>504</a>        <span class="kw">let </span>cert = sig
+<a href=#505 id=505 data-nosnippet>505</a>            .signer
+<a href=#506 id=506 data-nosnippet>506</a>            .as_ref()
+<a href=#507 id=507 data-nosnippet>507</a>            .and_then(|s| sig.certs_in_blob.get(s.signer_cert))
+<a href=#508 id=508 data-nosnippet>508</a>            .and_then(|der| CertSummary::from_der(der).ok());
+<a href=#509 id=509 data-nosnippet>509</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(cert) = cert <span class="kw">else </span>{
+<a href=#510 id=510 data-nosnippet>510</a>            <span class="kw">return </span>fail(report, PackageSignatureIssue::SignerUnreadable);
+<a href=#511 id=511 data-nosnippet>511</a>        };
+<a href=#512 id=512 data-nosnippet>512</a>        <span class="kw">if </span>!cert.subject.attributes().all(|a| a.is_clean())
+<a href=#513 id=513 data-nosnippet>513</a>            || cert.subject.canonical != id.publisher_dn
+<a href=#514 id=514 data-nosnippet>514</a>        {
+<a href=#515 id=515 data-nosnippet>515</a>            <span class="kw">return </span>fail(
+<a href=#516 id=516 data-nosnippet>516</a>                report,
+<a href=#517 id=517 data-nosnippet>517</a>                PackageSignatureIssue::PublisherMismatch {
+<a href=#518 id=518 data-nosnippet>518</a>                    signer: cert.subject.canonical,
+<a href=#519 id=519 data-nosnippet>519</a>                    publisher: id.publisher_dn.clone(),
+<a href=#520 id=520 data-nosnippet>520</a>                },
+<a href=#521 id=521 data-nosnippet>521</a>            );
+<a href=#522 id=522 data-nosnippet>522</a>        }
+<a href=#523 id=523 data-nosnippet>523</a>        <span class="kw">if </span>cert.is_self_signed {
+<a href=#524 id=524 data-nosnippet>524</a>            self_signed = <span class="bool-val">true</span>;
+<a href=#525 id=525 data-nosnippet>525</a>        }
+<a href=#526 id=526 data-nosnippet>526</a>    }
+<a href=#527 id=527 data-nosnippet>527</a>    <span class="kw">if </span>report.primary.is_some() {
+<a href=#528 id=528 data-nosnippet>528</a>        <span class="kw">let </span>budget = <span class="kw">if </span>self_signed {
+<a href=#529 id=529 data-nosnippet>529</a>            blockmap::VerifyBudget::SELF_SIGNED
+<a href=#530 id=530 data-nosnippet>530</a>        } <span class="kw">else </span>{
+<a href=#531 id=531 data-nosnippet>531</a>            blockmap::VerifyBudget::DEFAULT
+<a href=#532 id=532 data-nosnippet>532</a>        };
+<a href=#533 id=533 data-nosnippet>533</a>        <span class="kw">let </span>checked = <span class="kw">if </span>id.is_bundle {
+<a href=#534 id=534 data-nosnippet>534</a>            <span class="kw">let </span>payloads: Vec&lt;blockmap::Payload&lt;<span class="lifetime">'_</span>&gt;&gt; = id
+<a href=#535 id=535 data-nosnippet>535</a>                .members
+<a href=#536 id=536 data-nosnippet>536</a>                .iter()
+<a href=#537 id=537 data-nosnippet>537</a>                .map(|m| blockmap::Payload {
+<a href=#538 id=538 data-nosnippet>538</a>                    file_name: <span class="kw-2">&amp;</span>m.file_name,
+<a href=#539 id=539 data-nosnippet>539</a>                    offset: m.offset,
+<a href=#540 id=540 data-nosnippet>540</a>                    size: m.size,
+<a href=#541 id=541 data-nosnippet>541</a>                })
+<a href=#542 id=542 data-nosnippet>542</a>                .collect();
+<a href=#543 id=543 data-nosnippet>543</a>            blockmap::verify_with_budget(<span class="kw-2">&amp;</span>map, archive, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>payloads), budget)
+<a href=#544 id=544 data-nosnippet>544</a>        } <span class="kw">else </span>{
+<a href=#545 id=545 data-nosnippet>545</a>            blockmap::verify_with_budget(<span class="kw-2">&amp;</span>map, archive, <span class="prelude-val">None</span>, budget)
+<a href=#546 id=546 data-nosnippet>546</a>        };
+<a href=#547 id=547 data-nosnippet>547</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = checked {
+<a href=#548 id=548 data-nosnippet>548</a>            <span class="kw">return </span>fail(report, PackageSignatureIssue::BlockMap(e));
+<a href=#549 id=549 data-nosnippet>549</a>        }
+<a href=#550 id=550 data-nosnippet>550</a>    }
+<a href=#551 id=551 data-nosnippet>551</a>    <span class="prelude-val">Some</span>(PackageSignature {
+<a href=#552 id=552 data-nosnippet>552</a>        report,
+<a href=#553 id=553 data-nosnippet>553</a>        issue: <span class="prelude-val">None</span>,
+<a href=#554 id=554 data-nosnippet>554</a>    })
+<a href=#555 id=555 data-nosnippet>555</a>}
+<a href=#556 id=556 data-nosnippet>556</a>
+<a href=#557 id=557 data-nosnippet>557</a><span class="kw">fn </span>demote(report: <span class="kw-2">&amp;mut </span>SignatureReport) {
+<a href=#558 id=558 data-nosnippet>558</a>    <span class="kw">for </span>sig <span class="kw">in </span><span class="kw-2">&amp;mut </span>report.signatures {
+<a href=#559 id=559 data-nosnippet>559</a>        <span class="kw">if </span>sig.status.is_valid() {
+<a href=#560 id=560 data-nosnippet>560</a>            sig.status = SignatureStatus::DigestMismatch;
+<a href=#561 id=561 data-nosnippet>561</a>            sig.signer = <span class="prelude-val">None</span>;
+<a href=#562 id=562 data-nosnippet>562</a>        }
+<a href=#563 id=563 data-nosnippet>563</a>    }
+<a href=#564 id=564 data-nosnippet>564</a>    report.primary = <span class="prelude-val">None</span>;
+<a href=#565 id=565 data-nosnippet>565</a>    report.signing_state = <span class="kw">match </span>report.signatures.first() {
+<a href=#566 id=566 data-nosnippet>566</a>        <span class="prelude-val">Some</span>(first) =&gt; SigningState::Invalid(InvalidReason::Signature(first.status.clone())),
+<a href=#567 id=567 data-nosnippet>567</a>        <span class="prelude-val">None </span>=&gt; SigningState::Invalid(InvalidReason::Signature(SignatureStatus::DigestMismatch)),
+<a href=#568 id=568 data-nosnippet>568</a>    };
+<a href=#569 id=569 data-nosnippet>569</a>}
 </code></pre></div></section></main></body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["OPENMETRICS_CONTENT_TYPE","PROMETHEUS_CONTENT_TYPE"],"fn":["current_unix_secs","wants_openmetrics","wants_openmetrics_headers"],"struct":["ActiveConnGuard","MetricsRegistry"]};

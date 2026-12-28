@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-66f80d1f.js";
+            window.path_to_searchindex_js = "../searchindex-a3fe2cbe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-5cd3f32c.js"></script>
@@ -195,7 +195,7 @@
 <tr><th>Metric</th><th style="text-align: right">Value</th></tr>
 </thead>
 <tbody>
-<tr><td>Live REST endpoints</td><td style="text-align: right">467</td></tr>
+<tr><td>Live REST endpoints</td><td style="text-align: right">469</td></tr>
 <tr><td>Covered resource families</td><td style="text-align: right">12 / 12</td></tr>
 <tr><td>Mapped console actions</td><td style="text-align: right">46 / 46 (100.0%)</td></tr>
 <tr><td>RBAC permission catalogue validation</td><td style="text-align: right">100% valid</td></tr>
@@ -211,7 +211,7 @@
 </thead>
 <tbody>
 <tr><td style="text-align: right">1</td><td>Tenants</td><td><code>tenants</code></td><td style="text-align: right">9</td><td style="text-align: right">1</td></tr>
-<tr><td style="text-align: right">2</td><td>Computers</td><td><code>computers</code></td><td style="text-align: right">29</td><td style="text-align: right">3</td></tr>
+<tr><td style="text-align: right">2</td><td>Computers</td><td><code>computers</code></td><td style="text-align: right">31</td><td style="text-align: right">3</td></tr>
 <tr><td style="text-align: right">3</td><td>Groups</td><td><code>groups</code></td><td style="text-align: right">9</td><td style="text-align: right">2</td></tr>
 <tr><td style="text-align: right">4</td><td>Policies, Deployments &amp; Promotions</td><td><code>policies-deployments-promotions</code></td><td style="text-align: right">50</td><td style="text-align: right">4</td></tr>
 <tr><td style="text-align: right">5</td><td>Rules, Rule Groups &amp; Categories</td><td><code>rules-rule-groups-categories</code></td><td style="text-align: right">21</td><td style="text-align: right">3</td></tr>
@@ -322,7 +322,7 @@
 </tbody>
 </table>
 </div>
-<h3 id="2-computers-29-endpoints"><a class="header" href="#2-computers-29-endpoints">2. Computers (29 endpoints)</a></h3>
+<h3 id="2-computers-31-endpoints"><a class="header" href="#2-computers-31-endpoints">2. Computers (31 endpoints)</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -340,6 +340,8 @@
 <tr><td><code>GET</code></td><td><code>/api/v1/osquery/nodes</code></td><td><code>get_osquery_nodes</code></td><td><code>osquery.view</code></td><td>-</td><td>List enrolled osquery companion nodes and their mapped computers</td></tr>
 <tr><td><code>POST</code></td><td><code>/api/v1/osquery/nodes/{id}/revoke</code></td><td><code>post_osquery_nodes_by_id_revoke</code></td><td><code>osquery.manage</code></td><td>-</td><td>Revoke an osquery node key</td></tr>
 <tr><td><code>POST</code></td><td><code>/api/v1/osquery/enroll-secrets</code></td><td><code>post_osquery_enroll_secrets</code></td><td><code>osquery.manage</code></td><td>-</td><td>Register a tenant osquery enrolment secret</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/osquery/enroll-secrets</code></td><td><code>delete_osquery_enroll_secrets</code></td><td><code>osquery.manage</code></td><td>-</td><td>Revoke a tenant osquery enrolment secret by plaintext value</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/osquery/enroll-secrets/{id}</code></td><td><code>delete_osquery_enroll_secrets_by_id</code></td><td><code>osquery.manage</code></td><td>-</td><td>Revoke a tenant osquery enrolment secret by hash ID</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/osquery/saved-queries</code></td><td><code>get_osquery_saved_queries</code></td><td><code>osquery.view</code></td><td>-</td><td>List built-in and saved osquery queries</td></tr>
 <tr><td><code>POST</code></td><td><code>/api/v1/osquery/saved-queries</code></td><td><code>post_osquery_saved_queries</code></td><td><code>osquery.manage</code></td><td>-</td><td>Save a read-only osquery query</td></tr>
 <tr><td><code>DELETE</code></td><td><code>/api/v1/osquery/saved-queries/{id}</code></td><td><code>delete_osquery_saved_queries_by_id</code></td><td><code>osquery.manage</code></td><td>-</td><td>Delete a saved osquery query</td></tr>

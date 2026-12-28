@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-66f80d1f.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-a3fe2cbe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../toc-5cd3f32c.js"></script>
@@ -2172,6 +2172,8 @@ Options:
           File holding the passphrase used to seal newly generated replacement keys. Defaults to `--root-passphrase-file` when it is not `-`
       --previous-trust-set &lt;PREVIOUS_TRUST_SET&gt;
           Previous canonical `SignedTrustSet` envelope. Unaffected keys, server pins and the update-root pointer are carried forward, and `trust_version` defaults to `previous + 1`
+      --previous-trust-key &lt;PREVIOUS_TRUST_KEYS&gt;
+          Offline-trusted `trust-set` or `root-ca` public key or certificate (DER or PEM) used to verify `--previous-trust-set` when it was signed by an online trust-set key rather than the offline root CA key. Repeatable
       --trust-version &lt;TRUST_VERSION&gt;
           Explicit monotonic `trust_version` for the replacement trust set
       --compromised-issuing-cert &lt;COMPROMISED_ISSUING_CERT&gt;

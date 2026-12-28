@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["INJECTION_RIGHTS"],"enum":["ProcessRight","RuleAction","TargetGroup","TargetMatch"],"fn":["rights_in","rights_mask"],"mod":["mask"],"struct":["ProcessAccessRequest","ProcessAccessRule","ProcessAccessSection"]};
+window.SIDEBAR_ITEMS = {"constant":["INJECTION_RIGHTS"],"enum":["ProcessRight","RuleAction","TargetGroup","TargetMatch"],"fn":["expand_generic","rights_in","rights_mask"],"mod":["mask"],"struct":["ProcessAccessRequest","ProcessAccessRule","ProcessAccessSection"]};

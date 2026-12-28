@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-66f80d1f.js";
+            window.path_to_searchindex_js = "../../searchindex-a3fe2cbe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5cd3f32c.js"></script>
@@ -209,7 +209,7 @@ palisade-server serve --config /etc/palisade/server.toml
 <strong>Computers, Enrol Computers</strong>. That page shows the command that installs an agent.</p>
 <p><code>init</code> keeps files that exist and makes the ones that are missing. To replace the server certificate
 before its 397 days end, delete <code>tls/server.crt</code> and <code>tls/server.key</code>, run it again with the same names,
-and restart the server. <code>tls/root-ca.key</code> is not needed for that: keep it offline. The issuing CA and
+and send <code>SIGHUP</code> (or wait up to 30 seconds for automatic hot reload). <code>tls/root-ca.key</code> is not needed for that: keep it offline. The issuing CA and
 the policy and unlock keys last five years.</p>
 <p>Agents check that the server's certificate chain ends in the root CA they were given (<code>CA_PIN</code>). A
 certificate from another CA works for browsers only.</p>
@@ -373,7 +373,7 @@ as warnings and ignored, so variables meant for other Palisade components do not
 </table>
 </div>
 <p><code>&lt;name&gt;</code> is <code>admin</code> (console, REST API, SSO callbacks), <code>agent</code> (agent traffic) or <code>metrics</code>
-(probes with full detail, and later the metrics exposition). <code>admin</code> and <code>agent</code> are required.
+(probes with full detail, Prometheus/OpenMetrics <code>/metrics</code>, and <code>/version</code>). <code>admin</code> and <code>agent</code> are required.
 <code>metrics</code> is optional; it is enabled by its section or by any <code>PALISADE_LISTEN__METRICS__*</code>
 variable. Two listeners may not share a port on the same address (or on a wildcard of the same
 address family); serving every surface on one port with path routing is not supported yet.</p>
@@ -421,8 +421,12 @@ the extended master secret extension, and the server's suite order is used. ALPN
 <p>The agent listener requires a client certificate that chains to <code>listen.agent.client_ca_file</code>;
 a handshake without one fails. Matching the certificate to an enrolled device and checking
 revocation is enrolment work (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>).</p>
-<p>The certificate and key are read once at start. Hot reload is part of
-<a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>.</p>
+<p>The HTTP listeners' (<code>admin</code>, <code>agent</code>, <code>metrics</code>) certificate chain, private key, and per-listener
+<code>client_ca_file</code> bundles can be rotated without restarting the server (inbound syslog TLS still
+requires a restart): send <code>SIGHUP</code> on Unix, or replace the files on disk (the server re-checks file
+metadata every 30 seconds and swaps every HTTP listener's TLS configuration atomically once the new
+identity, client CA bundles, and <code>public_url</code> SANs validate). Active connections finish cleanly on
+their existing TLS session; on any validation error, the previous certificates stay active.</p>
 <h2 id="listeners-and-binding"><a class="header" href="#listeners-and-binding">Listeners and binding</a></h2>
 <p><code>bind</code> takes an IP address (<code>127.0.0.1</code>, <code>100.64.0.7</code>, <code>::1</code>, <code>[fd7a::7]</code>, or <code>0.0.0.0</code> / <code>::</code>
 for every interface) or the name of a network interface (for example <code>overlay0</code>; on Windows the
@@ -641,9 +645,6 @@ configuration has <code>[database]</code>, <code>[enrol]</code> and <code>enrol.
 <ul>
 <li><strong>Backup and restore commands.</strong> Use PostgreSQL's own tools, and back up the configuration folder with
 <code>secrets/management-kek.key</code>: the stored secrets cannot be read without it.</li>
-<li><strong>Metrics.</strong> The metrics listener serves <code>/healthz</code> and a detailed <code>/readyz</code>, not a metrics format.
-<code>/version</code> does not exist; <code>palisade-server version</code> prints it.</li>
-<li><strong>Certificate reload.</strong> Restart the server after you replace a certificate.</li>
 <li><strong>The relay role</strong>, runtime changes of the log level, and one port for both listeners.</li>
 </ul>
 <h2 id="how-long-events-are-kept"><a class="header" href="#how-long-events-are-kept">How long events are kept</a></h2>

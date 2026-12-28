@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MANAGE","MAX_INBOUND_BYTES","PREFIX","VIEW"],"fn":["apply_ticket_decisions","check_reference","poll_jitter_secs","routes","run_poller"]};
+window.SIDEBAR_ITEMS = {"constant":["INBOUND_RATE_LIMIT_PER_MIN","MANAGE","MAX_INBOUND_BYTES","PREFIX","VIEW"],"fn":["apply_ticket_decisions","check_reference","poll_jitter_secs","routes","run_poller"]};

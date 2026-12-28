@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["BLOCK","NS"],"enum":["BlockMapError"],"fn":["parse","verify","verify_bundle"],"struct":["BlockMap","MappedFile","Payload"]};
+window.SIDEBAR_ITEMS = {"constant":["BLOCK","MAX_EXPANSION_HEADROOM","MAX_EXPANSION_RATIO","NS"],"enum":["BlockMapError"],"fn":["parse","verify","verify_bundle"],"struct":["BlockMap","MappedFile","Payload"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["REQUEST_ID"],"fn":["apply_stack","routes"],"struct":["AppState","ClientCert","Peer","ProtocolErrorBody","RequestId"]};
+window.SIDEBAR_ITEMS = {"constant":["REQUEST_ID"],"fn":["apply_stack","apply_stack_with_metrics","metrics_routes","routes"],"struct":["AppState","ClientCert","Peer","ProtocolErrorBody","RequestId"]};

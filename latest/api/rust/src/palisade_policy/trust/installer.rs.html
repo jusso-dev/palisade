@@ -420,8 +420,8 @@
 <a href=#420 id=420 data-nosnippet>420</a>        }
 <a href=#421 id=421 data-nosnippet>421</a>    }
 <a href=#422 id=422 data-nosnippet>422</a>
-<a href=#423 id=423 data-nosnippet>423</a>    <span class="comment">// Never-designate and svchost/script-host checks.
-<a href=#424 id=424 data-nosnippet>424</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(base) = id.executable_basename() {
+<a href=#423 id=423 data-nosnippet>423</a>    <span class="comment">// Never-designate and svchost/script-host checks across BOTH `path` basename and `original_filename`.
+<a href=#424 id=424 data-nosnippet>424</a>    </span><span class="kw">for </span>base <span class="kw">in </span>id.candidate_basenames() {
 <a href=#425 id=425 data-nosnippet>425</a>        <span class="kw">if </span>base.eq_ignore_ascii_case(<span class="string">"svchost.exe"</span>) {
 <a href=#426 id=426 data-nosnippet>426</a>            <span class="kw">let </span>lib_ok = installer
 <a href=#427 id=427 data-nosnippet>427</a>                .library_qualifier
@@ -947,6 +947,39 @@
 <a href=#947 id=947 data-nosnippet>947</a>                .iter()
 <a href=#948 id=948 data-nosnippet>948</a>                .any(|i| i.code == <span class="string">"installer_direct_nonzero_depth"</span>)
 <a href=#949 id=949 data-nosnippet>949</a>        );
-<a href=#950 id=950 data-nosnippet>950</a>    }
-<a href=#951 id=951 data-nosnippet>951</a>}
+<a href=#950 id=950 data-nosnippet>950</a>
+<a href=#951 id=951 data-nosnippet>951</a>        <span class="comment">// Pairing forbidden path with benign original_filename (and vice versa) MUST still be rejected!
+<a href=#952 id=952 data-nosnippet>952</a>        </span><span class="kw">let </span>strict = InstallerValidationConfig {
+<a href=#953 id=953 data-nosnippet>953</a>            strict_mode: <span class="bool-val">true</span>,
+<a href=#954 id=954 data-nosnippet>954</a>            ..InstallerValidationConfig::default()
+<a href=#955 id=955 data-nosnippet>955</a>        };
+<a href=#956 id=956 data-nosnippet>956</a>        <span class="kw">let </span><span class="kw-2">mut </span>disguised_cmd = valid_installer();
+<a href=#957 id=957 data-nosnippet>957</a>        disguised_cmd.identity.path = <span class="prelude-val">Some</span>(<span class="string">r"C:\Windows\System32\cmd.exe"</span>.to_owned());
+<a href=#958 id=958 data-nosnippet>958</a>        disguised_cmd.identity.original_filename = <span class="prelude-val">Some</span>(<span class="string">"benign.exe"</span>.to_owned());
+<a href=#959 id=959 data-nosnippet>959</a>        <span class="macro">assert!</span>(
+<a href=#960 id=960 data-nosnippet>960</a>            validate_trusted_installer(<span class="kw-2">&amp;</span>disguised_cmd, <span class="kw-2">&amp;</span>strict, <span class="bool-val">false</span>)
+<a href=#961 id=961 data-nosnippet>961</a>                .iter()
+<a href=#962 id=962 data-nosnippet>962</a>                .any(|i| i.code == <span class="string">"installer_never_designate_script_host"</span>)
+<a href=#963 id=963 data-nosnippet>963</a>        );
+<a href=#964 id=964 data-nosnippet>964</a>
+<a href=#965 id=965 data-nosnippet>965</a>        <span class="kw">let </span><span class="kw-2">mut </span>disguised_orig_cmd = valid_installer();
+<a href=#966 id=966 data-nosnippet>966</a>        disguised_orig_cmd.identity.path = <span class="prelude-val">Some</span>(<span class="string">r"C:\Program Files\App\benign.exe"</span>.to_owned());
+<a href=#967 id=967 data-nosnippet>967</a>        disguised_orig_cmd.identity.original_filename = <span class="prelude-val">Some</span>(<span class="string">"cmd.exe"</span>.to_owned());
+<a href=#968 id=968 data-nosnippet>968</a>        <span class="macro">assert!</span>(
+<a href=#969 id=969 data-nosnippet>969</a>            validate_trusted_installer(<span class="kw-2">&amp;</span>disguised_orig_cmd, <span class="kw-2">&amp;</span>strict, <span class="bool-val">false</span>)
+<a href=#970 id=970 data-nosnippet>970</a>                .iter()
+<a href=#971 id=971 data-nosnippet>971</a>                .any(|i| i.code == <span class="string">"installer_never_designate_script_host"</span>)
+<a href=#972 id=972 data-nosnippet>972</a>        );
+<a href=#973 id=973 data-nosnippet>973</a>
+<a href=#974 id=974 data-nosnippet>974</a>        <span class="kw">let </span><span class="kw-2">mut </span>disguised_svchost = valid_installer();
+<a href=#975 id=975 data-nosnippet>975</a>        disguised_svchost.identity.path = <span class="prelude-val">Some</span>(<span class="string">r"C:\Windows\System32\svchost.exe"</span>.to_owned());
+<a href=#976 id=976 data-nosnippet>976</a>        disguised_svchost.identity.original_filename = <span class="prelude-val">Some</span>(<span class="string">"benign.exe"</span>.to_owned());
+<a href=#977 id=977 data-nosnippet>977</a>        disguised_svchost.library_qualifier = <span class="prelude-val">None</span>;
+<a href=#978 id=978 data-nosnippet>978</a>        <span class="macro">assert!</span>(
+<a href=#979 id=979 data-nosnippet>979</a>            validate_trusted_installer(<span class="kw-2">&amp;</span>disguised_svchost, <span class="kw-2">&amp;</span>strict, <span class="bool-val">false</span>)
+<a href=#980 id=980 data-nosnippet>980</a>                .iter()
+<a href=#981 id=981 data-nosnippet>981</a>                .any(|i| i.code == <span class="string">"installer_svchost_requires_library_qualifier"</span>)
+<a href=#982 id=982 data-nosnippet>982</a>        );
+<a href=#983 id=983 data-nosnippet>983</a>    }
+<a href=#984 id=984 data-nosnippet>984</a>}
 </code></pre></div></section></main></body></html>

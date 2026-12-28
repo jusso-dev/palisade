@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["PinMatchKind","PublisherPinError"],"fn":["extract_authenticode_spkis","verify_authenticode_publisher_pins"],"struct":["ExtractedPublisherSpkis","VerifiedPublisher"]};
+window.SIDEBAR_ITEMS = {"enum":["PinMatchKind","PublisherPinError"],"fn":["extract_authenticode_spkis","extract_authenticode_spkis_at","verify_authenticode_publisher_pins","verify_authenticode_publisher_pins_at"],"struct":["ExtractedPublisherSpkis","VerifiedPublisher"]};

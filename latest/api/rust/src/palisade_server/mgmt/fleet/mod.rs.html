@@ -8,7 +8,7 @@
 <a href=#8 id=8 data-nosnippet>8</a>//! - `files`: the console lists the files that agents found.
 <a href=#9 id=9 data-nosnippet>9</a>//! - [`routes`]: enrolment codes and actions on devices.
 <a href=#10 id=10 data-nosnippet>10</a>//! - `controller`: moves deployments along as devices report.
-<a href=#11 id=11 data-nosnippet>11</a>//! - `retention`: deletes events once they are older than the tenant keeps them.
+<a href=#11 id=11 data-nosnippet>11</a>//! - `retention`: deletes events, approvals, and stale inventory past their retention.
 <a href=#12 id=12 data-nosnippet>12</a>
 <a href=#13 id=13 data-nosnippet>13</a></span><span class="kw">use </span>std::collections::{BTreeMap, BTreeSet};
 <a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span>std::sync::{Arc, Mutex, PoisonError};
@@ -27,7 +27,7 @@
 <a href=#27 id=27 data-nosnippet>27</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">mod </span>files;
 <a href=#28 id=28 data-nosnippet>28</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">mod </span>mirror;
 <a href=#29 id=29 data-nosnippet>29</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">mod </span>publish;
-<a href=#30 id=30 data-nosnippet>30</a><span class="kw">mod </span>retention;
+<a href=#30 id=30 data-nosnippet>30</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">mod </span>retention;
 <a href=#31 id=31 data-nosnippet>31</a><span class="kw">pub mod </span>routes;
 <a href=#32 id=32 data-nosnippet>32</a>
 <a href=#33 id=33 data-nosnippet>33</a><span class="doccomment">/// How old the console's copy of the devices may be.

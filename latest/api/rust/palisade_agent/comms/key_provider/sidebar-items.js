@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["TPM_KSP_PROVIDER"],"enum":["PersistedKeyMaterial"],"struct":["HardwareDeviceKey","HardwareKeyHandle","PlatformKeyProvider","ProvisionedKey","SoftwareKeyProvider"],"trait":["DeviceKey","DeviceKeyProvider"]};
+window.SIDEBAR_ITEMS = {"constant":["TPM_KEY_NAME_PREFIX","TPM_KSP_PROVIDER"],"enum":["PersistedKeyMaterial"],"fn":["allocate_tpm_key_name"],"struct":["HardwareDeviceKey","HardwareKeyHandle","PlatformKeyProvider","ProvisionedKey","SoftwareKeyProvider"],"trait":["DeviceKey","DeviceKeyProvider"]};

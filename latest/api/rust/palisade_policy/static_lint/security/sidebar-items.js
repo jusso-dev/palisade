@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["INTERPRETER_BINARIES","KNOWN_USER_WRITABLE_SUBFOLDERS","RECOMMENDED_LOLBINS"],"fn":["is_broad_path_wildcard","is_user_writable_path"],"struct":["SecurityPass"]};
+window.SIDEBAR_ITEMS = {"constant":["INTERPRETER_BINARIES","KNOWN_USER_WRITABLE_SUBFOLDERS","PROTECTED_WINDOWS_ROOTS","RECOMMENDED_LOLBINS"],"enum":["FolderAllowRisk"],"fn":["classify_folder_allow_risk","is_broad_path_wildcard","is_user_writable_path","normalize_windows_lint_path"],"struct":["SecurityPass"]};
