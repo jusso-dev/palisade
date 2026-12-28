@@ -100,6 +100,7 @@ pub struct Correlator {
     wait: u64,
     pending: BTreeMap<Guid, Pending>,
     order: BTreeSet<(u64, Guid)>,
+    discarded_signatures: Vec<Record>,
     stats: CorrelatorStats,
 }
 
@@ -121,8 +122,16 @@ impl Correlator {
             wait,
             pending: BTreeMap::new(),
             order: BTreeSet::new(),
+            discarded_signatures: Vec::new(),
             stats: CorrelatorStats::default(),
         }
+    }
+
+    /// Drains any previously buffered signature companions discarded by the most
+    /// recent [`push`](Self::push) call (for example when a later decision
+    /// announced a different signature count).
+    pub fn take_discarded_signatures(&mut self) -> Vec<Record> {
+        std::mem::take(&mut self.discarded_signatures)
     }
 
     /// What has been dropped so far.
@@ -139,6 +148,7 @@ impl Correlator {
 
     /// Takes one record, at monotonic time `now` (microseconds), and returns the groups it releases.
     pub fn push(&mut self, record: Record, now: u64) -> Vec<Group> {
+        self.discarded_signatures.clear();
         let mut out = self.expire(now);
         let is_decision = self.pairing.decisions.contains(&record.event_id);
         let is_signature = record.event_id == self.pairing.signature;
@@ -244,7 +254,8 @@ impl Correlator {
                 let dropped = u64::try_from(p.signatures.len()).unwrap_or(u64::MAX);
                 self.stats.invalid_signatures =
                     self.stats.invalid_signatures.saturating_add(dropped);
-                p.signatures.clear();
+                self.discarded_signatures
+                    .extend(std::mem::take(&mut p.signatures).into_values());
                 p.companion_count = None;
             }
         }
@@ -280,6 +291,7 @@ impl Correlator {
 
     /// Releases every waiting group (on shutdown).
     pub fn flush(&mut self) -> Vec<Group> {
+        self.discarded_signatures.clear();
         let keys: Vec<Guid> = self.pending.keys().copied().collect();
         self.order.clear();
         keys.into_iter().filter_map(|k| self.release(k)).collect()
@@ -642,8 +654,14 @@ mod tests {
 
         // Companion arrives first with count=1; decision arrives with count=2 -> companion discarded.
         let mut c2 = c();
-        assert!(c2.push(sig(2, "0", "1"), 0).is_empty());
+        let mut bad_sig = sig(2, "0", "1");
+        bad_sig.record_id = Some(10);
+        assert!(c2.push(bad_sig, 0).is_empty());
         assert!(c2.push(decision(2, "2"), 1).is_empty());
+        let discarded = c2.take_discarded_signatures();
+        assert_eq!(discarded.len(), 1);
+        assert_eq!(discarded[0].record_id, Some(10));
+        assert!(c2.take_discarded_signatures().is_empty());
         assert_eq!(c2.stats().invalid_signatures, 1);
         assert_eq!(c2.pending(), 1);
         let expired = c2.expire(DEFAULT_WAIT);
