@@ -730,11 +730,16 @@ impl TargetsMetadata {
             return Err(TufError::Malformed(TufRole::Targets));
         }
         let mut names = BTreeSet::new();
+        let mut coordinates = BTreeSet::new();
         for t in self.targets.iter() {
             if !is_safe_target_name(t.name.as_str())
                 || t.length == 0
                 || t.length > MAX_PACKAGE
-                || !names.insert(t.name.as_str())
+                || !names.insert(t.name.as_str().to_ascii_lowercase())
+                || !coordinates.insert((t.version, t.platform, t.channel))
+                || t.release_notes_url
+                    .as_ref()
+                    .is_some_and(|u| !super::is_safe_https_url(u.as_str()))
             {
                 return Err(TufError::Malformed(TufRole::Targets));
             }
@@ -1244,6 +1249,8 @@ impl TufClientState {
 fn is_safe_target_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.ends_with(' ')
         && !name.contains("..")
         && !name
             .bytes()
@@ -1902,5 +1909,69 @@ mod tests {
             ),
             Err(UpdateError::Downgrade)
         );
+    }
+
+    #[test]
+    fn targets_validate_rejects_case_collisions_duplicate_coords_trailing_dots_and_unsafe_urls() {
+        let make_targets = |entries: Vec<TargetEntry>| TargetsMetadata {
+            spec_version: TUF_SPEC_VERSION,
+            role: TufRole::Targets,
+            version: 1,
+            issued_at: ts(0),
+            expires_at: ts(30),
+            targets: BoundedVec::new(entries).unwrap(),
+        };
+
+        // Case-insensitive filename collision on Windows.
+        let a = sample_target("0.2.0", TufPlatform::WindowsX64, 0x11);
+        let mut b = sample_target("0.3.0", TufPlatform::WindowsArm64, 0x22);
+        b.name = Text::new("palisade-0.2.0-x64.msi").unwrap();
+        assert_eq!(
+            make_targets(vec![a.clone(), b]).validate(),
+            Err(TufError::Malformed(TufRole::Targets))
+        );
+
+        // Duplicate (version, platform, channel) coordinates with distinct names.
+        let mut dup_coord = sample_target("0.2.0", TufPlatform::WindowsX64, 0x33);
+        dup_coord.name = Text::new("Palisade-alt-0.2.0-x64.msi").unwrap();
+        assert_eq!(
+            make_targets(vec![a.clone(), dup_coord]).validate(),
+            Err(TufError::Malformed(TufRole::Targets))
+        );
+
+        // Trailing dot or space on Windows filenames.
+        for bad_name in ["Palisade.msi.", "Palisade.msi "] {
+            let mut t = a.clone();
+            t.name = Text::new(bad_name).unwrap();
+            assert_eq!(
+                make_targets(vec![t]).validate(),
+                Err(TufError::Malformed(TufRole::Targets)),
+                "{bad_name:?}"
+            );
+        }
+
+        // Unsafe release_notes_url schemes or userinfo/whitespace.
+        for bad_url in [
+            "http://example.com/notes",
+            "javascript:alert(1)",
+            "file:///C:/Windows/cmd.exe",
+            "https://",
+            "https://user:pass@example.com/notes",
+            "https://example.com/notes with space",
+        ] {
+            let mut t = a.clone();
+            t.release_notes_url = Some(Text::new(bad_url).unwrap());
+            assert_eq!(
+                make_targets(vec![t]).validate(),
+                Err(TufError::Malformed(TufRole::Targets)),
+                "{bad_url:?}"
+            );
+        }
+
+        // Valid HTTPS release_notes_url passes.
+        let mut good = a;
+        good.release_notes_url =
+            Some(Text::new("https://releases.example.org/palisade/v0.2.0").unwrap());
+        assert!(make_targets(vec![good]).validate().is_ok());
     }
 }

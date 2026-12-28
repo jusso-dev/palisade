@@ -343,6 +343,21 @@ pub struct SignedManifest {
     pub signatures: BoundedVec<ManifestSignature, MAX_MANIFEST_SIGNATURES>,
 }
 
+pub(crate) fn is_safe_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || url
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b.is_ascii_control())
+    {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.starts_with('.') && !host.contains('@')
+}
+
 impl SignedManifest {
     /// Reads a served envelope, refusing one over [`MAX_MANIFEST_BYTES`] before parsing.
     pub fn decode(bytes: &[u8]) -> Result<Self, UpdateError> {
@@ -354,7 +369,11 @@ impl SignedManifest {
 
     /// The envelope as published.
     pub fn encode(&self) -> Result<Vec<u8>, UpdateError> {
-        serde_json::to_vec(self).map_err(|_| UpdateError::Malformed)
+        let bytes = serde_json::to_vec(self).map_err(|_| UpdateError::Malformed)?;
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(UpdateError::Malformed);
+        }
+        Ok(bytes)
     }
 
     /// What to remember once `manifest`, verified from this envelope, is acted on.
@@ -422,7 +441,14 @@ impl SignedManifest {
         }
         let manifest: UpdateManifest =
             serde_json::from_slice(payload).map_err(|_| UpdateError::Malformed)?;
-        if manifest.size == 0 || manifest.size > MAX_PACKAGE {
+        if manifest.size == 0
+            || manifest.size > MAX_PACKAGE
+            || manifest.expires_at <= manifest.issued_at
+            || manifest
+                .release_notes_url
+                .as_ref()
+                .is_some_and(|u| !is_safe_https_url(u.as_str()))
+        {
             return Err(UpdateError::Malformed);
         }
         let skew = skew.as_micros();

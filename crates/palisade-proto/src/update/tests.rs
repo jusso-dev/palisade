@@ -463,3 +463,44 @@ fn a_package_must_match_length_and_both_digests() {
         "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
     );
 }
+
+#[test]
+fn signed_manifest_rejects_inverted_window_and_unsafe_release_notes_url() {
+    let k = keys(1);
+    let r = root(&k, 1);
+
+    // expires_at <= issued_at must be rejected even when now is within skew.
+    let mut inverted = manifest();
+    inverted.expires_at = inverted.issued_at;
+    let signed = SignedManifest::sign(&inverted, &k.signer, &k.kids).unwrap();
+    assert_eq!(
+        signed.verify(&r, inverted.issued_at, SkewTolerance::DEFAULT, None),
+        Err(UpdateError::Malformed)
+    );
+
+    // Non-HTTPS or unsafe release_notes_url must be rejected.
+    for bad_url in [
+        "javascript:alert(1)",
+        "http://example.org/notes",
+        "https://user:pass@example.org/notes",
+    ] {
+        let mut m = manifest();
+        m.release_notes_url = Some(Text::new(bad_url).unwrap());
+        let signed = SignedManifest::sign(&m, &k.signer, &k.kids).unwrap();
+        assert_eq!(
+            signed.verify(&r, ts(10), SkewTolerance::DEFAULT, None),
+            Err(UpdateError::Malformed),
+            "{bad_url}"
+        );
+    }
+
+    // Valid HTTPS release_notes_url verifies cleanly.
+    let mut good = manifest();
+    good.release_notes_url = Some(Text::new("https://releases.example.org/v0.2.0").unwrap());
+    let signed = SignedManifest::sign(&good, &k.signer, &k.kids).unwrap();
+    assert!(
+        signed
+            .verify(&r, ts(10), SkewTolerance::DEFAULT, None)
+            .is_ok()
+    );
+}
