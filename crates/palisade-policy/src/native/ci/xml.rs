@@ -14,7 +14,7 @@ use palisade_core::codeintegrity::{
     HvciOptions, LEGACY_ENTERPRISE_POLICY_TYPE_ID, PLATFORM_ID, RuleOption, VersionEx,
     reserved_guid_reason,
 };
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::events::{BytesComment, BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use serde::{Deserialize, Serialize};
 
@@ -544,7 +544,7 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
     }
 
     let mut buf = Vec::new();
-    let mut w = Writer::new_with_indent(&mut buf, b' ', 2);
+    let mut w = Writer::new_with_indent(&mut buf, ' ', 2);
 
     let enc_label = match opts.encoding {
         XmlEncoding::Utf8 => "utf-8",
@@ -930,7 +930,11 @@ fn write_backref_comment(
         Some(src) => format!(" palisade: rule={} source={src} ", br.palisade_rule_id),
         None => format!(" palisade: rule={} ", br.palisade_rule_id),
     };
-    write_ev(w, Event::Comment(BytesText::new(&text)))
+    // A name containing `-->` would end the comment early and inject XML.
+    let comment = BytesComment::new(&text).map_err(|_| {
+        XmlError::InvalidValue("rule attribution must not contain `-->`".to_owned())
+    })?;
+    write_ev(w, Event::Comment(comment))
 }
 
 fn write_signer_ref_list(
@@ -2426,6 +2430,30 @@ mod tests {
                 .iter()
                 .all(|i| i.severity != ValidationSeverity::Error)
         );
+    }
+
+    #[test]
+    fn annotation_that_would_end_the_comment_is_rejected() {
+        use palisade_core::{RuleId, Uuid7};
+
+        use crate::native::ci::ir::RuleBackref;
+
+        let rid = RuleId(
+            Uuid7::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 7]).unwrap(),
+        );
+        let mut p = sample_policy("xml-comment");
+        p.ekus[0].backref = Some(RuleBackref {
+            palisade_rule_id: rid,
+            source_policy: Some("corp--><Injected/>".into()),
+        });
+        let opts = XmlEmitOptions {
+            annotate: true,
+            ..XmlEmitOptions::default()
+        };
+        assert!(matches!(
+            emit_xml(&p, &opts),
+            Err(XmlError::InvalidValue(_))
+        ));
     }
 
     #[test]

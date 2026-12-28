@@ -745,9 +745,9 @@ criteria = "safe-to-deploy"
 notes = "Added by #252 (palisade-agent service host: async runtime, logging and the Windows service control manager) before cargo-vet landed. Audit, or import an audit, before bumping."
 
 [[exemptions.libc]]
-version = "0.2.191"
+version = "0.2.192"
 criteria = "safe-to-deploy"
-notes = "Baseline when cargo-vet was adopted (#23). Audit, or import an audit, before bumping."
+notes = "Baseline when cargo-vet was adopted (#23). Moved to 0.2.192 (consolidating Dependabot #701-#716: binding additions and corrections; the build script change only adds a target name to a list). Diff skimmed, not audited. Audit, or import an audit, before bumping."
 
 [[exemptions.libloading]]
 version = "0.8.9"
@@ -965,9 +965,9 @@ criteria = "safe-to-deploy"
 notes = "Added by #62 for the protobuf message derive macro. The imported sets have no deploy audit covering this version; source audit pending. Moved to 0.14.6 for #598 (Dependabot minor/patch bump: generated map fields now check the wire type, and a non-ASCII attribute no longer panics the derive; no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.quick-xml]]
-version = "0.42.0"
+version = "0.43.0"
 criteria = "safe-to-deploy"
-notes = "Added by #45 (palisade-fileid: parsing the RT_MANIFEST resource), bumped to 0.42.0 by #310 (the reader now works on str, not bytes). The crate says #![forbid(unsafe_code)], has no build script or proc-macro, and with default features off depends only on memchr; all still true in 0.42.0. 0.41.0 is the first version without RUSTSEC-2026-0194 and RUSTSEC-2026-0195. Used without DTD support: entities other than the five predefined ones are rejected. Audit, or import an audit, before bumping."
+notes = "Added by #45 (palisade-fileid: parsing the RT_MANIFEST resource), bumped to 0.42.0 by #310 (the reader now works on str, not bytes). The crate says #![forbid(unsafe_code)], has no build script or proc-macro, and with default features off depends only on memchr; all still true in 0.42.0. 0.41.0 is the first version without RUSTSEC-2026-0194 and RUSTSEC-2026-0195. Used without DTD support: entities other than the five predefined ones are rejected. Moved to 0.43.0 (consolidating Dependabot #701-#716): still #![forbid(unsafe_code)], no build script, same dependencies. Audit, or import an audit, before bumping."
 
 [[exemptions.quote]]
 version = "1.0.47"
@@ -1225,9 +1225,9 @@ criteria = "safe-to-deploy"
 notes = "Added by #126 (palisade-server process skeleton: HTTP stack, TLS, command line and interface lookup) when cargo-vet was already in place. Audit, or import an audit, before bumping."
 
 [[exemptions.smallvec]]
-version = "1.16.6"
+version = "1.16.7"
 criteria = "safe-to-deploy"
-notes = "Baseline when cargo-vet was adopted (#23) at safe-to-run; raised to safe-to-deploy because #126 (palisade-server process skeleton) made it a normal dependency of a shipped crate. Audit, or import an audit, before bumping."
+notes = "Baseline when cargo-vet was adopted (#23) at safe-to-run; raised to safe-to-deploy because #126 (palisade-server process skeleton) made it a normal dependency of a shipped crate. Moved to 1.16.7 (consolidating Dependabot #701-#716: rewrites the `unsafe` in `Drain::drop` and `DrainFilter::next`, no build script). Diff read, not audited. Audit, or import an audit, before bumping."
 
 [[exemptions.socket2]]
 version = "0.6.7"
@@ -1360,9 +1360,9 @@ criteria = "safe-to-deploy"
 notes = "Added by #251 (palisade-policy identity matching: NFC normalisation of compared strings) before cargo-vet landed. Audit, or import an audit, before bumping."
 
 [[exemptions.tokio]]
-version = "1.54.2"
+version = "1.55.1"
 criteria = "safe-to-deploy"
-notes = "Added by #252 (palisade-agent service host: async runtime, logging and the Windows service control manager) before cargo-vet landed. Moved to 1.54.2 (consolidating Dependabot #662/#663/#664: patch bump in 1.54 series). Audit, or import an audit, before bumping."
+notes = "Added by #252 (palisade-agent service host: async runtime, logging and the Windows service control manager) before cargo-vet landed. Moved to 1.54.2 (consolidating Dependabot #662/#663/#664: patch bump in 1.54 series). Moved to 1.55.1 (consolidating Dependabot #701-#716: minor release; Windows bindings move from windows-sys to windows-link, and `unsafe` lines in src go from 1102 to 1137). Changelog and `unsafe` diff skimmed, not audited. Audit, or import an audit, before bumping."
 
 [[exemptions.tokio-macros]]
 version = "2.7.2"
@@ -1653,6 +1653,11 @@ notes = "Added by #333 (palisade-fileid os-trust: the package manager's WinRT in
 version = "0.2.1"
 criteria = "safe-to-deploy"
 notes = "Added by #252 (palisade-agent service host: async runtime, logging and the Windows service control manager) before cargo-vet landed. Audit, or import an audit, before bumping."
+
+[[exemptions.windows-link]]
+version = "0.101.0"
+criteria = "safe-to-deploy"
+notes = "Added by tokio 1.55.1 (consolidating Dependabot #701-#716), next to 0.2.1, which the other windows crates still use. One macro that declares extern functions; no build script, no dependencies, MSRV 1.85. Diff against 0.2.1 read, not audited. Audit, or import an audit, before bumping."
 
 [[exemptions.windows-numerics]]
 version = "0.3.1"
