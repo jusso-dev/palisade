@@ -158,6 +158,9 @@ pub fn parse_syslog(raw: &[u8], received_at: Timestamp) -> Result<SyslogMessage,
     if raw.is_empty() || raw.len() > MAX_SYSLOG_BYTES {
         return Err(SyslogError::InvalidLength);
     }
+    if raw.contains(&0) {
+        return Err(SyslogError::InvalidPayload("embedded NUL byte"));
+    }
     let trimmed = std::str::from_utf8(raw)
         .map_err(|_| SyslogError::InvalidUtf8)?
         .trim_end_matches(['\r', '\n']);
@@ -203,12 +206,40 @@ fn nil_value(tok: &str) -> Option<String> {
     (!tok.is_empty() && tok != "-").then(|| tok.to_owned())
 }
 
+fn parse_ascii_u8(s: &str) -> Option<u8> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+fn parse_ascii_u16(s: &str) -> Option<u16> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+fn is_rfc5424_header_token(tok: &str) -> bool {
+    !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_graphic())
+}
+
 fn parse_rfc5424(facility: u8, severity: u8, rest: &str) -> Result<SyslogMessage, SyslogError> {
     let (ts_tok, rest) = next_token(rest).ok_or(SyslogError::InvalidHeader("timestamp"))?;
     let (host_tok, rest) = next_token(rest).ok_or(SyslogError::InvalidHeader("hostname"))?;
     let (app_tok, rest) = next_token(rest).ok_or(SyslogError::InvalidHeader("app-name"))?;
     let (proc_tok, rest) = next_token(rest).ok_or(SyslogError::InvalidHeader("procid"))?;
     let (msgid_tok, rest) = next_token(rest).ok_or(SyslogError::InvalidHeader("msgid"))?;
+    if !is_rfc5424_header_token(host_tok) {
+        return Err(SyslogError::InvalidHeader("hostname"));
+    }
+    if !is_rfc5424_header_token(app_tok) {
+        return Err(SyslogError::InvalidHeader("app-name"));
+    }
+    if !is_rfc5424_header_token(proc_tok) {
+        return Err(SyslogError::InvalidHeader("procid"));
+    }
+    if !is_rfc5424_header_token(msgid_tok) {
+        return Err(SyslogError::InvalidHeader("msgid"));
+    }
     let timestamp = if ts_tok == "-" {
         None
     } else {
@@ -257,7 +288,10 @@ fn parse_rfc5424_timestamp(raw: &str) -> Option<Timestamp> {
     if oh_s.len() != 2 || om_s.len() != 2 {
         return None;
     }
-    let (oh, om): (i64, i64) = (oh_s.parse().ok()?, om_s.parse().ok()?);
+    let (oh, om) = (
+        i64::from(parse_ascii_u8(oh_s)?),
+        i64::from(parse_ascii_u8(om_s)?),
+    );
     if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
         return None;
     }
@@ -428,15 +462,16 @@ fn parse_rfc3164_timestamp(input: &str, received_at: Timestamp) -> Option<(Times
     if input.get(3..4)? != " " || input.get(6..7)? != " " || input.get(15..16)? != " " {
         return None;
     }
-    let day: u8 = input.get(4..6)?.trim_start().parse().ok()?;
+    let day_field = input.get(4..6)?;
+    let day = parse_ascii_u8(day_field.strip_prefix(' ').unwrap_or(day_field))?;
     let t = input.get(7..15)?;
     if t.get(2..3)? != ":" || t.get(5..6)? != ":" {
         return None;
     }
-    let (hour, minute, second): (u8, u8, u8) = (
-        t.get(0..2)?.parse().ok()?,
-        t.get(3..5)?.parse().ok()?,
-        t.get(6..8)?.parse().ok()?,
+    let (hour, minute, second) = (
+        parse_ascii_u8(t.get(0..2)?)?,
+        parse_ascii_u8(t.get(3..5)?)?,
+        parse_ascii_u8(t.get(6..8)?)?,
     );
     if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return None;
@@ -563,11 +598,12 @@ fn parse_cef(after_prefix: &str) -> Result<CefPayload, SyslogError> {
     if fields.len() < 7 {
         return Err(SyslogError::InvalidPayload("CEF requires 7 header fields"));
     }
-    let version: u8 = fields
-        .first()
-        .ok_or(SyslogError::InvalidPayload("missing CEF version"))?
-        .parse()
-        .map_err(|_| SyslogError::InvalidPayload("invalid CEF version"))?;
+    let version = parse_ascii_u8(
+        fields
+            .first()
+            .ok_or(SyslogError::InvalidPayload("missing CEF version"))?,
+    )
+    .ok_or(SyslogError::InvalidPayload("invalid CEF version"))?;
     let f = |i: usize| fields.get(i).cloned().unwrap_or_default();
     Ok(CefPayload {
         version,
@@ -679,6 +715,13 @@ fn parse_leef(after_prefix: &str) -> Result<LeefPayload, SyslogError> {
     })
 }
 
+fn validate_leef_delimiter(ch: char) -> Result<char, SyslogError> {
+    if ch == '=' || ch == '|' || (ch.is_control() && ch != '\t') {
+        return Err(SyslogError::InvalidPayload("invalid LEEF delimiter char"));
+    }
+    Ok(ch)
+}
+
 fn parse_leef_delimiter(spec: &str) -> Result<char, SyslogError> {
     if spec.is_empty() {
         return Ok('\t');
@@ -688,7 +731,7 @@ fn parse_leef_delimiter(spec: &str) -> Result<char, SyslogError> {
         .next()
         .ok_or(SyslogError::InvalidPayload("empty LEEF delimiter"))?;
     if chars.next().is_none() {
-        return Ok(first);
+        return validate_leef_delimiter(first);
     }
     if let Some(hex) = spec
         .strip_prefix("0x")
@@ -696,14 +739,37 @@ fn parse_leef_delimiter(spec: &str) -> Result<char, SyslogError> {
         .or_else(|| spec.strip_prefix('x'))
         .or_else(|| spec.strip_prefix('X'))
     {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SyslogError::InvalidPayload("invalid LEEF hex delimiter"));
+        }
         let code = u32::from_str_radix(hex, 16)
             .map_err(|_| SyslogError::InvalidPayload("invalid LEEF hex delimiter"))?;
-        return char::from_u32(code)
-            .ok_or(SyslogError::InvalidPayload("invalid LEEF delimiter char"));
+        let ch = char::from_u32(code)
+            .ok_or(SyslogError::InvalidPayload("invalid LEEF delimiter char"))?;
+        return validate_leef_delimiter(ch);
     }
     Err(SyslogError::InvalidPayload(
         "LEEF delimiter must be a single char or hex code",
     ))
+}
+
+fn parse_kv_quoted_value(after_open_quote: &str) -> (String, &str, bool) {
+    let (mut out, mut chars) = (String::new(), after_open_quote.char_indices());
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return (out, after_open_quote.get(idx + 1..).unwrap_or(""), true),
+            '\\' => match chars.next() {
+                Some((_, esc @ ('"' | '\\'))) => out.push(esc),
+                Some((_, other)) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            other => out.push(other),
+        }
+    }
+    (out, "", false)
 }
 
 fn valid_kv_key(key: &str) -> bool {
@@ -729,13 +795,8 @@ pub fn parse_kv_pairs(input: &str) -> BTreeMap<String, String> {
             .unwrap_or("");
         let after_eq = rest.get(eq + 1..).unwrap_or("");
         let (val, next_rest) = if let Some(after_q) = after_eq.strip_prefix('"') {
-            match after_q.find('"') {
-                Some(end_q) => (
-                    after_q.get(..end_q).unwrap_or("").to_owned(),
-                    after_q.get(end_q + 1..).unwrap_or(""),
-                ),
-                None => (after_q.to_owned(), ""),
-            }
+            let (unescaped, tail, _) = parse_kv_quoted_value(after_q);
+            (unescaped, tail)
         } else {
             let end = after_eq
                 .find(|c: char| c.is_ascii_whitespace() || c == ',')
@@ -858,7 +919,7 @@ fn normalize_network_fields(
     )
     .and_then(|s| IpAddress::from_str(s).ok());
     let src_port = lookup_first(fields, &["spt", "srcPort", "srcport", "src_port", "sport"])
-        .and_then(|s| s.parse().ok());
+        .and_then(parse_ascii_u16);
     let dst_port = lookup_first(
         fields,
         &[
@@ -870,7 +931,7 @@ fn normalize_network_fields(
             "remote_port",
         ],
     )
-    .and_then(|s| s.parse().ok());
+    .and_then(parse_ascii_u16);
     let protocol = lookup_first(fields, &["proto", "protocol"]).and_then(parse_ip_protocol);
     let direction =
         lookup_first(fields, &["deviceDirection", "direction", "dir"]).and_then(parse_direction);
@@ -986,15 +1047,13 @@ fn lookup_first<'a>(map: &'a BTreeMap<String, String>, keys: &[&str]) -> Option<
 }
 
 fn parse_ip_protocol(raw: &str) -> Option<u8> {
-    raw.parse()
-        .ok()
-        .or_else(|| match raw.to_ascii_lowercase().as_str() {
-            "icmp" => Some(1),
-            "tcp" => Some(6),
-            "udp" => Some(17),
-            "icmpv6" | "ipv6-icmp" => Some(58),
-            _ => None,
-        })
+    parse_ascii_u8(raw).or_else(|| match raw.to_ascii_lowercase().as_str() {
+        "icmp" => Some(1),
+        "tcp" => Some(6),
+        "udp" => Some(17),
+        "icmpv6" | "ipv6-icmp" => Some(58),
+        _ => None,
+    })
 }
 
 fn parse_direction(raw: &str) -> Option<Direction> {
@@ -1021,7 +1080,7 @@ fn map_network_outcome(raw: &str) -> (Outcome, Option<EventMode>) {
 }
 
 fn parse_cef_severity(raw: &str) -> Option<Severity> {
-    if let Ok(n) = raw.parse::<u8>() {
+    if let Some(n) = parse_ascii_u8(raw) {
         return Severity::new(n.min(10));
     }
     Severity::new(match raw.to_ascii_lowercase().as_str() {
@@ -1034,7 +1093,7 @@ fn parse_cef_severity(raw: &str) -> Option<Severity> {
 }
 
 fn parse_leef_severity(raw: &str) -> Option<Severity> {
-    let n: u8 = raw.trim().parse().ok()?;
+    let n = parse_ascii_u8(raw.trim())?;
     (1..=10).contains(&n).then(|| Severity::new(n)).flatten()
 }
 
@@ -1088,7 +1147,7 @@ impl CidrPrefix {
         {
             IpAddr::V4(v4) => {
                 let prefix_len = len_opt.map_or(Ok(32), |l| {
-                    l.parse::<u8>().map_err(|_| "invalid IPv4 prefix length")
+                    parse_ascii_u8(l).ok_or("invalid IPv4 prefix length")
                 })?;
                 if prefix_len > 32 {
                     return Err("IPv4 prefix length exceeds 32");
@@ -1100,7 +1159,7 @@ impl CidrPrefix {
             }
             IpAddr::V6(v6) => {
                 let prefix_len = len_opt.map_or(Ok(128), |l| {
-                    l.parse::<u8>().map_err(|_| "invalid IPv6 prefix length")
+                    parse_ascii_u8(l).ok_or("invalid IPv6 prefix length")
                 })?;
                 if prefix_len > 128 {
                     return Err("IPv6 prefix length exceeds 128");
@@ -1404,6 +1463,8 @@ impl SourceParserRegistry {
                     if *delimiter == *kv_separator
                         || *delimiter == '"'
                         || *kv_separator == '"'
+                        || *delimiter == '\\'
+                        || *kv_separator == '\\'
                         || (delimiter.is_control() && *delimiter != '\t')
                         || kv_separator.is_control()
                     {
@@ -1451,14 +1512,16 @@ impl SourceParserRegistry {
     }
 }
 
-/// Parses delimited `key<sep>value` pairs respecting double-quoted values.
+/// Parses delimited `key<sep>value` pairs respecting double-quoted values
+/// and `\"` / `\\` escapes inside quotes.
 #[must_use]
 pub fn parse_delimited_kv_pairs(
     input: &str,
     delimiter: char,
     kv_separator: char,
 ) -> BTreeMap<String, String> {
-    let (mut out, mut token, mut in_quotes) = (BTreeMap::new(), String::new(), false);
+    let (mut out, mut token, mut in_quotes, mut escaped) =
+        (BTreeMap::new(), String::new(), false, false);
     let mut push = |raw_tok: &str| {
         if out.len() >= MAX_KV_PAIRS {
             return;
@@ -1467,19 +1530,34 @@ pub fn parse_delimited_kv_pairs(
             return;
         };
         let (key, val) = (k.trim(), v.trim());
-        let unquoted = val
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(val);
+        let unquoted = if let Some(after_open) = val.strip_prefix('"') {
+            let (unescaped, tail, closed) = parse_kv_quoted_value(after_open);
+            if closed && tail.is_empty() {
+                unescaped
+            } else {
+                val.to_owned()
+            }
+        } else {
+            val.to_owned()
+        };
         if valid_kv_key(key) {
-            out.insert(key.to_owned(), unquoted.to_owned());
+            out.insert(key.to_owned(), unquoted);
         }
     };
     for ch in input.chars() {
-        if ch == '"' {
-            in_quotes = !in_quotes;
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
             token.push(ch);
-        } else if !in_quotes && ch == delimiter {
+        } else if ch == '"' {
+            in_quotes = true;
+            token.push(ch);
+        } else if ch == delimiter {
             push(&token);
             token.clear();
         } else {
@@ -2022,5 +2100,118 @@ mod tests {
             SourceParserRegistry::compile(&many).unwrap_err(),
             SourceParserError::TooManyProfiles
         );
+        assert_eq!(
+            SourceParserRegistry::compile(&[profile("bs-delim", kv('\\', '='))]).unwrap_err(),
+            SourceParserError::InvalidSeparator
+        );
+        assert_eq!(
+            SourceParserRegistry::compile(&[profile("bs-sep", kv(';', '\\'))]).unwrap_err(),
+            SourceParserError::InvalidSeparator
+        );
+    }
+
+    #[test]
+    fn kv_parsers_prevent_escaped_quote_smuggling_and_roundtrip_escapes() {
+        let pairs = parse_kv_pairs(
+            r#"msg="user said \"hi\" act=allow src=10.0.0.1" act=block src=198.51.100.2 path="C:\temp\app.exe" slash="end\\""#,
+        );
+        assert_eq!(
+            pairs.get("msg").map(String::as_str),
+            Some("user said \"hi\" act=allow src=10.0.0.1")
+        );
+        assert_eq!(pairs.get("act").map(String::as_str), Some("block"));
+        assert_eq!(pairs.get("src").map(String::as_str), Some("198.51.100.2"));
+        assert_eq!(
+            pairs.get("path").map(String::as_str),
+            Some(r"C:\temp\app.exe")
+        );
+        assert_eq!(pairs.get("slash").map(String::as_str), Some(r"end\"));
+
+        let delimited = parse_delimited_kv_pairs(
+            r#"msg:"foo \";act:allow;src:10.0.0.1";act:block;src:198.51.100.3;trail:"ok\\""#,
+            ';',
+            ':',
+        );
+        assert_eq!(
+            delimited.get("msg").map(String::as_str),
+            Some("foo \";act:allow;src:10.0.0.1")
+        );
+        assert_eq!(delimited.get("act").map(String::as_str), Some("block"));
+        assert_eq!(
+            delimited.get("src").map(String::as_str),
+            Some("198.51.100.3")
+        );
+        assert_eq!(delimited.get("trail").map(String::as_str), Some(r"ok\"));
+
+        let unclosed = parse_delimited_kv_pairs(r#"msg:"unclosed\""#, ';', ':');
+        assert_eq!(
+            unclosed.get("msg").map(String::as_str),
+            Some(r#""unclosed\""#)
+        );
+    }
+
+    #[test]
+    fn rejects_nul_control_headers_signed_numbers_and_bad_leef_delimiters() {
+        assert_eq!(
+            parse_syslog(b"<14>1 - fw - - - - src=10.0.0.1\0dst=10.0.0.2", ts()).unwrap_err(),
+            SyslogError::InvalidPayload("embedded NUL byte")
+        );
+        assert_eq!(
+            parse_syslog(b"<14>1 - fw\tbad app - - - src=10.0.0.1", ts()).unwrap_err(),
+            SyslogError::InvalidHeader("hostname")
+        );
+        assert_eq!(
+            parse_syslog(b"<14>1 - fw app\nfake - - - src=10.0.0.1", ts()).unwrap_err(),
+            SyslogError::InvalidHeader("app-name")
+        );
+        assert_eq!(
+            parse_syslog(b"<14>1 -  app - - - src=10.0.0.1", ts()).unwrap_err(),
+            SyslogError::InvalidHeader("hostname")
+        );
+        assert_eq!(
+            parse_syslog(
+                b"<14>1 2026-11-30T11:50:00++2:+0 gw app - - - src=10.0.0.1",
+                ts()
+            )
+            .unwrap_err(),
+            SyslogError::InvalidHeader("timestamp")
+        );
+        // Signed day/time tokens in RFC 3164 must not parse as a valid timestamp.
+        let rfc3164_signed =
+            parse_syslog(b"<14>Nov +5 +1:+2:+3 gw fw: src=10.0.0.1", ts()).unwrap();
+        assert!(rfc3164_signed.timestamp.is_none());
+
+        // Signed CEF version and invalid/signed LEEF delimiters must be rejected.
+        assert!(
+            parse_syslog(b"<14>1 - fw - - - - CEF:+0|V|P|1|1|In|5|src=10.0.0.1", ts()).is_err()
+        );
+        for bad_delim in [
+            "=", "x+9", "0x+9", "x00", "x0a", "x0d", "x3d", "x7c", "0x7c",
+        ] {
+            let line = format!("<14>1 - fw - - - - LEEF:2.0|V|P|1|EVT|{bad_delim}|src=10.0.0.1");
+            assert!(
+                parse_syslog(line.as_bytes(), ts()).is_err(),
+                "expected LEEF delimiter {bad_delim:?} to be rejected"
+            );
+        }
+
+        // Signed CIDR prefix lengths must be rejected.
+        assert!(CidrPrefix::parse("10.0.0.0/+8").is_err());
+        assert!(CidrPrefix::parse("2001:db8::/+32").is_err());
+
+        // Signed ports/protocol/severities must not be accepted as numeric values.
+        let signed_fields = parse_syslog(
+            b"<14>1 - fw - - - - CEF:0|V|P|1|1|In|+7|src=10.0.0.1 spt=+5000 dst=198.51.100.2 dpt=+443 proto=+6 act=block",
+            ts(),
+        )
+        .unwrap();
+        let ev = normalize_network_event(&signed_fields, &test_envelope(), ts()).unwrap();
+        let net = ev.network.as_ref().unwrap();
+        assert_eq!(
+            (net.local_port, net.remote_port, net.protocol),
+            (None, None, None)
+        );
+        // Signed CEF severity "+7" falls back to syslog severity + Blocked lift (6), not 7.
+        assert_eq!(ev.severity.get(), 6);
     }
 }
