@@ -50,6 +50,10 @@ fn header(s: &str) -> String {
 }
 
 /// The LEEF body for `e`.
+///
+/// For LEEF 2.0, an unsupported `delimiter` (anything other than `\t` or ASCII
+/// punctuation except `=` and `|`) falls back to `\t` so direct callers cannot
+/// break LEEF framing or inject line-breaking characters.
 #[must_use]
 pub fn body(
     e: &Event,
@@ -61,7 +65,15 @@ pub fn body(
     let f = facts(e);
     let delimiter = match version {
         LeefVersion::V1 => '\t',
-        LeefVersion::V2 => delimiter,
+        LeefVersion::V2 => {
+            if delimiter == '\t'
+                || (delimiter.is_ascii_punctuation() && delimiter != '=' && delimiter != '|')
+            {
+                delimiter
+            } else {
+                '\t'
+            }
+        }
     };
     let mut out = format!(
         "LEEF:{}|{}|{}|{}|{}|",
@@ -132,4 +144,38 @@ pub fn body(
     put("palisade_truncated", truncated.then(|| "true".to_owned()));
     put("palisade_msg", Some(e.description.to_string()));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{HostId, TenantId, Uuid7};
+
+    #[test]
+    fn direct_leef_v2_body_falls_back_to_tab_for_unsafe_delimiter() {
+        let uuid = Uuid7::from_bytes([
+            0x01, 0x93, 0x6b, 0x2e, 0x8c, 0x4a, 0x7b, 0x3d, 0x9f, 0x21, 0x0a, 0x1b, 0x2c, 0x3d,
+            0x4e, 0x5f,
+        ])
+        .unwrap();
+        let ev = super::super::synthetic_event(
+            TenantId(uuid),
+            HostId(uuid),
+            uuid,
+            Timestamp::parse_utc("2026-11-30T12:00:00Z").unwrap(),
+        )
+        .unwrap();
+        for bad in ['\n', '\r', '\0', '|', '=', 'a', 'é'] {
+            let rendered = body(&ev, LeefVersion::V2, bad, "1.0.0", false);
+            assert!(
+                rendered.starts_with("LEEF:2.0|Palisade|Palisade|1.0.0|agent.started|x09|"),
+                "delimiter {bad:?} was not sanitized: {rendered}"
+            );
+            assert!(
+                rendered
+                    .chars()
+                    .all(|c| c == '\t' || !escape::is_breaking(c))
+            );
+        }
+    }
 }
