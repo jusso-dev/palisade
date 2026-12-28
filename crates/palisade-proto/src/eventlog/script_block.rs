@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::events::Sha256Hex;
 use crate::mapping::Record;
@@ -60,7 +60,7 @@ struct PendingBlock {
 pub struct ScriptBlockAssembler {
     wait: u64,
     pending: BTreeMap<String, PendingBlock>,
-    order: VecDeque<(u64, String)>,
+    order: BTreeSet<(u64, String)>,
     stats: ScriptBlockStats,
 }
 
@@ -80,7 +80,7 @@ impl ScriptBlockAssembler {
         Self {
             wait,
             pending: BTreeMap::new(),
-            order: VecDeque::new(),
+            order: BTreeSet::new(),
             stats: ScriptBlockStats {
                 evicted: 0,
                 timed_out: 0,
@@ -164,25 +164,29 @@ impl ScriptBlockAssembler {
                         deadline,
                     });
                 if is_new {
-                    self.order.push_back((deadline, id_owned.clone()));
+                    self.order.insert((deadline, id_owned.clone()));
                 }
-                if num == 1 {
-                    entry.base = record;
-                }
-                if let Some(text) = text
-                    && !entry.parts.contains_key(&num)
-                {
-                    if entry.total_bytes.saturating_add(text.len()) <= MAX_ASSEMBLED_BYTES {
-                        entry.total_bytes = entry.total_bytes.saturating_add(text.len());
-                        entry.parts.insert(num, text);
-                    } else {
-                        entry.capped = true;
+                if let Some(existing) = entry.parts.get(&num) {
+                    if text.as_deref() != Some(existing.as_str()) {
+                        self.stats.malformed = self.stats.malformed.saturating_add(1);
+                    }
+                } else {
+                    if num == 1 {
+                        entry.base = record;
+                    }
+                    if let Some(text) = text {
+                        if entry.total_bytes.saturating_add(text.len()) <= MAX_ASSEMBLED_BYTES {
+                            entry.total_bytes = entry.total_bytes.saturating_add(text.len());
+                            entry.parts.insert(num, text);
+                        } else {
+                            entry.capped = true;
+                        }
                     }
                 }
                 if (entry.parts.len() == entry.total || entry.capped)
                     && let Some(done) = self.pending.remove(&id_owned)
                 {
-                    self.order.retain(|(_, pid)| pid != &id_owned);
+                    self.order.remove(&(done.deadline, id_owned));
                     let incomplete = done.parts.len() != done.total || done.capped;
                     out.push(self.finalize_pending(done, incomplete));
                 }
@@ -200,11 +204,10 @@ impl ScriptBlockAssembler {
         let mut out = Vec::new();
         while self
             .order
-            .front()
+            .first()
             .is_some_and(|&(deadline, _)| deadline <= now)
         {
-            if let Some((_, id)) = self.order.pop_front()
-                && self.pending.get(&id).is_some_and(|p| p.deadline <= now)
+            if let Some((_, id)) = self.order.pop_first()
                 && let Some(done) = self.pending.remove(&id)
             {
                 self.stats.timed_out = self.stats.timed_out.saturating_add(1);
@@ -224,13 +227,8 @@ impl ScriptBlockAssembler {
     }
 
     fn evict_oldest(&mut self) -> Option<AssembledScriptBlock> {
-        while let Some((deadline, id)) = self.order.pop_front() {
-            if self
-                .pending
-                .get(&id)
-                .is_some_and(|p| p.deadline == deadline)
-                && let Some(done) = self.pending.remove(&id)
-            {
+        while let Some((_, id)) = self.order.pop_first() {
+            if let Some(done) = self.pending.remove(&id) {
                 self.stats.evicted = self.stats.evicted.saturating_add(1);
                 return Some(self.finalize_pending(done, true));
             }
@@ -290,7 +288,11 @@ impl ScriptBlockAssembler {
 }
 
 fn parse_positive_usize(raw: Option<&str>) -> Option<usize> {
-    raw?.trim().parse::<usize>().ok().filter(|&v| v >= 1)
+    let s = raw?.trim();
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse::<usize>().ok())
+        .flatten()
+        .filter(|&v| v >= 1)
 }
 
 #[cfg(test)]
@@ -403,5 +405,43 @@ mod tests {
             assert!(block.content_sha256.is_none());
             assert!(!block.record.fields.contains_key("ScriptBlockText"));
         }
+    }
+
+    #[test]
+    fn handles_out_of_order_deadlines_conflicting_duplicates_and_signed_numbers() {
+        // Earlier deadline inserted after a later deadline must still expire on time.
+        let mut asm = ScriptBlockAssembler::new(1_000);
+        assert!(asm.push(block_part("later", 1, 2, "a"), 500).is_empty());
+        assert!(asm.push(block_part("earlier", 1, 2, "b"), 100).is_empty());
+        let expired = asm.expire(1_200);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(
+            expired[0]
+                .record
+                .fields
+                .get("ScriptBlockId")
+                .map(String::as_str),
+            Some("earlier")
+        );
+        assert_eq!(asm.pending(), 1);
+
+        // Conflicting duplicate part 1 must not overwrite part 1's metadata or text.
+        let mut asm = ScriptBlockAssembler::new(10_000);
+        assert!(asm.push(block_part("dup", 1, 2, "first"), 10).is_empty());
+        let mut spoofed = block_part("dup", 1, 2, "tampered");
+        spoofed.fields.insert("Path".into(), r"C:\evil.ps1".into());
+        assert!(asm.push(spoofed, 20).is_empty());
+        assert_eq!(asm.stats().malformed, 1);
+        let ready = asm.push(block_part("dup", 2, 2, "second"), 30);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].record.fields["ScriptBlockText"], "firstsecond");
+        assert_eq!(ready[0].record.fields["Path"], r"C:\Scripts\deploy.ps1");
+
+        // Signed MessageNumber/MessageTotal must be treated as malformed.
+        let mut signed = block_part("signed", 1, 1, "Write-Host 1");
+        signed.fields.insert("MessageNumber".into(), "+1".into());
+        let out = asm.push(signed, 40);
+        assert!(out.len() == 1 && out[0].incomplete && out[0].content_sha256.is_none());
+        assert_eq!(asm.stats().malformed, 2);
     }
 }

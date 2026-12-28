@@ -137,7 +137,7 @@ impl PolicyActivationEvent {
             ),
             None => (Vec::new(), false),
         };
-        let policy_count = first_field(record, &["NumberOfPolicies"]).and_then(parse_u32_any);
+        let policy_count = first_field(record, &["NumberOfPolicies"]).and_then(parse_u32_unsigned);
         let status_code = first_field(record, &["Status", "StatusCode"]).and_then(parse_u32_any);
         let status_name = status_code.and_then(ntstatus_name).map(str::to_owned);
 
@@ -179,15 +179,30 @@ fn first_field<'a>(record: &'a Record, names: &[&str]) -> Option<&'a str> {
         .find(|v| !v.is_empty() && *v != "-")
 }
 
-fn parse_u32_any(raw: &str) -> Option<u32> {
+fn parse_u32_unsigned(raw: &str) -> Option<u32> {
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()
-    } else if let Ok(v) = raw.parse::<u32>() {
-        Some(v)
-    } else if let Ok(signed) = raw.parse::<i32>() {
-        Some(signed.cast_unsigned())
+        (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u32::from_str_radix(hex, 16).ok())
+            .flatten()
+    } else if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        raw.parse::<u32>().ok()
     } else {
+        None
+    }
+}
+
+fn parse_u32_any(raw: &str) -> Option<u32> {
+    if let Some(v) = parse_u32_unsigned(raw) {
+        Some(v)
+    } else if let Some(digits) = raw.strip_prefix('-')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        raw.parse::<i32>().ok().map(i32::cast_unsigned)
+    } else if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         u32::from_str_radix(raw, 16).ok()
+    } else {
+        None
     }
 }
 
@@ -260,5 +275,30 @@ mod tests {
             );
         }
         assert!(PolicyActivationEvent::from_record(&make_record(3076, &[])).is_none());
+    }
+
+    #[test]
+    fn rejects_signed_plus_and_negative_policy_counts_while_keeping_signed_ntstatus() {
+        let rec = make_record(
+            3101,
+            &[
+                ("NumberOfPolicies", "-1"),
+                ("Options", "0x+1"),
+                ("Status", "-1058471933"),
+            ],
+        );
+        let act = PolicyActivationEvent::from_record(&rec).unwrap();
+        assert_eq!(act.policy_count, None);
+        assert_eq!(act.options_raw, None);
+        assert_eq!(act.status_code, Some(0xC0E9_0003));
+        assert_eq!(
+            act.status_name.as_deref(),
+            Some("STATUS_SYSTEM_INTEGRITY_INVALID_POLICY")
+        );
+
+        let plus_count = make_record(3101, &[("NumberOfPolicies", "+3"), ("Status", "+0")]);
+        let act_plus = PolicyActivationEvent::from_record(&plus_count).unwrap();
+        assert_eq!(act_plus.policy_count, None);
+        assert_eq!(act_plus.status_code, None);
     }
 }

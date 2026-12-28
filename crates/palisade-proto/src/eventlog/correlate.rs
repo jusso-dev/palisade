@@ -200,7 +200,13 @@ impl Correlator {
             return out;
         };
         if let Some((count, index)) = signature {
-            if p.companion_count.is_some_and(|previous| previous != count) {
+            let decision_count = p
+                .decision
+                .as_ref()
+                .and_then(|d| number(d, self.pairing.count_field));
+            if p.companion_count.is_some_and(|previous| previous != count)
+                || decision_count.is_some_and(|dc| dc != count)
+            {
                 self.stats.invalid_signatures += 1;
             } else if let std::collections::btree_map::Entry::Vacant(entry) =
                 p.signatures.entry(index)
@@ -214,19 +220,33 @@ impl Correlator {
             if let Some(previous) = p.preliminary.replace(record) {
                 out.push(Group::alone(previous));
             }
-        } else if let Some(previous) = p.decision.replace(record) {
-            // A second decision cannot own signatures already attributed to the first.
-            out.push(Group {
-                record: previous,
-                signatures: std::mem::take(&mut p.signatures).into_values().collect(),
-                incomplete: true,
-            });
-            p.companion_count = None;
-        } else if p.preliminary.take().is_some() {
-            // The signatures so far came with the preliminary record. The
-            // decision repeats them.
-            p.signatures.clear();
-            p.companion_count = None;
+        } else {
+            let decision_count = number(&record, self.pairing.count_field);
+            if let Some(previous) = p.decision.replace(record) {
+                // A second decision cannot own signatures already attributed to the first.
+                out.push(Group {
+                    record: previous,
+                    signatures: std::mem::take(&mut p.signatures).into_values().collect(),
+                    incomplete: true,
+                });
+                p.companion_count = None;
+            } else if p.preliminary.take().is_some() {
+                // The signatures so far came with the preliminary record. The
+                // decision repeats them.
+                p.signatures.clear();
+                p.companion_count = None;
+            } else if let Some(dc) = decision_count
+                && p.companion_count.is_some_and(|cc| cc != dc)
+            {
+                // Buffered companions announced a different signature count than
+                // the decision itself; discard them so they cannot forge a
+                // complete signature set.
+                let dropped = u64::try_from(p.signatures.len()).unwrap_or(u64::MAX);
+                self.stats.invalid_signatures =
+                    self.stats.invalid_signatures.saturating_add(dropped);
+                p.signatures.clear();
+                p.companion_count = None;
+            }
         }
         if let Some(decision) = p.decision.as_ref() {
             let count = p
@@ -302,8 +322,11 @@ impl Correlator {
 fn number(record: &Record, field: &str) -> Option<u32> {
     let raw = record.fields.get(field)?.trim();
     match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-        None if raw.bytes().all(|b| b.is_ascii_digit()) => raw.parse().ok(),
+        Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            u32::from_str_radix(hex, 16).ok()
+        }
+        Some(_) => None,
+        None if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => raw.parse().ok(),
         None => None,
     }
 }
@@ -600,5 +623,31 @@ mod tests {
         assert_eq!((0..30).filter(|_| r.allow(100_000_000)).count(), 10);
         let mut z = RateLimiter::new(0);
         assert!(z.allow(0) && !z.allow(0));
+    }
+
+    #[test]
+    fn companion_count_mismatch_against_decision_and_signed_hex_are_rejected() {
+        // Decision arrives first with count=2; companion claiming count=0 or 1 must not complete it.
+        let mut c1 = c();
+        assert!(c1.push(decision(1, "2"), 0).is_empty());
+        assert!(c1.push(sig(1, "0", "0"), 1).is_empty());
+        assert!(c1.push(sig(1, "0", "1"), 2).is_empty());
+        assert!(c1.push(sig(1, "0x+0", "0x+2"), 3).is_empty());
+        assert_eq!(c1.stats().invalid_signatures, 3);
+        assert_eq!(c1.pending(), 1);
+        assert!(c1.push(sig(1, "0", "2"), 4).is_empty());
+        let out = c1.push(sig(1, "1", "2"), 5);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].incomplete && out[0].signatures.len() == 2);
+
+        // Companion arrives first with count=1; decision arrives with count=2 -> companion discarded.
+        let mut c2 = c();
+        assert!(c2.push(sig(2, "0", "1"), 0).is_empty());
+        assert!(c2.push(decision(2, "2"), 1).is_empty());
+        assert_eq!(c2.stats().invalid_signatures, 1);
+        assert_eq!(c2.pending(), 1);
+        let expired = c2.expire(DEFAULT_WAIT);
+        assert_eq!(expired.len(), 1);
+        assert!(expired[0].incomplete && expired[0].signatures.is_empty());
     }
 }

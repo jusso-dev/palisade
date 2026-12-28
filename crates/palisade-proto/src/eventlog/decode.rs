@@ -62,6 +62,20 @@ fn os_guid(text: &str) -> Option<Guid> {
         .ok()
 }
 
+fn parse_ascii_u32(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+fn parse_ascii_u64(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
 /// Decodes one rendered record.
 pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
     if text.len() > MAX_XML {
@@ -73,7 +87,8 @@ pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
     }
     let system = child(&root, "System").ok_or(DecodeError::System("System"))?;
     let event_id = child(system, "EventID")
-        .and_then(|e| e.text.trim().parse().ok())
+        .filter(|e| e.children.is_empty())
+        .and_then(|e| parse_ascii_u32(&e.text))
         .ok_or(DecodeError::System("EventID"))?;
     let time_created = child(system, "TimeCreated")
         .and_then(|e| e.attr("SystemTime"))
@@ -81,10 +96,10 @@ pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
         .ok_or(DecodeError::System("TimeCreated"))?;
     let record_id = child(system, "EventRecordID")
         .map(|e| {
-            e.text
-                .trim()
-                .parse()
-                .map_err(|_| DecodeError::System("EventRecordID"))
+            if !e.children.is_empty() {
+                return Err(DecodeError::System("EventRecordID"));
+            }
+            parse_ascii_u64(&e.text).ok_or(DecodeError::System("EventRecordID"))
         })
         .transpose()?;
     let opt_text = |name| {
@@ -104,10 +119,13 @@ pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
         .transpose()?;
 
     let mut fields = BTreeMap::new();
-    let mut put = |raw: &str, value: &str| -> Result<(), DecodeError> {
+    let mut put = |raw: &str, value: &str, allow_system_prefix: bool| -> Result<(), DecodeError> {
         let name: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
         if name.is_empty() {
             return Err(DecodeError::Field(name, "empty name"));
+        }
+        if !allow_system_prefix && name.starts_with("System.") {
+            return Err(DecodeError::Field(name, "reserved prefix"));
         }
         if fields.len() == MAX_RECORD_FIELDS {
             return Err(DecodeError::TooManyFields);
@@ -126,10 +144,10 @@ pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
         Ok(())
     };
     if let Some(pid) = child(system, "Execution").and_then(|e| e.attr("ProcessID")) {
-        put("System.ProcessID", pid)?;
+        put("System.ProcessID", pid, true)?;
     }
     if let Some(user) = child(system, "Security").and_then(|e| e.attr("UserID")) {
-        put("System.UserID", user)?;
+        put("System.UserID", user, true)?;
     }
     if let Some(data) = child(&root, "EventData") {
         for (i, d) in data
@@ -147,7 +165,7 @@ pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
             let name = d
                 .attr("Name")
                 .map_or_else(|| format!("Data{i}"), str::to_owned);
-            put(&name, &d.text)?;
+            put(&name, &d.text, false)?;
         }
     }
     if let Some(body) = child(&root, "UserData").and_then(|u| u.children.first()) {
@@ -155,7 +173,7 @@ pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
             if !f.children.is_empty() {
                 return Err(DecodeError::Field(f.name.clone(), "has child elements"));
             }
-            put(&f.name, &f.text)?;
+            put(&f.name, &f.text, false)?;
         }
     }
     Ok(Decoded {
@@ -304,6 +322,22 @@ mod tests {
             (
                 with_data("<Data Name=\" \">1</Data>"),
                 DecodeError::Field(String::new(), "empty name"),
+            ),
+            (
+                with_data("<Data Name=\"System.ProcessID\">4</Data>"),
+                DecodeError::Field("System.ProcessID".into(), "reserved prefix"),
+            ),
+            (
+                format!(
+                    "<Event xmlns=\"{EVENT_NS}\"><System><EventID>+1</EventID><TimeCreated SystemTime=\"2026-11-24T03:15:22Z\"/></System></Event>"
+                ),
+                DecodeError::System("EventID"),
+            ),
+            (
+                format!(
+                    "<Event xmlns=\"{EVENT_NS}\"><System>{sys}<EventRecordID>+42</EventRecordID></System></Event>"
+                ),
+                DecodeError::System("EventRecordID"),
             ),
         ] {
             assert_eq!(bad(xml), err);
