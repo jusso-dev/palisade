@@ -428,12 +428,18 @@ async fn serve(listener: TcpListener, config: Arc<ArcSwap<ServerConfig>>, server
             } else {
                 ""
             };
+            let content_length = if (100..200).contains(&status) || status == 204 {
+                String::new()
+            } else {
+                format!("Content-Length: {}\r\n", out.len())
+            };
             let reply = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{retry_after}{summary_header}{class_header}Connection: close\r\n\r\n",
-                out.len()
+                "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\n{content_length}{retry_after}{summary_header}{class_header}Connection: close\r\n\r\n",
             );
             let _ = tls.write_all(reply.as_bytes()).await;
-            let _ = tls.write_all(&out).await;
+            if !((100..200).contains(&status) || status == 204) {
+                let _ = tls.write_all(&out).await;
+            }
             let _ = tls.shutdown().await;
         });
     }
@@ -4422,12 +4428,18 @@ async fn three_http2_handshake_failures_fall_back_to_https_json_and_probe_recove
                     .into_owned();
                     let body = &buf[head_end..head_end + len];
                     let (status, ctype, out, _) = server.reply(&line, body, cert.as_deref());
+                    let content_length = if (100..200).contains(&status) || status == 204 {
+                        String::new()
+                    } else {
+                        format!("Content-Length: {}\r\n", out.len())
+                    };
                     let reply = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        out.len()
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\n{content_length}Connection: close\r\n\r\n",
                     );
                     let _ = tls.write_all(reply.as_bytes()).await;
-                    let _ = tls.write_all(&out).await;
+                    if !((100..200).contains(&status) || status == 204) {
+                        let _ = tls.write_all(&out).await;
+                    }
                     let _ = tls.shutdown().await;
                 }
             });

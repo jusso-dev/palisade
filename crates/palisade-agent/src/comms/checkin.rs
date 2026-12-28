@@ -2079,12 +2079,18 @@ mod tests {
                     let end = header_end + content_len.min(buf.len() - header_end);
                     let body = &buf[header_end..end];
                     let (status, resp_body) = handler(&path, body);
+                    let content_length = if (100..200).contains(&status) || status == 204 {
+                        String::new()
+                    } else {
+                        format!("Content-Length: {}\r\n", resp_body.len())
+                    };
                     let resp = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        resp_body.len()
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n{content_length}Connection: close\r\n\r\n",
                     );
                     let _ = tls.write_all(resp.as_bytes()).await;
-                    let _ = tls.write_all(&resp_body).await;
+                    if !((100..200).contains(&status) || status == 204) {
+                        let _ = tls.write_all(&resp_body).await;
+                    }
                     let _ = tls.shutdown().await;
                 });
             }

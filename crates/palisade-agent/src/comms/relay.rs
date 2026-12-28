@@ -556,12 +556,15 @@ async fn write_simple(
     reason: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    let bodyless = (100..200).contains(&status) || status == 204;
+    let content_length = if bodyless {
+        String::new()
+    } else {
+        format!("Content-Length: {}\r\n", body.len())
+    };
+    let head = format!("HTTP/1.1 {status} {reason}\r\n{content_length}Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes()).await?;
-    if !body.is_empty() {
+    if !bodyless && !body.is_empty() {
         stream.write_all(body).await?;
     }
     Ok(())
