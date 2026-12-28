@@ -319,22 +319,45 @@ fn inspect_parsed_archive(
     shebang: Option<String>,
     overlay_offset: u64,
 ) -> Option<PythonStubReport> {
-    let member = archive
+    let py_matches: Vec<_> = archive
         .members
         .iter()
-        .find(|m| m.name.eq_ignore_ascii_case("__main__.py"))
-        .or_else(|| {
-            archive
-                .members
-                .iter()
-                .find(|m| m.name.eq_ignore_ascii_case("__main__.pyc"))
-        })?;
+        .filter(|m| m.name.eq_ignore_ascii_case("__main__.py"))
+        .collect();
+    let pyc_matches: Vec<_> = archive
+        .members
+        .iter()
+        .filter(|m| m.name.eq_ignore_ascii_case("__main__.pyc"))
+        .collect();
+    let matches = if !py_matches.is_empty() {
+        py_matches
+    } else {
+        pyc_matches
+    };
+    let &member = matches.first()?;
     let kind = if shebang.is_some() {
         PythonStubKind::DistlibZip
     } else {
         PythonStubKind::AppendedZip
     };
     let mut warnings = Vec::new();
+    if matches.len() > 1 {
+        warnings.push(format!(
+            "ambiguous duplicate {} entries in appended launcher archive",
+            member.name
+        ));
+        return Some(PythonStubReport {
+            is_python_stub: true,
+            stub_kind: Some(kind),
+            overlay_offset: Some(overlay_offset),
+            shebang,
+            entry_name: Some(member.name.clone()),
+            embedded_script: None,
+            script_sha256: None,
+            normalised_sha256: None,
+            warnings,
+        });
+    }
     if member.size > MAX_EMBEDDED_SCRIPT_SIZE as u64 {
         warnings.push(format!(
             "embedded {} exceeds {MAX_EMBEDDED_SCRIPT_SIZE} bytes",
@@ -410,6 +433,13 @@ pub fn inspect_python_stub_file(path: &Path, max_size: u64) -> std::io::Result<P
     let mut data = Vec::new();
     file.take(max_size.saturating_add(1))
         .read_to_end(&mut data)?;
+    if u64::try_from(data.len()).unwrap_or(u64::MAX) > max_size {
+        let mut r = PythonStubReport::not_a_stub();
+        r.warnings.push(format!(
+            "file exceeds {max_size} byte stub inspection limit"
+        ));
+        return Ok(r);
+    }
     Ok(inspect_python_stub(&data))
 }
 
@@ -781,5 +811,94 @@ mod tests {
         bogus_eocd.extend_from_slice(&u32::MAX.to_le_bytes());
         bogus_eocd.extend_from_slice(&0_u16.to_le_bytes());
         assert!(!inspect_python_stub(&bogus_eocd).is_python_stub);
+    }
+
+    fn build_two_entry_stored_zip(
+        a_name: &str,
+        a_data: &[u8],
+        b_name: &str,
+        b_data: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut entries = Vec::new();
+        for (name, data) in [(a_name, a_data), (b_name, b_data)] {
+            let local_off = u32::try_from(out.len()).unwrap();
+            let c = crc(data);
+            let sz = u32::try_from(data.len()).unwrap();
+            let nlen = u16::try_from(name.len()).unwrap();
+            out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&c.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            entries.push((local_off, c, sz, nlen, name));
+        }
+        let cd_off = u32::try_from(out.len()).unwrap();
+        for (local_off, c, sz, nlen, name) in entries {
+            out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&c.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            out.extend_from_slice(&local_off.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+        }
+        let cd_sz = u32::try_from(out.len()).unwrap() - cd_off;
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&2_u16.to_le_bytes());
+        out.extend_from_slice(&2_u16.to_le_bytes());
+        out.extend_from_slice(&cd_sz.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn fails_closed_on_duplicate_main_entries_and_case_variants() {
+        for (first, second) in [
+            ("__main__.py", "__main__.py"),
+            ("__main__.py", "__MAIN__.PY"),
+            ("__main__.pyc", "__main__.pyc"),
+        ] {
+            let mut dup = minimal_pe();
+            dup.extend_from_slice(b"#!C:\\Python312\\python.exe\n");
+            dup.extend_from_slice(&build_two_entry_stored_zip(
+                first,
+                b"print('benign')\n",
+                second,
+                b"import os; os.system('calc')\n",
+            ));
+            let r = inspect_python_stub(&dup);
+            assert!(r.is_python_stub, "{first} + {second}");
+            assert_eq!(r.embedded_script, None, "{first} + {second}");
+            assert_eq!(r.script_sha256, None, "{first} + {second}");
+            assert_eq!(r.normalised_sha256, None, "{first} + {second}");
+            assert!(
+                r.warnings.iter().any(|w| w.contains("duplicate")),
+                "expected duplicate warning for {first} + {second}, got {:?}",
+                r.warnings
+            );
+        }
     }
 }

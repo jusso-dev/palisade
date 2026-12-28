@@ -403,6 +403,17 @@ fn collect_extensions(
     Ok(())
 }
 
+fn valid_bundle_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') {
+        return false;
+    }
+    let norm = name.replace('\\', "/");
+    !norm.starts_with('/')
+        && !norm
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
 /// Parses `AppxMetadata/AppxBundleManifest.xml`.
 pub fn parse_bundle_manifest(data: &[u8]) -> Result<BundleManifest, ManifestError> {
     let root = xml::parse(data).map_err(ManifestError::Xml)?;
@@ -413,15 +424,21 @@ pub fn parse_bundle_manifest(data: &[u8]) -> Result<BundleManifest, ManifestErro
     let mut members = Vec::new();
     if let Some(packages) = section(&root, &ns::BUNDLE_ANY, "Packages")? {
         for p in packages.children_named(&ns::BUNDLE_ANY, "Package") {
-            let file_name =
-                value(p, "FileName")?.ok_or(ManifestError::Value("Package@FileName"))?;
+            let file_name = value(p, "FileName")?
+                .filter(|n| valid_bundle_file_name(n))
+                .ok_or(ManifestError::Value("Package@FileName"))?;
             let version = value(p, "Version")?
                 .as_deref()
                 .and_then(PackageVersion::parse)
                 .ok_or(ManifestError::Value("Package@Version"))?;
             let num = |n: &'static str| -> Result<Option<u64>, ManifestError> {
                 value(p, n)?
-                    .map(|v| v.parse::<u64>().map_err(|_| ManifestError::Attribute(n)))
+                    .map(|v| {
+                        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(ManifestError::Attribute(n));
+                        }
+                        v.parse::<u64>().map_err(|_| ManifestError::Attribute(n))
+                    })
                     .transpose()
             };
             let m = BundleMember {
@@ -439,4 +456,69 @@ pub fn parse_bundle_manifest(data: &[u8]) -> Result<BundleManifest, ManifestErro
         }
     }
     Ok(BundleManifest { identity, members })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundle_xml(member_attrs: &str) -> Vec<u8> {
+        format!(
+            r#"<Bundle xmlns="{ns}">
+  <Identity Name="Example.Bundle" Publisher="CN=Example" Version="1.0.0.0"/>
+  <Packages>
+    <Package {member_attrs}/>
+  </Packages>
+</Bundle>"#,
+            ns = ns::BUNDLE_2013
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn bundle_manifest_rejects_invalid_file_names_and_signed_numbers() {
+        for bad_name in [
+            "",
+            "/app.msix",
+            "\\app.msix",
+            "../app.msix",
+            "dir/../app.msix",
+            "./app.msix",
+            "dir//app.msix",
+        ] {
+            let xml = bundle_xml(&format!(
+                r#"Type="application" Version="1.0.0.0" FileName="{bad_name}" Offset="64" Size="128""#
+            ));
+            assert_eq!(
+                parse_bundle_manifest(&xml),
+                Err(ManifestError::Value("Package@FileName")),
+                "{bad_name:?}"
+            );
+        }
+
+        let signed_offset = bundle_xml(
+            r#"Type="application" Version="1.0.0.0" FileName="app.msix" Offset="+64" Size="128""#,
+        );
+        assert_eq!(
+            parse_bundle_manifest(&signed_offset),
+            Err(ManifestError::Attribute("Offset"))
+        );
+
+        let signed_size = bundle_xml(
+            r#"Type="application" Version="1.0.0.0" FileName="app.msix" Offset="64" Size="+128""#,
+        );
+        assert_eq!(
+            parse_bundle_manifest(&signed_size),
+            Err(ManifestError::Attribute("Size"))
+        );
+
+        let valid = bundle_xml(
+            r#"Type="application" Version="1.0.0.0" FileName="pkgs/app.msix" Offset="64" Size="128""#,
+        );
+        let parsed = parse_bundle_manifest(&valid).unwrap();
+        assert_eq!(parsed.members.len(), 1);
+        assert_eq!(parsed.members[0].file_name, "pkgs/app.msix");
+        assert_eq!(parsed.members[0].offset, Some(64));
+        assert_eq!(parsed.members[0].size, Some(128));
+    }
 }
