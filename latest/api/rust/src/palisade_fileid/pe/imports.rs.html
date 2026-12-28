@@ -559,153 +559,163 @@
 <a href=#559 id=559 data-nosnippet>559</a>            }
 <a href=#560 id=560 data-nosnippet>560</a>        }
 <a href=#561 id=561 data-nosnippet>561</a>    }
-<a href=#562 id=562 data-nosnippet>562</a>    <span class="kw">let </span>listed_names = num_names.min(u32::try_from(MAX_EXPORTS).unwrap_or(u32::MAX));
-<a href=#563 id=563 data-nosnippet>563</a>    <span class="kw">for </span>i <span class="kw">in </span><span class="number">0</span>..listed_names {
-<a href=#564 id=564 data-nosnippet>564</a>        <span class="kw">let </span>(<span class="prelude-val">Some</span>(name), <span class="prelude-val">Some</span>(index)) = (
-<a href=#565 id=565 data-nosnippet>565</a>            u32_at_idx(names, i).and_then(|r| name_at(data, layout, r)),
-<a href=#566 id=566 data-nosnippet>566</a>            ordinal_at(i),
-<a href=#567 id=567 data-nosnippet>567</a>        ) <span class="kw">else </span>{
-<a href=#568 id=568 data-nosnippet>568</a>            bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings);
-<a href=#569 id=569 data-nosnippet>569</a>            <span class="kw">continue</span>;
-<a href=#570 id=570 data-nosnippet>570</a>        };
-<a href=#571 id=571 data-nosnippet>571</a>        <span class="kw">if </span>name.cut {
-<a href=#572 id=572 data-nosnippet>572</a>            info.truncated = <span class="bool-val">true</span>;
-<a href=#573 id=573 data-nosnippet>573</a>        }
-<a href=#574 id=574 data-nosnippet>574</a>        <span class="kw">let </span>Slot::Export(target, flaw) = slot_at(u32::from(index)) <span class="kw">else </span>{
-<a href=#575 id=575 data-nosnippet>575</a>            bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings);
-<a href=#576 id=576 data-nosnippet>576</a>            <span class="kw">continue</span>;
-<a href=#577 id=577 data-nosnippet>577</a>        };
-<a href=#578 id=578 data-nosnippet>578</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(ordinal) = base.checked_add(u32::from(index)) <span class="kw">else </span>{
-<a href=#579 id=579 data-nosnippet>579</a>            bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings);
-<a href=#580 id=580 data-nosnippet>580</a>            <span class="kw">continue</span>;
-<a href=#581 id=581 data-nosnippet>581</a>        };
-<a href=#582 id=582 data-nosnippet>582</a>        flaw.record(<span class="kw-2">&amp;mut </span>info.truncated, <span class="kw-2">&amp;mut </span>bad, warnings);
-<a href=#583 id=583 data-nosnippet>583</a>        info.exports.push(Export {
-<a href=#584 id=584 data-nosnippet>584</a>            name: <span class="prelude-val">Some</span>(name.text),
-<a href=#585 id=585 data-nosnippet>585</a>            ordinal,
-<a href=#586 id=586 data-nosnippet>586</a>            target,
-<a href=#587 id=587 data-nosnippet>587</a>        });
-<a href=#588 id=588 data-nosnippet>588</a>    }
-<a href=#589 id=589 data-nosnippet>589</a>    <span class="kw">if </span>num_names &gt; listed_names || num_fns &gt; slots {
-<a href=#590 id=590 data-nosnippet>590</a>        info.truncated = <span class="bool-val">true</span>;
-<a href=#591 id=591 data-nosnippet>591</a>    }
-<a href=#592 id=592 data-nosnippet>592</a>    <span class="kw">for </span>index <span class="kw">in </span><span class="number">0</span>..<span class="kw">if </span>list_unnamed { slots } <span class="kw">else </span>{ <span class="number">0 </span>} {
-<a href=#593 id=593 data-nosnippet>593</a>        <span class="kw">if </span>to_usize(index)
-<a href=#594 id=594 data-nosnippet>594</a>            .and_then(|i| named.get(i))
-<a href=#595 id=595 data-nosnippet>595</a>            .copied()
-<a href=#596 id=596 data-nosnippet>596</a>            .unwrap_or(<span class="bool-val">false</span>)
-<a href=#597 id=597 data-nosnippet>597</a>        {
-<a href=#598 id=598 data-nosnippet>598</a>            <span class="kw">continue</span>;
-<a href=#599 id=599 data-nosnippet>599</a>        }
-<a href=#600 id=600 data-nosnippet>600</a>        <span class="kw">match </span>slot_at(index) {
-<a href=#601 id=601 data-nosnippet>601</a>            Slot::Unused =&gt; {}
-<a href=#602 id=602 data-nosnippet>602</a>            Slot::Export(target, flaw) =&gt; {
-<a href=#603 id=603 data-nosnippet>603</a>                <span class="kw">if </span>info.exports.len() &gt;= MAX_EXPORTS {
-<a href=#604 id=604 data-nosnippet>604</a>                    info.truncated = <span class="bool-val">true</span>;
-<a href=#605 id=605 data-nosnippet>605</a>                    <span class="kw">break</span>;
-<a href=#606 id=606 data-nosnippet>606</a>                }
-<a href=#607 id=607 data-nosnippet>607</a>                <span class="kw">let </span><span class="prelude-val">Some</span>(ordinal) = base.checked_add(index) <span class="kw">else </span>{
-<a href=#608 id=608 data-nosnippet>608</a>                    bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings);
-<a href=#609 id=609 data-nosnippet>609</a>                    <span class="kw">continue</span>;
-<a href=#610 id=610 data-nosnippet>610</a>                };
-<a href=#611 id=611 data-nosnippet>611</a>                flaw.record(<span class="kw-2">&amp;mut </span>info.truncated, <span class="kw-2">&amp;mut </span>bad, warnings);
-<a href=#612 id=612 data-nosnippet>612</a>                info.exports.push(Export {
-<a href=#613 id=613 data-nosnippet>613</a>                    name: <span class="prelude-val">None</span>,
-<a href=#614 id=614 data-nosnippet>614</a>                    ordinal,
-<a href=#615 id=615 data-nosnippet>615</a>                    target,
-<a href=#616 id=616 data-nosnippet>616</a>                });
-<a href=#617 id=617 data-nosnippet>617</a>            }
-<a href=#618 id=618 data-nosnippet>618</a>            Slot::Bad =&gt; bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings),
-<a href=#619 id=619 data-nosnippet>619</a>        }
-<a href=#620 id=620 data-nosnippet>620</a>    }
-<a href=#621 id=621 data-nosnippet>621</a>
-<a href=#622 id=622 data-nosnippet>622</a>    <span class="kw">let </span>find = |wanted: <span class="kw-2">&amp;</span>str| -&gt; Lookup {
-<a href=#623 id=623 data-nosnippet>623</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(<span class="kw-2">mut </span>high) = num_names.checked_sub(<span class="number">1</span>) <span class="kw">else </span>{
-<a href=#624 id=624 data-nosnippet>624</a>            <span class="kw">return </span>Lookup::Absent;
-<a href=#625 id=625 data-nosnippet>625</a>        };
-<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">let </span><span class="kw-2">mut </span>low = <span class="number">0_u32</span>;
-<a href=#627 id=627 data-nosnippet>627</a>        <span class="kw">while </span>low &lt;= high {
-<a href=#628 id=628 data-nosnippet>628</a>            <span class="kw">let </span>mid = low + (high - low) / <span class="number">2</span>;
-<a href=#629 id=629 data-nosnippet>629</a>            <span class="kw">let </span><span class="prelude-val">Some</span>((name, terminated)) =
-<a href=#630 id=630 data-nosnippet>630</a>                u32_at_idx(names, mid).and_then(|r| c_string(data, layout, r, wanted.len()))
-<a href=#631 id=631 data-nosnippet>631</a>            <span class="kw">else </span>{
-<a href=#632 id=632 data-nosnippet>632</a>                <span class="kw">return </span>Lookup::Unknown;
-<a href=#633 id=633 data-nosnippet>633</a>            };
-<a href=#634 id=634 data-nosnippet>634</a>            <span class="kw">let </span>order = <span class="kw">match </span>name.as_ref().cmp(wanted.as_bytes()) {
-<a href=#635 id=635 data-nosnippet>635</a>                Ordering::Equal <span class="kw">if </span>!terminated =&gt; Ordering::Greater,
-<a href=#636 id=636 data-nosnippet>636</a>                other =&gt; other,
-<a href=#637 id=637 data-nosnippet>637</a>            };
-<a href=#638 id=638 data-nosnippet>638</a>            <span class="kw">match </span>order {
-<a href=#639 id=639 data-nosnippet>639</a>                Ordering::Equal =&gt; {
-<a href=#640 id=640 data-nosnippet>640</a>                    <span class="kw">return match </span>ordinal_at(mid).map(|i| slot_at(u32::from(i))) {
-<a href=#641 id=641 data-nosnippet>641</a>                        <span class="prelude-val">Some</span>(Slot::Export(<span class="kw">_</span>, flaw)) =&gt; Lookup::Found(flaw),
-<a href=#642 id=642 data-nosnippet>642</a>                        <span class="prelude-val">Some</span>(Slot::Unused) =&gt; Lookup::Absent,
-<a href=#643 id=643 data-nosnippet>643</a>                        <span class="prelude-val">Some</span>(Slot::Bad) | <span class="prelude-val">None </span>=&gt; Lookup::Unknown,
-<a href=#644 id=644 data-nosnippet>644</a>                    };
-<a href=#645 id=645 data-nosnippet>645</a>                }
-<a href=#646 id=646 data-nosnippet>646</a>                Ordering::Less =&gt; low = mid + <span class="number">1</span>,
-<a href=#647 id=647 data-nosnippet>647</a>                Ordering::Greater =&gt; <span class="kw">match </span>mid.checked_sub(<span class="number">1</span>) {
-<a href=#648 id=648 data-nosnippet>648</a>                    <span class="prelude-val">Some</span>(h) =&gt; high = h,
-<a href=#649 id=649 data-nosnippet>649</a>                    <span class="prelude-val">None </span>=&gt; <span class="kw">return </span>Lookup::Absent,
-<a href=#650 id=650 data-nosnippet>650</a>                },
-<a href=#651 id=651 data-nosnippet>651</a>            }
-<a href=#652 id=652 data-nosnippet>652</a>        }
-<a href=#653 id=653 data-nosnippet>653</a>        Lookup::Absent
-<a href=#654 id=654 data-nosnippet>654</a>    };
-<a href=#655 id=655 data-nosnippet>655</a>    <span class="kw">let </span>lookups = [
-<a href=#656 id=656 data-nosnippet>656</a>        <span class="string">"CPlApplet"</span>,
-<a href=#657 id=657 data-nosnippet>657</a>        <span class="string">"DllRegisterServer"</span>,
-<a href=#658 id=658 data-nosnippet>658</a>        <span class="string">"DllGetClassObject"</span>,
-<a href=#659 id=659 data-nosnippet>659</a>        <span class="string">"ServiceMain"</span>,
-<a href=#660 id=660 data-nosnippet>660</a>    ]
-<a href=#661 id=661 data-nosnippet>661</a>    .map(find);
-<a href=#662 id=662 data-nosnippet>662</a>    <span class="kw">for </span>lookup <span class="kw">in </span>lookups {
-<a href=#663 id=663 data-nosnippet>663</a>        <span class="kw">match </span>lookup {
-<a href=#664 id=664 data-nosnippet>664</a>            Lookup::Found(flaw) =&gt; flaw.record(<span class="kw-2">&amp;mut </span>info.truncated, <span class="kw-2">&amp;mut </span>bad, warnings),
-<a href=#665 id=665 data-nosnippet>665</a>            Lookup::Unknown =&gt; bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings),
-<a href=#666 id=666 data-nosnippet>666</a>            Lookup::Absent =&gt; {}
-<a href=#667 id=667 data-nosnippet>667</a>        }
-<a href=#668 id=668 data-nosnippet>668</a>    }
-<a href=#669 id=669 data-nosnippet>669</a>    <span class="kw">let </span>[
-<a href=#670 id=670 data-nosnippet>670</a>        cpl_applet,
-<a href=#671 id=671 data-nosnippet>671</a>        dll_register_server,
-<a href=#672 id=672 data-nosnippet>672</a>        dll_get_class_object,
-<a href=#673 id=673 data-nosnippet>673</a>        service_main,
-<a href=#674 id=674 data-nosnippet>674</a>    ] = lookups.map(|l| <span class="macro">matches!</span>(l, Lookup::Found(<span class="kw">_</span>)));
-<a href=#675 id=675 data-nosnippet>675</a>    info.notable = NotableExports {
-<a href=#676 id=676 data-nosnippet>676</a>        cpl_applet,
-<a href=#677 id=677 data-nosnippet>677</a>        dll_register_server,
-<a href=#678 id=678 data-nosnippet>678</a>        dll_get_class_object,
-<a href=#679 id=679 data-nosnippet>679</a>        service_main,
-<a href=#680 id=680 data-nosnippet>680</a>    };
-<a href=#681 id=681 data-nosnippet>681</a>    <span class="prelude-val">Some</span>(info)
-<a href=#682 id=682 data-nosnippet>682</a>}
-<a href=#683 id=683 data-nosnippet>683</a>
-<a href=#684 id=684 data-nosnippet>684</a><span class="attr">#[derive(Clone, Copy)]
-<a href=#685 id=685 data-nosnippet>685</a></span><span class="kw">enum </span>Lookup {
-<a href=#686 id=686 data-nosnippet>686</a>    Found(Flaw),
-<a href=#687 id=687 data-nosnippet>687</a>    Absent,
-<a href=#688 id=688 data-nosnippet>688</a>    Unknown,
-<a href=#689 id=689 data-nosnippet>689</a>}
-<a href=#690 id=690 data-nosnippet>690</a><span class="kw">enum </span>Slot {
-<a href=#691 id=691 data-nosnippet>691</a>    Unused,
-<a href=#692 id=692 data-nosnippet>692</a>    Export(ExportTarget, Flaw),
-<a href=#693 id=693 data-nosnippet>693</a>    Bad,
-<a href=#694 id=694 data-nosnippet>694</a>}
-<a href=#695 id=695 data-nosnippet>695</a><span class="attr">#[derive(Clone, Copy)]
-<a href=#696 id=696 data-nosnippet>696</a></span><span class="kw">enum </span>Flaw {
-<a href=#697 id=697 data-nosnippet>697</a>    <span class="prelude-val">None</span>,
-<a href=#698 id=698 data-nosnippet>698</a>    Cut,
-<a href=#699 id=699 data-nosnippet>699</a>    PastDirectory,
-<a href=#700 id=700 data-nosnippet>700</a>}
-<a href=#701 id=701 data-nosnippet>701</a>
-<a href=#702 id=702 data-nosnippet>702</a><span class="kw">impl </span>Flaw {
-<a href=#703 id=703 data-nosnippet>703</a>    <span class="kw">fn </span>record(<span class="self">self</span>, truncated: <span class="kw-2">&amp;mut </span>bool, bad: <span class="kw-2">&amp;mut </span>Once, warnings: <span class="kw-2">&amp;mut </span>Warnings) {
-<a href=#704 id=704 data-nosnippet>704</a>        <span class="kw">match </span><span class="self">self </span>{
-<a href=#705 id=705 data-nosnippet>705</a>            <span class="self">Self</span>::None =&gt; {}
-<a href=#706 id=706 data-nosnippet>706</a>            <span class="self">Self</span>::Cut =&gt; <span class="kw-2">*</span>truncated = <span class="bool-val">true</span>,
-<a href=#707 id=707 data-nosnippet>707</a>            <span class="self">Self</span>::PastDirectory =&gt; bad.fail(truncated, warnings),
-<a href=#708 id=708 data-nosnippet>708</a>        }
-<a href=#709 id=709 data-nosnippet>709</a>    }
+<a href=#562 id=562 data-nosnippet>562</a>    <span class="kw">let </span><span class="kw-2">mut </span>listed_notable = NotableExports::default();
+<a href=#563 id=563 data-nosnippet>563</a>    <span class="kw">let </span>listed_names = num_names.min(u32::try_from(MAX_EXPORTS).unwrap_or(u32::MAX));
+<a href=#564 id=564 data-nosnippet>564</a>    <span class="kw">for </span>i <span class="kw">in </span><span class="number">0</span>..listed_names {
+<a href=#565 id=565 data-nosnippet>565</a>        <span class="kw">let </span>(<span class="prelude-val">Some</span>(name), <span class="prelude-val">Some</span>(index)) = (
+<a href=#566 id=566 data-nosnippet>566</a>            u32_at_idx(names, i).and_then(|r| name_at(data, layout, r)),
+<a href=#567 id=567 data-nosnippet>567</a>            ordinal_at(i),
+<a href=#568 id=568 data-nosnippet>568</a>        ) <span class="kw">else </span>{
+<a href=#569 id=569 data-nosnippet>569</a>            bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings);
+<a href=#570 id=570 data-nosnippet>570</a>            <span class="kw">continue</span>;
+<a href=#571 id=571 data-nosnippet>571</a>        };
+<a href=#572 id=572 data-nosnippet>572</a>        <span class="kw">if </span>name.cut {
+<a href=#573 id=573 data-nosnippet>573</a>            info.truncated = <span class="bool-val">true</span>;
+<a href=#574 id=574 data-nosnippet>574</a>        }
+<a href=#575 id=575 data-nosnippet>575</a>        <span class="kw">let </span>Slot::Export(target, flaw) = slot_at(u32::from(index)) <span class="kw">else </span>{
+<a href=#576 id=576 data-nosnippet>576</a>            bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings);
+<a href=#577 id=577 data-nosnippet>577</a>            <span class="kw">continue</span>;
+<a href=#578 id=578 data-nosnippet>578</a>        };
+<a href=#579 id=579 data-nosnippet>579</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(ordinal) = base.checked_add(u32::from(index)) <span class="kw">else </span>{
+<a href=#580 id=580 data-nosnippet>580</a>            bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings);
+<a href=#581 id=581 data-nosnippet>581</a>            <span class="kw">continue</span>;
+<a href=#582 id=582 data-nosnippet>582</a>        };
+<a href=#583 id=583 data-nosnippet>583</a>        flaw.record(<span class="kw-2">&amp;mut </span>info.truncated, <span class="kw-2">&amp;mut </span>bad, warnings);
+<a href=#584 id=584 data-nosnippet>584</a>        <span class="kw">if </span>!name.cut {
+<a href=#585 id=585 data-nosnippet>585</a>            <span class="kw">match </span>name.text.as_str() {
+<a href=#586 id=586 data-nosnippet>586</a>                <span class="string">"CPlApplet" </span>=&gt; listed_notable.cpl_applet = <span class="bool-val">true</span>,
+<a href=#587 id=587 data-nosnippet>587</a>                <span class="string">"DllRegisterServer" </span>=&gt; listed_notable.dll_register_server = <span class="bool-val">true</span>,
+<a href=#588 id=588 data-nosnippet>588</a>                <span class="string">"DllGetClassObject" </span>=&gt; listed_notable.dll_get_class_object = <span class="bool-val">true</span>,
+<a href=#589 id=589 data-nosnippet>589</a>                <span class="string">"ServiceMain" </span>=&gt; listed_notable.service_main = <span class="bool-val">true</span>,
+<a href=#590 id=590 data-nosnippet>590</a>                <span class="kw">_ </span>=&gt; {}
+<a href=#591 id=591 data-nosnippet>591</a>            }
+<a href=#592 id=592 data-nosnippet>592</a>        }
+<a href=#593 id=593 data-nosnippet>593</a>        info.exports.push(Export {
+<a href=#594 id=594 data-nosnippet>594</a>            name: <span class="prelude-val">Some</span>(name.text),
+<a href=#595 id=595 data-nosnippet>595</a>            ordinal,
+<a href=#596 id=596 data-nosnippet>596</a>            target,
+<a href=#597 id=597 data-nosnippet>597</a>        });
+<a href=#598 id=598 data-nosnippet>598</a>    }
+<a href=#599 id=599 data-nosnippet>599</a>    <span class="kw">if </span>num_names &gt; listed_names || num_fns &gt; slots {
+<a href=#600 id=600 data-nosnippet>600</a>        info.truncated = <span class="bool-val">true</span>;
+<a href=#601 id=601 data-nosnippet>601</a>    }
+<a href=#602 id=602 data-nosnippet>602</a>    <span class="kw">for </span>index <span class="kw">in </span><span class="number">0</span>..<span class="kw">if </span>list_unnamed { slots } <span class="kw">else </span>{ <span class="number">0 </span>} {
+<a href=#603 id=603 data-nosnippet>603</a>        <span class="kw">if </span>to_usize(index)
+<a href=#604 id=604 data-nosnippet>604</a>            .and_then(|i| named.get(i))
+<a href=#605 id=605 data-nosnippet>605</a>            .copied()
+<a href=#606 id=606 data-nosnippet>606</a>            .unwrap_or(<span class="bool-val">false</span>)
+<a href=#607 id=607 data-nosnippet>607</a>        {
+<a href=#608 id=608 data-nosnippet>608</a>            <span class="kw">continue</span>;
+<a href=#609 id=609 data-nosnippet>609</a>        }
+<a href=#610 id=610 data-nosnippet>610</a>        <span class="kw">match </span>slot_at(index) {
+<a href=#611 id=611 data-nosnippet>611</a>            Slot::Unused =&gt; {}
+<a href=#612 id=612 data-nosnippet>612</a>            Slot::Export(target, flaw) =&gt; {
+<a href=#613 id=613 data-nosnippet>613</a>                <span class="kw">if </span>info.exports.len() &gt;= MAX_EXPORTS {
+<a href=#614 id=614 data-nosnippet>614</a>                    info.truncated = <span class="bool-val">true</span>;
+<a href=#615 id=615 data-nosnippet>615</a>                    <span class="kw">break</span>;
+<a href=#616 id=616 data-nosnippet>616</a>                }
+<a href=#617 id=617 data-nosnippet>617</a>                <span class="kw">let </span><span class="prelude-val">Some</span>(ordinal) = base.checked_add(index) <span class="kw">else </span>{
+<a href=#618 id=618 data-nosnippet>618</a>                    bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings);
+<a href=#619 id=619 data-nosnippet>619</a>                    <span class="kw">continue</span>;
+<a href=#620 id=620 data-nosnippet>620</a>                };
+<a href=#621 id=621 data-nosnippet>621</a>                flaw.record(<span class="kw-2">&amp;mut </span>info.truncated, <span class="kw-2">&amp;mut </span>bad, warnings);
+<a href=#622 id=622 data-nosnippet>622</a>                info.exports.push(Export {
+<a href=#623 id=623 data-nosnippet>623</a>                    name: <span class="prelude-val">None</span>,
+<a href=#624 id=624 data-nosnippet>624</a>                    ordinal,
+<a href=#625 id=625 data-nosnippet>625</a>                    target,
+<a href=#626 id=626 data-nosnippet>626</a>                });
+<a href=#627 id=627 data-nosnippet>627</a>            }
+<a href=#628 id=628 data-nosnippet>628</a>            Slot::Bad =&gt; bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings),
+<a href=#629 id=629 data-nosnippet>629</a>        }
+<a href=#630 id=630 data-nosnippet>630</a>    }
+<a href=#631 id=631 data-nosnippet>631</a>
+<a href=#632 id=632 data-nosnippet>632</a>    <span class="kw">let </span>find = |wanted: <span class="kw-2">&amp;</span>str| -&gt; Lookup {
+<a href=#633 id=633 data-nosnippet>633</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(<span class="kw-2">mut </span>high) = num_names.checked_sub(<span class="number">1</span>) <span class="kw">else </span>{
+<a href=#634 id=634 data-nosnippet>634</a>            <span class="kw">return </span>Lookup::Absent;
+<a href=#635 id=635 data-nosnippet>635</a>        };
+<a href=#636 id=636 data-nosnippet>636</a>        <span class="kw">let </span><span class="kw-2">mut </span>low = <span class="number">0_u32</span>;
+<a href=#637 id=637 data-nosnippet>637</a>        <span class="kw">while </span>low &lt;= high {
+<a href=#638 id=638 data-nosnippet>638</a>            <span class="kw">let </span>mid = low + (high - low) / <span class="number">2</span>;
+<a href=#639 id=639 data-nosnippet>639</a>            <span class="kw">let </span><span class="prelude-val">Some</span>((name, terminated)) =
+<a href=#640 id=640 data-nosnippet>640</a>                u32_at_idx(names, mid).and_then(|r| c_string(data, layout, r, wanted.len()))
+<a href=#641 id=641 data-nosnippet>641</a>            <span class="kw">else </span>{
+<a href=#642 id=642 data-nosnippet>642</a>                <span class="kw">return </span>Lookup::Unknown;
+<a href=#643 id=643 data-nosnippet>643</a>            };
+<a href=#644 id=644 data-nosnippet>644</a>            <span class="kw">let </span>order = <span class="kw">match </span>name.as_ref().cmp(wanted.as_bytes()) {
+<a href=#645 id=645 data-nosnippet>645</a>                Ordering::Equal <span class="kw">if </span>!terminated =&gt; Ordering::Greater,
+<a href=#646 id=646 data-nosnippet>646</a>                other =&gt; other,
+<a href=#647 id=647 data-nosnippet>647</a>            };
+<a href=#648 id=648 data-nosnippet>648</a>            <span class="kw">match </span>order {
+<a href=#649 id=649 data-nosnippet>649</a>                Ordering::Equal =&gt; {
+<a href=#650 id=650 data-nosnippet>650</a>                    <span class="kw">return match </span>ordinal_at(mid).map(|i| slot_at(u32::from(i))) {
+<a href=#651 id=651 data-nosnippet>651</a>                        <span class="prelude-val">Some</span>(Slot::Export(<span class="kw">_</span>, flaw)) =&gt; Lookup::Found(flaw),
+<a href=#652 id=652 data-nosnippet>652</a>                        <span class="prelude-val">Some</span>(Slot::Unused) =&gt; Lookup::Absent,
+<a href=#653 id=653 data-nosnippet>653</a>                        <span class="prelude-val">Some</span>(Slot::Bad) | <span class="prelude-val">None </span>=&gt; Lookup::Unknown,
+<a href=#654 id=654 data-nosnippet>654</a>                    };
+<a href=#655 id=655 data-nosnippet>655</a>                }
+<a href=#656 id=656 data-nosnippet>656</a>                Ordering::Less =&gt; low = mid + <span class="number">1</span>,
+<a href=#657 id=657 data-nosnippet>657</a>                Ordering::Greater =&gt; <span class="kw">match </span>mid.checked_sub(<span class="number">1</span>) {
+<a href=#658 id=658 data-nosnippet>658</a>                    <span class="prelude-val">Some</span>(h) =&gt; high = h,
+<a href=#659 id=659 data-nosnippet>659</a>                    <span class="prelude-val">None </span>=&gt; <span class="kw">return </span>Lookup::Absent,
+<a href=#660 id=660 data-nosnippet>660</a>                },
+<a href=#661 id=661 data-nosnippet>661</a>            }
+<a href=#662 id=662 data-nosnippet>662</a>        }
+<a href=#663 id=663 data-nosnippet>663</a>        Lookup::Absent
+<a href=#664 id=664 data-nosnippet>664</a>    };
+<a href=#665 id=665 data-nosnippet>665</a>    <span class="kw">let </span>lookups = [
+<a href=#666 id=666 data-nosnippet>666</a>        <span class="string">"CPlApplet"</span>,
+<a href=#667 id=667 data-nosnippet>667</a>        <span class="string">"DllRegisterServer"</span>,
+<a href=#668 id=668 data-nosnippet>668</a>        <span class="string">"DllGetClassObject"</span>,
+<a href=#669 id=669 data-nosnippet>669</a>        <span class="string">"ServiceMain"</span>,
+<a href=#670 id=670 data-nosnippet>670</a>    ]
+<a href=#671 id=671 data-nosnippet>671</a>    .map(find);
+<a href=#672 id=672 data-nosnippet>672</a>    <span class="kw">for </span>lookup <span class="kw">in </span>lookups {
+<a href=#673 id=673 data-nosnippet>673</a>        <span class="kw">match </span>lookup {
+<a href=#674 id=674 data-nosnippet>674</a>            Lookup::Found(flaw) =&gt; flaw.record(<span class="kw-2">&amp;mut </span>info.truncated, <span class="kw-2">&amp;mut </span>bad, warnings),
+<a href=#675 id=675 data-nosnippet>675</a>            Lookup::Unknown =&gt; bad.fail(<span class="kw-2">&amp;mut </span>info.truncated, warnings),
+<a href=#676 id=676 data-nosnippet>676</a>            Lookup::Absent =&gt; {}
+<a href=#677 id=677 data-nosnippet>677</a>        }
+<a href=#678 id=678 data-nosnippet>678</a>    }
+<a href=#679 id=679 data-nosnippet>679</a>    <span class="kw">let </span>[
+<a href=#680 id=680 data-nosnippet>680</a>        cpl_applet,
+<a href=#681 id=681 data-nosnippet>681</a>        dll_register_server,
+<a href=#682 id=682 data-nosnippet>682</a>        dll_get_class_object,
+<a href=#683 id=683 data-nosnippet>683</a>        service_main,
+<a href=#684 id=684 data-nosnippet>684</a>    ] = lookups.map(|l| <span class="macro">matches!</span>(l, Lookup::Found(<span class="kw">_</span>)));
+<a href=#685 id=685 data-nosnippet>685</a>    info.notable = NotableExports {
+<a href=#686 id=686 data-nosnippet>686</a>        cpl_applet: cpl_applet || listed_notable.cpl_applet,
+<a href=#687 id=687 data-nosnippet>687</a>        dll_register_server: dll_register_server || listed_notable.dll_register_server,
+<a href=#688 id=688 data-nosnippet>688</a>        dll_get_class_object: dll_get_class_object || listed_notable.dll_get_class_object,
+<a href=#689 id=689 data-nosnippet>689</a>        service_main: service_main || listed_notable.service_main,
+<a href=#690 id=690 data-nosnippet>690</a>    };
+<a href=#691 id=691 data-nosnippet>691</a>    <span class="prelude-val">Some</span>(info)
+<a href=#692 id=692 data-nosnippet>692</a>}
+<a href=#693 id=693 data-nosnippet>693</a>
+<a href=#694 id=694 data-nosnippet>694</a><span class="attr">#[derive(Clone, Copy)]
+<a href=#695 id=695 data-nosnippet>695</a></span><span class="kw">enum </span>Lookup {
+<a href=#696 id=696 data-nosnippet>696</a>    Found(Flaw),
+<a href=#697 id=697 data-nosnippet>697</a>    Absent,
+<a href=#698 id=698 data-nosnippet>698</a>    Unknown,
+<a href=#699 id=699 data-nosnippet>699</a>}
+<a href=#700 id=700 data-nosnippet>700</a><span class="kw">enum </span>Slot {
+<a href=#701 id=701 data-nosnippet>701</a>    Unused,
+<a href=#702 id=702 data-nosnippet>702</a>    Export(ExportTarget, Flaw),
+<a href=#703 id=703 data-nosnippet>703</a>    Bad,
+<a href=#704 id=704 data-nosnippet>704</a>}
+<a href=#705 id=705 data-nosnippet>705</a><span class="attr">#[derive(Clone, Copy)]
+<a href=#706 id=706 data-nosnippet>706</a></span><span class="kw">enum </span>Flaw {
+<a href=#707 id=707 data-nosnippet>707</a>    <span class="prelude-val">None</span>,
+<a href=#708 id=708 data-nosnippet>708</a>    Cut,
+<a href=#709 id=709 data-nosnippet>709</a>    PastDirectory,
 <a href=#710 id=710 data-nosnippet>710</a>}
+<a href=#711 id=711 data-nosnippet>711</a>
+<a href=#712 id=712 data-nosnippet>712</a><span class="kw">impl </span>Flaw {
+<a href=#713 id=713 data-nosnippet>713</a>    <span class="kw">fn </span>record(<span class="self">self</span>, truncated: <span class="kw-2">&amp;mut </span>bool, bad: <span class="kw-2">&amp;mut </span>Once, warnings: <span class="kw-2">&amp;mut </span>Warnings) {
+<a href=#714 id=714 data-nosnippet>714</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#715 id=715 data-nosnippet>715</a>            <span class="self">Self</span>::None =&gt; {}
+<a href=#716 id=716 data-nosnippet>716</a>            <span class="self">Self</span>::Cut =&gt; <span class="kw-2">*</span>truncated = <span class="bool-val">true</span>,
+<a href=#717 id=717 data-nosnippet>717</a>            <span class="self">Self</span>::PastDirectory =&gt; bad.fail(truncated, warnings),
+<a href=#718 id=718 data-nosnippet>718</a>        }
+<a href=#719 id=719 data-nosnippet>719</a>    }
+<a href=#720 id=720 data-nosnippet>720</a>}
 </code></pre></div></section></main></body></html>
