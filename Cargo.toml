@@ -92,7 +92,7 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 pdf-writer = { version = "0.16.0", default-features = false }
 proc-macro2 = { version = "1.0.107", default-features = false }
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
-quick-xml = { version = "0.42.0", default-features = false }
+quick-xml = { version = "0.43.0", default-features = false }
 # X.509 certificate and CRL encoding for the internal CA (#224), behind
 # `palisade-proto`'s off-by-default `issuance` feature. Without default
 # features: no `ring` or `aws-lc-rs` back end and no PEM, so every signature
