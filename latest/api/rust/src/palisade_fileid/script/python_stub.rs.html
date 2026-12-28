@@ -319,468 +319,587 @@
 <a href=#319 id=319 data-nosnippet>319</a>    shebang: <span class="prelude-ty">Option</span>&lt;String&gt;,
 <a href=#320 id=320 data-nosnippet>320</a>    overlay_offset: u64,
 <a href=#321 id=321 data-nosnippet>321</a>) -&gt; <span class="prelude-ty">Option</span>&lt;PythonStubReport&gt; {
-<a href=#322 id=322 data-nosnippet>322</a>    <span class="kw">let </span>member = archive
+<a href=#322 id=322 data-nosnippet>322</a>    <span class="kw">let </span>py_matches: Vec&lt;<span class="kw">_</span>&gt; = archive
 <a href=#323 id=323 data-nosnippet>323</a>        .members
 <a href=#324 id=324 data-nosnippet>324</a>        .iter()
-<a href=#325 id=325 data-nosnippet>325</a>        .find(|m| m.name.eq_ignore_ascii_case(<span class="string">"__main__.py"</span>))
-<a href=#326 id=326 data-nosnippet>326</a>        .or_else(|| {
-<a href=#327 id=327 data-nosnippet>327</a>            archive
-<a href=#328 id=328 data-nosnippet>328</a>                .members
-<a href=#329 id=329 data-nosnippet>329</a>                .iter()
-<a href=#330 id=330 data-nosnippet>330</a>                .find(|m| m.name.eq_ignore_ascii_case(<span class="string">"__main__.pyc"</span>))
-<a href=#331 id=331 data-nosnippet>331</a>        })<span class="question-mark">?</span>;
-<a href=#332 id=332 data-nosnippet>332</a>    <span class="kw">let </span>kind = <span class="kw">if </span>shebang.is_some() {
-<a href=#333 id=333 data-nosnippet>333</a>        PythonStubKind::DistlibZip
+<a href=#325 id=325 data-nosnippet>325</a>        .filter(|m| m.name.eq_ignore_ascii_case(<span class="string">"__main__.py"</span>))
+<a href=#326 id=326 data-nosnippet>326</a>        .collect();
+<a href=#327 id=327 data-nosnippet>327</a>    <span class="kw">let </span>pyc_matches: Vec&lt;<span class="kw">_</span>&gt; = archive
+<a href=#328 id=328 data-nosnippet>328</a>        .members
+<a href=#329 id=329 data-nosnippet>329</a>        .iter()
+<a href=#330 id=330 data-nosnippet>330</a>        .filter(|m| m.name.eq_ignore_ascii_case(<span class="string">"__main__.pyc"</span>))
+<a href=#331 id=331 data-nosnippet>331</a>        .collect();
+<a href=#332 id=332 data-nosnippet>332</a>    <span class="kw">let </span>matches = <span class="kw">if </span>!py_matches.is_empty() {
+<a href=#333 id=333 data-nosnippet>333</a>        py_matches
 <a href=#334 id=334 data-nosnippet>334</a>    } <span class="kw">else </span>{
-<a href=#335 id=335 data-nosnippet>335</a>        PythonStubKind::AppendedZip
+<a href=#335 id=335 data-nosnippet>335</a>        pyc_matches
 <a href=#336 id=336 data-nosnippet>336</a>    };
-<a href=#337 id=337 data-nosnippet>337</a>    <span class="kw">let </span><span class="kw-2">mut </span>warnings = Vec::new();
-<a href=#338 id=338 data-nosnippet>338</a>    <span class="kw">if </span>member.size &gt; MAX_EMBEDDED_SCRIPT_SIZE <span class="kw">as </span>u64 {
-<a href=#339 id=339 data-nosnippet>339</a>        warnings.push(<span class="macro">format!</span>(
-<a href=#340 id=340 data-nosnippet>340</a>            <span class="string">"embedded {} exceeds {MAX_EMBEDDED_SCRIPT_SIZE} bytes"</span>,
-<a href=#341 id=341 data-nosnippet>341</a>            member.name
-<a href=#342 id=342 data-nosnippet>342</a>        ));
-<a href=#343 id=343 data-nosnippet>343</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(PythonStubReport {
-<a href=#344 id=344 data-nosnippet>344</a>            is_python_stub: <span class="bool-val">true</span>,
-<a href=#345 id=345 data-nosnippet>345</a>            stub_kind: <span class="prelude-val">Some</span>(kind),
-<a href=#346 id=346 data-nosnippet>346</a>            overlay_offset: <span class="prelude-val">Some</span>(overlay_offset),
-<a href=#347 id=347 data-nosnippet>347</a>            shebang,
-<a href=#348 id=348 data-nosnippet>348</a>            entry_name: <span class="prelude-val">Some</span>(member.name.clone()),
-<a href=#349 id=349 data-nosnippet>349</a>            embedded_script: <span class="prelude-val">None</span>,
-<a href=#350 id=350 data-nosnippet>350</a>            script_sha256: <span class="prelude-val">None</span>,
-<a href=#351 id=351 data-nosnippet>351</a>            normalised_sha256: <span class="prelude-val">None</span>,
-<a href=#352 id=352 data-nosnippet>352</a>            warnings,
-<a href=#353 id=353 data-nosnippet>353</a>        });
-<a href=#354 id=354 data-nosnippet>354</a>    }
-<a href=#355 id=355 data-nosnippet>355</a>    <span class="kw">match </span>archive.read(member) {
-<a href=#356 id=356 data-nosnippet>356</a>        <span class="prelude-val">Ok</span>(script_bytes) =&gt; {
-<a href=#357 id=357 data-nosnippet>357</a>            <span class="kw">let </span>is_text = member.name.eq_ignore_ascii_case(<span class="string">"__main__.py"</span>);
-<a href=#358 id=358 data-nosnippet>358</a>            <span class="kw">let </span>(raw_hash, norm_hash) = hash_embedded(<span class="kw-2">&amp;</span>script_bytes, is_text);
-<a href=#359 id=359 data-nosnippet>359</a>            <span class="prelude-val">Some</span>(PythonStubReport {
-<a href=#360 id=360 data-nosnippet>360</a>                is_python_stub: <span class="bool-val">true</span>,
-<a href=#361 id=361 data-nosnippet>361</a>                stub_kind: <span class="prelude-val">Some</span>(kind),
-<a href=#362 id=362 data-nosnippet>362</a>                overlay_offset: <span class="prelude-val">Some</span>(overlay_offset),
-<a href=#363 id=363 data-nosnippet>363</a>                shebang,
-<a href=#364 id=364 data-nosnippet>364</a>                entry_name: <span class="prelude-val">Some</span>(member.name.clone()),
-<a href=#365 id=365 data-nosnippet>365</a>                embedded_script: <span class="prelude-val">Some</span>(script_bytes),
-<a href=#366 id=366 data-nosnippet>366</a>                script_sha256: raw_hash,
-<a href=#367 id=367 data-nosnippet>367</a>                normalised_sha256: norm_hash,
-<a href=#368 id=368 data-nosnippet>368</a>                warnings,
-<a href=#369 id=369 data-nosnippet>369</a>            })
-<a href=#370 id=370 data-nosnippet>370</a>        }
-<a href=#371 id=371 data-nosnippet>371</a>        <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#372 id=372 data-nosnippet>372</a>            warnings.push(<span class="macro">format!</span>(<span class="string">"failed to read {}: {e}"</span>, member.name));
-<a href=#373 id=373 data-nosnippet>373</a>            <span class="prelude-val">Some</span>(PythonStubReport {
-<a href=#374 id=374 data-nosnippet>374</a>                is_python_stub: <span class="bool-val">true</span>,
-<a href=#375 id=375 data-nosnippet>375</a>                stub_kind: <span class="prelude-val">Some</span>(kind),
-<a href=#376 id=376 data-nosnippet>376</a>                overlay_offset: <span class="prelude-val">Some</span>(overlay_offset),
-<a href=#377 id=377 data-nosnippet>377</a>                shebang,
-<a href=#378 id=378 data-nosnippet>378</a>                entry_name: <span class="prelude-val">Some</span>(member.name.clone()),
-<a href=#379 id=379 data-nosnippet>379</a>                embedded_script: <span class="prelude-val">None</span>,
-<a href=#380 id=380 data-nosnippet>380</a>                script_sha256: <span class="prelude-val">None</span>,
-<a href=#381 id=381 data-nosnippet>381</a>                normalised_sha256: <span class="prelude-val">None</span>,
-<a href=#382 id=382 data-nosnippet>382</a>                warnings,
-<a href=#383 id=383 data-nosnippet>383</a>            })
-<a href=#384 id=384 data-nosnippet>384</a>        }
-<a href=#385 id=385 data-nosnippet>385</a>    }
-<a href=#386 id=386 data-nosnippet>386</a>}
-<a href=#387 id=387 data-nosnippet>387</a>
-<a href=#388 id=388 data-nosnippet>388</a><span class="doccomment">/// Reads the regular file at `path` within `max_size` and inspects it for a Python launcher stub.
-<a href=#389 id=389 data-nosnippet>389</a>///
-<a href=#390 id=390 data-nosnippet>390</a>/// # Errors
-<a href=#391 id=391 data-nosnippet>391</a>///
-<a href=#392 id=392 data-nosnippet>392</a>/// Returns any underlying I/O error if `path` cannot be opened or is not a regular file.
-<a href=#393 id=393 data-nosnippet>393</a></span><span class="kw">pub fn </span>inspect_python_stub_file(path: <span class="kw-2">&amp;</span>Path, max_size: u64) -&gt; std::io::Result&lt;PythonStubReport&gt; {
-<a href=#394 id=394 data-nosnippet>394</a>    <span class="kw">let </span>not_a_file = || std::io::Error::new(std::io::ErrorKind::InvalidInput, <span class="string">"not a regular file"</span>);
-<a href=#395 id=395 data-nosnippet>395</a>    <span class="kw">if </span>!std::fs::metadata(path)<span class="question-mark">?</span>.is_file() {
-<a href=#396 id=396 data-nosnippet>396</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(not_a_file());
-<a href=#397 id=397 data-nosnippet>397</a>    }
-<a href=#398 id=398 data-nosnippet>398</a>    <span class="kw">let </span>file = <span class="kw">crate</span>::hash::open_without_blocking(path)<span class="question-mark">?</span>;
-<a href=#399 id=399 data-nosnippet>399</a>    <span class="kw">let </span>meta = file.metadata()<span class="question-mark">?</span>;
-<a href=#400 id=400 data-nosnippet>400</a>    <span class="kw">if </span>!meta.is_file() {
-<a href=#401 id=401 data-nosnippet>401</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(not_a_file());
-<a href=#402 id=402 data-nosnippet>402</a>    }
-<a href=#403 id=403 data-nosnippet>403</a>    <span class="kw">if </span>meta.len() &gt; max_size {
-<a href=#404 id=404 data-nosnippet>404</a>        <span class="kw">let </span><span class="kw-2">mut </span>r = PythonStubReport::not_a_stub();
-<a href=#405 id=405 data-nosnippet>405</a>        r.warnings.push(<span class="macro">format!</span>(
-<a href=#406 id=406 data-nosnippet>406</a>            <span class="string">"file exceeds {max_size} byte stub inspection limit"
-<a href=#407 id=407 data-nosnippet>407</a>        </span>));
-<a href=#408 id=408 data-nosnippet>408</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(r);
-<a href=#409 id=409 data-nosnippet>409</a>    }
-<a href=#410 id=410 data-nosnippet>410</a>    <span class="kw">let </span><span class="kw-2">mut </span>data = Vec::new();
-<a href=#411 id=411 data-nosnippet>411</a>    file.take(max_size.saturating_add(<span class="number">1</span>))
-<a href=#412 id=412 data-nosnippet>412</a>        .read_to_end(<span class="kw-2">&amp;mut </span>data)<span class="question-mark">?</span>;
-<a href=#413 id=413 data-nosnippet>413</a>    <span class="prelude-val">Ok</span>(inspect_python_stub(<span class="kw-2">&amp;</span>data))
-<a href=#414 id=414 data-nosnippet>414</a>}
-<a href=#415 id=415 data-nosnippet>415</a>
-<a href=#416 id=416 data-nosnippet>416</a><span class="kw">fn </span>find_bytes(haystack: <span class="kw-2">&amp;</span>[u8], needle: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Option</span>&lt;usize&gt; {
-<a href=#417 id=417 data-nosnippet>417</a>    <span class="kw">if </span>needle.is_empty() || haystack.len() &lt; needle.len() {
-<a href=#418 id=418 data-nosnippet>418</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#419 id=419 data-nosnippet>419</a>    }
-<a href=#420 id=420 data-nosnippet>420</a>    haystack.windows(needle.len()).position(|w| w == needle)
-<a href=#421 id=421 data-nosnippet>421</a>}
-<a href=#422 id=422 data-nosnippet>422</a>
-<a href=#423 id=423 data-nosnippet>423</a><span class="kw">fn </span>parse_shebang(slice: <span class="kw-2">&amp;</span>[u8]) -&gt; (<span class="prelude-ty">Option</span>&lt;String&gt;, <span class="kw-2">&amp;</span>[u8]) {
-<a href=#424 id=424 data-nosnippet>424</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(rest) = slice.strip_prefix(<span class="string">b"#!"</span>) <span class="kw">else </span>{
-<a href=#425 id=425 data-nosnippet>425</a>        <span class="kw">return </span>(<span class="prelude-val">None</span>, slice);
-<a href=#426 id=426 data-nosnippet>426</a>    };
-<a href=#427 id=427 data-nosnippet>427</a>    <span class="kw">let </span>line_limit = rest.len().min(MAX_SHEBANG_BYTES);
-<a href=#428 id=428 data-nosnippet>428</a>    <span class="kw">let </span>head = rest.get(..line_limit).unwrap_or_default();
-<a href=#429 id=429 data-nosnippet>429</a>    <span class="kw">let </span>nl = head.iter().position(|<span class="kw-2">&amp;</span>b| b == <span class="string">b'\n'</span>);
-<a href=#430 id=430 data-nosnippet>430</a>    <span class="kw">let </span>(line_bytes, after) = <span class="kw">match </span>nl {
-<a href=#431 id=431 data-nosnippet>431</a>        <span class="prelude-val">Some</span>(i) =&gt; (
-<a href=#432 id=432 data-nosnippet>432</a>            rest.get(..i).unwrap_or_default(),
-<a href=#433 id=433 data-nosnippet>433</a>            rest.get(i + <span class="number">1</span>..).unwrap_or_default(),
-<a href=#434 id=434 data-nosnippet>434</a>        ),
-<a href=#435 id=435 data-nosnippet>435</a>        <span class="prelude-val">None </span>=&gt; (head, rest.get(line_limit..).unwrap_or_default()),
-<a href=#436 id=436 data-nosnippet>436</a>    };
-<a href=#437 id=437 data-nosnippet>437</a>    <span class="kw">let </span>line_bytes = line_bytes.strip_suffix(<span class="string">b"\r"</span>).unwrap_or(line_bytes);
-<a href=#438 id=438 data-nosnippet>438</a>    <span class="kw">let </span><span class="prelude-val">Ok</span>(text) = std::str::from_utf8(line_bytes) <span class="kw">else </span>{
-<a href=#439 id=439 data-nosnippet>439</a>        <span class="kw">return </span>(<span class="prelude-val">None</span>, slice);
-<a href=#440 id=440 data-nosnippet>440</a>    };
-<a href=#441 id=441 data-nosnippet>441</a>    <span class="kw">let </span>trimmed = text.trim();
-<a href=#442 id=442 data-nosnippet>442</a>    <span class="kw">if </span>trimmed.is_empty() {
-<a href=#443 id=443 data-nosnippet>443</a>        <span class="kw">return </span>(<span class="prelude-val">None</span>, after);
-<a href=#444 id=444 data-nosnippet>444</a>    }
-<a href=#445 id=445 data-nosnippet>445</a>    <span class="kw">let </span>unquoted = trimmed
-<a href=#446 id=446 data-nosnippet>446</a>        .strip_prefix(<span class="string">'"'</span>)
-<a href=#447 id=447 data-nosnippet>447</a>        .and_then(|s| s.strip_suffix(<span class="string">'"'</span>))
-<a href=#448 id=448 data-nosnippet>448</a>        .unwrap_or(trimmed);
-<a href=#449 id=449 data-nosnippet>449</a>    (<span class="prelude-val">Some</span>(unquoted.to_owned()), after)
-<a href=#450 id=450 data-nosnippet>450</a>}
-<a href=#451 id=451 data-nosnippet>451</a>
-<a href=#452 id=452 data-nosnippet>452</a><span class="kw">fn </span>looks_like_python_shebang(interp: <span class="kw-2">&amp;</span>str) -&gt; bool {
-<a href=#453 id=453 data-nosnippet>453</a>    <span class="kw">let </span>lower = interp.to_ascii_lowercase();
-<a href=#454 id=454 data-nosnippet>454</a>    lower.contains(<span class="string">"python"</span>) || lower.ends_with(<span class="string">"py.exe"</span>) || lower.ends_with(<span class="string">"/py"</span>)
-<a href=#455 id=455 data-nosnippet>455</a>}
-<a href=#456 id=456 data-nosnippet>456</a>
-<a href=#457 id=457 data-nosnippet>457</a><span class="kw">fn </span>hash_embedded(bytes: <span class="kw-2">&amp;</span>[u8], is_text: bool) -&gt; (<span class="prelude-ty">Option</span>&lt;Digest&gt;, <span class="prelude-ty">Option</span>&lt;Digest&gt;) {
-<a href=#458 id=458 data-nosnippet>458</a>    <span class="kw">let </span>raw = hash_bytes(bytes, AlgorithmSet::SHA256)
-<a href=#459 id=459 data-nosnippet>459</a>        .get(HashAlgorithm::Sha256)
-<a href=#460 id=460 data-nosnippet>460</a>        .cloned();
-<a href=#461 id=461 data-nosnippet>461</a>    <span class="kw">let </span>normalised = <span class="kw">if </span>is_text {
-<a href=#462 id=462 data-nosnippet>462</a>        <span class="kw">let </span>stripped = bytes.strip_prefix(<span class="kw-2">&amp;</span>[<span class="number">0xEF</span>, <span class="number">0xBB</span>, <span class="number">0xBF</span>]).unwrap_or(bytes);
-<a href=#463 id=463 data-nosnippet>463</a>        <span class="kw">let </span><span class="kw-2">mut </span>norm = Vec::with_capacity(stripped.len());
-<a href=#464 id=464 data-nosnippet>464</a>        <span class="kw">let </span><span class="kw-2">mut </span>i = <span class="number">0</span>;
-<a href=#465 id=465 data-nosnippet>465</a>        <span class="kw">while let </span><span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>b) = stripped.get(i) {
-<a href=#466 id=466 data-nosnippet>466</a>            <span class="kw">if </span>b == <span class="string">b'\r' </span>{
-<a href=#467 id=467 data-nosnippet>467</a>                norm.push(<span class="string">b'\n'</span>);
-<a href=#468 id=468 data-nosnippet>468</a>                <span class="kw">if </span>stripped.get(i + <span class="number">1</span>) == <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="string">b'\n'</span>) {
-<a href=#469 id=469 data-nosnippet>469</a>                    i += <span class="number">2</span>;
-<a href=#470 id=470 data-nosnippet>470</a>                } <span class="kw">else </span>{
-<a href=#471 id=471 data-nosnippet>471</a>                    i += <span class="number">1</span>;
-<a href=#472 id=472 data-nosnippet>472</a>                }
-<a href=#473 id=473 data-nosnippet>473</a>            } <span class="kw">else </span>{
-<a href=#474 id=474 data-nosnippet>474</a>                norm.push(b);
-<a href=#475 id=475 data-nosnippet>475</a>                i += <span class="number">1</span>;
-<a href=#476 id=476 data-nosnippet>476</a>            }
-<a href=#477 id=477 data-nosnippet>477</a>        }
-<a href=#478 id=478 data-nosnippet>478</a>        hash_bytes(<span class="kw-2">&amp;</span>norm, AlgorithmSet::SHA256)
-<a href=#479 id=479 data-nosnippet>479</a>            .get(HashAlgorithm::Sha256)
-<a href=#480 id=480 data-nosnippet>480</a>            .cloned()
-<a href=#481 id=481 data-nosnippet>481</a>    } <span class="kw">else </span>{
-<a href=#482 id=482 data-nosnippet>482</a>        <span class="prelude-val">None
-<a href=#483 id=483 data-nosnippet>483</a>    </span>};
-<a href=#484 id=484 data-nosnippet>484</a>    (raw, normalised)
+<a href=#337 id=337 data-nosnippet>337</a>    <span class="kw">let </span><span class="kw-2">&amp;</span>member = matches.first()<span class="question-mark">?</span>;
+<a href=#338 id=338 data-nosnippet>338</a>    <span class="kw">let </span>kind = <span class="kw">if </span>shebang.is_some() {
+<a href=#339 id=339 data-nosnippet>339</a>        PythonStubKind::DistlibZip
+<a href=#340 id=340 data-nosnippet>340</a>    } <span class="kw">else </span>{
+<a href=#341 id=341 data-nosnippet>341</a>        PythonStubKind::AppendedZip
+<a href=#342 id=342 data-nosnippet>342</a>    };
+<a href=#343 id=343 data-nosnippet>343</a>    <span class="kw">let </span><span class="kw-2">mut </span>warnings = Vec::new();
+<a href=#344 id=344 data-nosnippet>344</a>    <span class="kw">if </span>matches.len() &gt; <span class="number">1 </span>{
+<a href=#345 id=345 data-nosnippet>345</a>        warnings.push(<span class="macro">format!</span>(
+<a href=#346 id=346 data-nosnippet>346</a>            <span class="string">"ambiguous duplicate {} entries in appended launcher archive"</span>,
+<a href=#347 id=347 data-nosnippet>347</a>            member.name
+<a href=#348 id=348 data-nosnippet>348</a>        ));
+<a href=#349 id=349 data-nosnippet>349</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(PythonStubReport {
+<a href=#350 id=350 data-nosnippet>350</a>            is_python_stub: <span class="bool-val">true</span>,
+<a href=#351 id=351 data-nosnippet>351</a>            stub_kind: <span class="prelude-val">Some</span>(kind),
+<a href=#352 id=352 data-nosnippet>352</a>            overlay_offset: <span class="prelude-val">Some</span>(overlay_offset),
+<a href=#353 id=353 data-nosnippet>353</a>            shebang,
+<a href=#354 id=354 data-nosnippet>354</a>            entry_name: <span class="prelude-val">Some</span>(member.name.clone()),
+<a href=#355 id=355 data-nosnippet>355</a>            embedded_script: <span class="prelude-val">None</span>,
+<a href=#356 id=356 data-nosnippet>356</a>            script_sha256: <span class="prelude-val">None</span>,
+<a href=#357 id=357 data-nosnippet>357</a>            normalised_sha256: <span class="prelude-val">None</span>,
+<a href=#358 id=358 data-nosnippet>358</a>            warnings,
+<a href=#359 id=359 data-nosnippet>359</a>        });
+<a href=#360 id=360 data-nosnippet>360</a>    }
+<a href=#361 id=361 data-nosnippet>361</a>    <span class="kw">if </span>member.size &gt; MAX_EMBEDDED_SCRIPT_SIZE <span class="kw">as </span>u64 {
+<a href=#362 id=362 data-nosnippet>362</a>        warnings.push(<span class="macro">format!</span>(
+<a href=#363 id=363 data-nosnippet>363</a>            <span class="string">"embedded {} exceeds {MAX_EMBEDDED_SCRIPT_SIZE} bytes"</span>,
+<a href=#364 id=364 data-nosnippet>364</a>            member.name
+<a href=#365 id=365 data-nosnippet>365</a>        ));
+<a href=#366 id=366 data-nosnippet>366</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(PythonStubReport {
+<a href=#367 id=367 data-nosnippet>367</a>            is_python_stub: <span class="bool-val">true</span>,
+<a href=#368 id=368 data-nosnippet>368</a>            stub_kind: <span class="prelude-val">Some</span>(kind),
+<a href=#369 id=369 data-nosnippet>369</a>            overlay_offset: <span class="prelude-val">Some</span>(overlay_offset),
+<a href=#370 id=370 data-nosnippet>370</a>            shebang,
+<a href=#371 id=371 data-nosnippet>371</a>            entry_name: <span class="prelude-val">Some</span>(member.name.clone()),
+<a href=#372 id=372 data-nosnippet>372</a>            embedded_script: <span class="prelude-val">None</span>,
+<a href=#373 id=373 data-nosnippet>373</a>            script_sha256: <span class="prelude-val">None</span>,
+<a href=#374 id=374 data-nosnippet>374</a>            normalised_sha256: <span class="prelude-val">None</span>,
+<a href=#375 id=375 data-nosnippet>375</a>            warnings,
+<a href=#376 id=376 data-nosnippet>376</a>        });
+<a href=#377 id=377 data-nosnippet>377</a>    }
+<a href=#378 id=378 data-nosnippet>378</a>    <span class="kw">match </span>archive.read(member) {
+<a href=#379 id=379 data-nosnippet>379</a>        <span class="prelude-val">Ok</span>(script_bytes) =&gt; {
+<a href=#380 id=380 data-nosnippet>380</a>            <span class="kw">let </span>is_text = member.name.eq_ignore_ascii_case(<span class="string">"__main__.py"</span>);
+<a href=#381 id=381 data-nosnippet>381</a>            <span class="kw">let </span>(raw_hash, norm_hash) = hash_embedded(<span class="kw-2">&amp;</span>script_bytes, is_text);
+<a href=#382 id=382 data-nosnippet>382</a>            <span class="prelude-val">Some</span>(PythonStubReport {
+<a href=#383 id=383 data-nosnippet>383</a>                is_python_stub: <span class="bool-val">true</span>,
+<a href=#384 id=384 data-nosnippet>384</a>                stub_kind: <span class="prelude-val">Some</span>(kind),
+<a href=#385 id=385 data-nosnippet>385</a>                overlay_offset: <span class="prelude-val">Some</span>(overlay_offset),
+<a href=#386 id=386 data-nosnippet>386</a>                shebang,
+<a href=#387 id=387 data-nosnippet>387</a>                entry_name: <span class="prelude-val">Some</span>(member.name.clone()),
+<a href=#388 id=388 data-nosnippet>388</a>                embedded_script: <span class="prelude-val">Some</span>(script_bytes),
+<a href=#389 id=389 data-nosnippet>389</a>                script_sha256: raw_hash,
+<a href=#390 id=390 data-nosnippet>390</a>                normalised_sha256: norm_hash,
+<a href=#391 id=391 data-nosnippet>391</a>                warnings,
+<a href=#392 id=392 data-nosnippet>392</a>            })
+<a href=#393 id=393 data-nosnippet>393</a>        }
+<a href=#394 id=394 data-nosnippet>394</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#395 id=395 data-nosnippet>395</a>            warnings.push(<span class="macro">format!</span>(<span class="string">"failed to read {}: {e}"</span>, member.name));
+<a href=#396 id=396 data-nosnippet>396</a>            <span class="prelude-val">Some</span>(PythonStubReport {
+<a href=#397 id=397 data-nosnippet>397</a>                is_python_stub: <span class="bool-val">true</span>,
+<a href=#398 id=398 data-nosnippet>398</a>                stub_kind: <span class="prelude-val">Some</span>(kind),
+<a href=#399 id=399 data-nosnippet>399</a>                overlay_offset: <span class="prelude-val">Some</span>(overlay_offset),
+<a href=#400 id=400 data-nosnippet>400</a>                shebang,
+<a href=#401 id=401 data-nosnippet>401</a>                entry_name: <span class="prelude-val">Some</span>(member.name.clone()),
+<a href=#402 id=402 data-nosnippet>402</a>                embedded_script: <span class="prelude-val">None</span>,
+<a href=#403 id=403 data-nosnippet>403</a>                script_sha256: <span class="prelude-val">None</span>,
+<a href=#404 id=404 data-nosnippet>404</a>                normalised_sha256: <span class="prelude-val">None</span>,
+<a href=#405 id=405 data-nosnippet>405</a>                warnings,
+<a href=#406 id=406 data-nosnippet>406</a>            })
+<a href=#407 id=407 data-nosnippet>407</a>        }
+<a href=#408 id=408 data-nosnippet>408</a>    }
+<a href=#409 id=409 data-nosnippet>409</a>}
+<a href=#410 id=410 data-nosnippet>410</a>
+<a href=#411 id=411 data-nosnippet>411</a><span class="doccomment">/// Reads the regular file at `path` within `max_size` and inspects it for a Python launcher stub.
+<a href=#412 id=412 data-nosnippet>412</a>///
+<a href=#413 id=413 data-nosnippet>413</a>/// # Errors
+<a href=#414 id=414 data-nosnippet>414</a>///
+<a href=#415 id=415 data-nosnippet>415</a>/// Returns any underlying I/O error if `path` cannot be opened or is not a regular file.
+<a href=#416 id=416 data-nosnippet>416</a></span><span class="kw">pub fn </span>inspect_python_stub_file(path: <span class="kw-2">&amp;</span>Path, max_size: u64) -&gt; std::io::Result&lt;PythonStubReport&gt; {
+<a href=#417 id=417 data-nosnippet>417</a>    <span class="kw">let </span>not_a_file = || std::io::Error::new(std::io::ErrorKind::InvalidInput, <span class="string">"not a regular file"</span>);
+<a href=#418 id=418 data-nosnippet>418</a>    <span class="kw">if </span>!std::fs::metadata(path)<span class="question-mark">?</span>.is_file() {
+<a href=#419 id=419 data-nosnippet>419</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(not_a_file());
+<a href=#420 id=420 data-nosnippet>420</a>    }
+<a href=#421 id=421 data-nosnippet>421</a>    <span class="kw">let </span>file = <span class="kw">crate</span>::hash::open_without_blocking(path)<span class="question-mark">?</span>;
+<a href=#422 id=422 data-nosnippet>422</a>    <span class="kw">let </span>meta = file.metadata()<span class="question-mark">?</span>;
+<a href=#423 id=423 data-nosnippet>423</a>    <span class="kw">if </span>!meta.is_file() {
+<a href=#424 id=424 data-nosnippet>424</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(not_a_file());
+<a href=#425 id=425 data-nosnippet>425</a>    }
+<a href=#426 id=426 data-nosnippet>426</a>    <span class="kw">if </span>meta.len() &gt; max_size {
+<a href=#427 id=427 data-nosnippet>427</a>        <span class="kw">let </span><span class="kw-2">mut </span>r = PythonStubReport::not_a_stub();
+<a href=#428 id=428 data-nosnippet>428</a>        r.warnings.push(<span class="macro">format!</span>(
+<a href=#429 id=429 data-nosnippet>429</a>            <span class="string">"file exceeds {max_size} byte stub inspection limit"
+<a href=#430 id=430 data-nosnippet>430</a>        </span>));
+<a href=#431 id=431 data-nosnippet>431</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(r);
+<a href=#432 id=432 data-nosnippet>432</a>    }
+<a href=#433 id=433 data-nosnippet>433</a>    <span class="kw">let </span><span class="kw-2">mut </span>data = Vec::new();
+<a href=#434 id=434 data-nosnippet>434</a>    file.take(max_size.saturating_add(<span class="number">1</span>))
+<a href=#435 id=435 data-nosnippet>435</a>        .read_to_end(<span class="kw-2">&amp;mut </span>data)<span class="question-mark">?</span>;
+<a href=#436 id=436 data-nosnippet>436</a>    <span class="kw">if </span>u64::try_from(data.len()).unwrap_or(u64::MAX) &gt; max_size {
+<a href=#437 id=437 data-nosnippet>437</a>        <span class="kw">let </span><span class="kw-2">mut </span>r = PythonStubReport::not_a_stub();
+<a href=#438 id=438 data-nosnippet>438</a>        r.warnings.push(<span class="macro">format!</span>(
+<a href=#439 id=439 data-nosnippet>439</a>            <span class="string">"file exceeds {max_size} byte stub inspection limit"
+<a href=#440 id=440 data-nosnippet>440</a>        </span>));
+<a href=#441 id=441 data-nosnippet>441</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(r);
+<a href=#442 id=442 data-nosnippet>442</a>    }
+<a href=#443 id=443 data-nosnippet>443</a>    <span class="prelude-val">Ok</span>(inspect_python_stub(<span class="kw-2">&amp;</span>data))
+<a href=#444 id=444 data-nosnippet>444</a>}
+<a href=#445 id=445 data-nosnippet>445</a>
+<a href=#446 id=446 data-nosnippet>446</a><span class="kw">fn </span>find_bytes(haystack: <span class="kw-2">&amp;</span>[u8], needle: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Option</span>&lt;usize&gt; {
+<a href=#447 id=447 data-nosnippet>447</a>    <span class="kw">if </span>needle.is_empty() || haystack.len() &lt; needle.len() {
+<a href=#448 id=448 data-nosnippet>448</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#449 id=449 data-nosnippet>449</a>    }
+<a href=#450 id=450 data-nosnippet>450</a>    haystack.windows(needle.len()).position(|w| w == needle)
+<a href=#451 id=451 data-nosnippet>451</a>}
+<a href=#452 id=452 data-nosnippet>452</a>
+<a href=#453 id=453 data-nosnippet>453</a><span class="kw">fn </span>parse_shebang(slice: <span class="kw-2">&amp;</span>[u8]) -&gt; (<span class="prelude-ty">Option</span>&lt;String&gt;, <span class="kw-2">&amp;</span>[u8]) {
+<a href=#454 id=454 data-nosnippet>454</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(rest) = slice.strip_prefix(<span class="string">b"#!"</span>) <span class="kw">else </span>{
+<a href=#455 id=455 data-nosnippet>455</a>        <span class="kw">return </span>(<span class="prelude-val">None</span>, slice);
+<a href=#456 id=456 data-nosnippet>456</a>    };
+<a href=#457 id=457 data-nosnippet>457</a>    <span class="kw">let </span>line_limit = rest.len().min(MAX_SHEBANG_BYTES);
+<a href=#458 id=458 data-nosnippet>458</a>    <span class="kw">let </span>head = rest.get(..line_limit).unwrap_or_default();
+<a href=#459 id=459 data-nosnippet>459</a>    <span class="kw">let </span>nl = head.iter().position(|<span class="kw-2">&amp;</span>b| b == <span class="string">b'\n'</span>);
+<a href=#460 id=460 data-nosnippet>460</a>    <span class="kw">let </span>(line_bytes, after) = <span class="kw">match </span>nl {
+<a href=#461 id=461 data-nosnippet>461</a>        <span class="prelude-val">Some</span>(i) =&gt; (
+<a href=#462 id=462 data-nosnippet>462</a>            rest.get(..i).unwrap_or_default(),
+<a href=#463 id=463 data-nosnippet>463</a>            rest.get(i + <span class="number">1</span>..).unwrap_or_default(),
+<a href=#464 id=464 data-nosnippet>464</a>        ),
+<a href=#465 id=465 data-nosnippet>465</a>        <span class="prelude-val">None </span>=&gt; (head, rest.get(line_limit..).unwrap_or_default()),
+<a href=#466 id=466 data-nosnippet>466</a>    };
+<a href=#467 id=467 data-nosnippet>467</a>    <span class="kw">let </span>line_bytes = line_bytes.strip_suffix(<span class="string">b"\r"</span>).unwrap_or(line_bytes);
+<a href=#468 id=468 data-nosnippet>468</a>    <span class="kw">let </span><span class="prelude-val">Ok</span>(text) = std::str::from_utf8(line_bytes) <span class="kw">else </span>{
+<a href=#469 id=469 data-nosnippet>469</a>        <span class="kw">return </span>(<span class="prelude-val">None</span>, slice);
+<a href=#470 id=470 data-nosnippet>470</a>    };
+<a href=#471 id=471 data-nosnippet>471</a>    <span class="kw">let </span>trimmed = text.trim();
+<a href=#472 id=472 data-nosnippet>472</a>    <span class="kw">if </span>trimmed.is_empty() {
+<a href=#473 id=473 data-nosnippet>473</a>        <span class="kw">return </span>(<span class="prelude-val">None</span>, after);
+<a href=#474 id=474 data-nosnippet>474</a>    }
+<a href=#475 id=475 data-nosnippet>475</a>    <span class="kw">let </span>unquoted = trimmed
+<a href=#476 id=476 data-nosnippet>476</a>        .strip_prefix(<span class="string">'"'</span>)
+<a href=#477 id=477 data-nosnippet>477</a>        .and_then(|s| s.strip_suffix(<span class="string">'"'</span>))
+<a href=#478 id=478 data-nosnippet>478</a>        .unwrap_or(trimmed);
+<a href=#479 id=479 data-nosnippet>479</a>    (<span class="prelude-val">Some</span>(unquoted.to_owned()), after)
+<a href=#480 id=480 data-nosnippet>480</a>}
+<a href=#481 id=481 data-nosnippet>481</a>
+<a href=#482 id=482 data-nosnippet>482</a><span class="kw">fn </span>looks_like_python_shebang(interp: <span class="kw-2">&amp;</span>str) -&gt; bool {
+<a href=#483 id=483 data-nosnippet>483</a>    <span class="kw">let </span>lower = interp.to_ascii_lowercase();
+<a href=#484 id=484 data-nosnippet>484</a>    lower.contains(<span class="string">"python"</span>) || lower.ends_with(<span class="string">"py.exe"</span>) || lower.ends_with(<span class="string">"/py"</span>)
 <a href=#485 id=485 data-nosnippet>485</a>}
 <a href=#486 id=486 data-nosnippet>486</a>
-<a href=#487 id=487 data-nosnippet>487</a><span class="attr">#[cfg(test)]
-<a href=#488 id=488 data-nosnippet>488</a></span><span class="kw">mod </span>tests {
-<a href=#489 id=489 data-nosnippet>489</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#490 id=490 data-nosnippet>490</a>    <span class="kw">use </span><span class="kw">crate</span>::package::zip::crc;
-<a href=#491 id=491 data-nosnippet>491</a>
-<a href=#492 id=492 data-nosnippet>492</a>    <span class="doccomment">/// Builds a minimal valid 64-bit PE32+ executable with one `.text` section.
-<a href=#493 id=493 data-nosnippet>493</a>    </span><span class="kw">fn </span>minimal_pe() -&gt; Vec&lt;u8&gt; {
-<a href=#494 id=494 data-nosnippet>494</a>        <span class="kw">let </span><span class="kw-2">mut </span>pe = <span class="macro">vec!</span>[<span class="number">0u8</span>; <span class="number">0x400</span>];
-<a href=#495 id=495 data-nosnippet>495</a>        <span class="comment">// DOS header
-<a href=#496 id=496 data-nosnippet>496</a>        </span>pe[<span class="number">0</span>..<span class="number">2</span>].copy_from_slice(<span class="string">b"MZ"</span>);
-<a href=#497 id=497 data-nosnippet>497</a>        <span class="kw">let </span>lfanew: u32 = <span class="number">0x80</span>;
-<a href=#498 id=498 data-nosnippet>498</a>        pe[<span class="number">0x3c</span>..<span class="number">0x40</span>].copy_from_slice(<span class="kw-2">&amp;</span>lfanew.to_le_bytes());
-<a href=#499 id=499 data-nosnippet>499</a>
-<a href=#500 id=500 data-nosnippet>500</a>        <span class="comment">// PE signature + COFF header (20 bytes)
-<a href=#501 id=501 data-nosnippet>501</a>        </span><span class="kw">let </span>p = lfanew <span class="kw">as </span>usize;
-<a href=#502 id=502 data-nosnippet>502</a>        pe[p..p + <span class="number">4</span>].copy_from_slice(<span class="string">b"PE\0\0"</span>);
-<a href=#503 id=503 data-nosnippet>503</a>        pe[p + <span class="number">4</span>..p + <span class="number">6</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x8664_u16</span>.to_le_bytes()); <span class="comment">// AMD64
-<a href=#504 id=504 data-nosnippet>504</a>        </span>pe[p + <span class="number">6</span>..p + <span class="number">8</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes()); <span class="comment">// 1 section
-<a href=#505 id=505 data-nosnippet>505</a>        </span>pe[p + <span class="number">20</span>..p + <span class="number">22</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0xF0_u16</span>.to_le_bytes()); <span class="comment">// SizeOfOptionalHeader
-<a href=#506 id=506 data-nosnippet>506</a>        </span>pe[p + <span class="number">22</span>..p + <span class="number">24</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0022_u16</span>.to_le_bytes()); <span class="comment">// Executable
-<a href=#507 id=507 data-nosnippet>507</a>
-<a href=#508 id=508 data-nosnippet>508</a>        // Optional header (PE32+)
-<a href=#509 id=509 data-nosnippet>509</a>        </span><span class="kw">let </span>opt = p + <span class="number">24</span>;
-<a href=#510 id=510 data-nosnippet>510</a>        pe[opt..opt + <span class="number">2</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x020b_u16</span>.to_le_bytes());
-<a href=#511 id=511 data-nosnippet>511</a>        pe[opt + <span class="number">32</span>..opt + <span class="number">36</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x1000_u32</span>.to_le_bytes()); <span class="comment">// SectionAlignment
-<a href=#512 id=512 data-nosnippet>512</a>        </span>pe[opt + <span class="number">36</span>..opt + <span class="number">40</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// FileAlignment
-<a href=#513 id=513 data-nosnippet>513</a>        </span>pe[opt + <span class="number">56</span>..opt + <span class="number">60</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x2000_u32</span>.to_le_bytes()); <span class="comment">// SizeOfImage
-<a href=#514 id=514 data-nosnippet>514</a>        </span>pe[opt + <span class="number">60</span>..opt + <span class="number">64</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// SizeOfHeaders
-<a href=#515 id=515 data-nosnippet>515</a>        </span>pe[opt + <span class="number">68</span>..opt + <span class="number">70</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">3_u16</span>.to_le_bytes()); <span class="comment">// CUI
-<a href=#516 id=516 data-nosnippet>516</a>        </span>pe[opt + <span class="number">108</span>..opt + <span class="number">112</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">16_u32</span>.to_le_bytes()); <span class="comment">// NumberOfRvaAndSizes
-<a href=#517 id=517 data-nosnippet>517</a>
-<a href=#518 id=518 data-nosnippet>518</a>        // Section header (40 bytes)
-<a href=#519 id=519 data-nosnippet>519</a>        </span><span class="kw">let </span>sec = opt + <span class="number">0xF0</span>;
-<a href=#520 id=520 data-nosnippet>520</a>        pe[sec..sec + <span class="number">5</span>].copy_from_slice(<span class="string">b".text"</span>);
-<a href=#521 id=521 data-nosnippet>521</a>        pe[sec + <span class="number">8</span>..sec + <span class="number">12</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// VirtualSize
-<a href=#522 id=522 data-nosnippet>522</a>        </span>pe[sec + <span class="number">12</span>..sec + <span class="number">16</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x1000_u32</span>.to_le_bytes()); <span class="comment">// VirtualAddress
-<a href=#523 id=523 data-nosnippet>523</a>        </span>pe[sec + <span class="number">16</span>..sec + <span class="number">20</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// SizeOfRawData
-<a href=#524 id=524 data-nosnippet>524</a>        </span>pe[sec + <span class="number">20</span>..sec + <span class="number">24</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// PointerToRawData
-<a href=#525 id=525 data-nosnippet>525</a>        </span>pe[sec + <span class="number">36</span>..sec + <span class="number">40</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x6000_0020_u32</span>.to_le_bytes());
-<a href=#526 id=526 data-nosnippet>526</a>        pe
-<a href=#527 id=527 data-nosnippet>527</a>    }
-<a href=#528 id=528 data-nosnippet>528</a>
-<a href=#529 id=529 data-nosnippet>529</a>    <span class="kw">fn </span>build_stored_zip(name: <span class="kw-2">&amp;</span>str, data: <span class="kw-2">&amp;</span>[u8]) -&gt; Vec&lt;u8&gt; {
-<a href=#530 id=530 data-nosnippet>530</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
-<a href=#531 id=531 data-nosnippet>531</a>        <span class="kw">let </span>c = crc(data);
-<a href=#532 id=532 data-nosnippet>532</a>        <span class="kw">let </span>sz = u32::try_from(data.len()).unwrap();
-<a href=#533 id=533 data-nosnippet>533</a>        <span class="kw">let </span>nlen = u16::try_from(name.len()).unwrap();
-<a href=#534 id=534 data-nosnippet>534</a>        <span class="comment">// Local
-<a href=#535 id=535 data-nosnippet>535</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0403_4b50_u32</span>.to_le_bytes());
-<a href=#536 id=536 data-nosnippet>536</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
-<a href=#537 id=537 data-nosnippet>537</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#538 id=538 data-nosnippet>538</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#539 id=539 data-nosnippet>539</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#540 id=540 data-nosnippet>540</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#541 id=541 data-nosnippet>541</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
-<a href=#542 id=542 data-nosnippet>542</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
-<a href=#543 id=543 data-nosnippet>543</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
-<a href=#544 id=544 data-nosnippet>544</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
-<a href=#545 id=545 data-nosnippet>545</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#546 id=546 data-nosnippet>546</a>        out.extend_from_slice(name.as_bytes());
-<a href=#547 id=547 data-nosnippet>547</a>        out.extend_from_slice(data);
-<a href=#548 id=548 data-nosnippet>548</a>
-<a href=#549 id=549 data-nosnippet>549</a>        <span class="kw">let </span>cd_off = u32::try_from(out.len()).unwrap();
-<a href=#550 id=550 data-nosnippet>550</a>        <span class="comment">// Central
-<a href=#551 id=551 data-nosnippet>551</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0201_4b50_u32</span>.to_le_bytes());
-<a href=#552 id=552 data-nosnippet>552</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
-<a href=#553 id=553 data-nosnippet>553</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
-<a href=#554 id=554 data-nosnippet>554</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#555 id=555 data-nosnippet>555</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#556 id=556 data-nosnippet>556</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#557 id=557 data-nosnippet>557</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#558 id=558 data-nosnippet>558</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
-<a href=#559 id=559 data-nosnippet>559</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
-<a href=#560 id=560 data-nosnippet>560</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
-<a href=#561 id=561 data-nosnippet>561</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
-<a href=#562 id=562 data-nosnippet>562</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#563 id=563 data-nosnippet>563</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#564 id=564 data-nosnippet>564</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#565 id=565 data-nosnippet>565</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#566 id=566 data-nosnippet>566</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u32</span>.to_le_bytes());
-<a href=#567 id=567 data-nosnippet>567</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u32</span>.to_le_bytes());
-<a href=#568 id=568 data-nosnippet>568</a>        out.extend_from_slice(name.as_bytes());
-<a href=#569 id=569 data-nosnippet>569</a>        <span class="kw">let </span>cd_sz = u32::try_from(out.len()).unwrap() - cd_off;
-<a href=#570 id=570 data-nosnippet>570</a>
-<a href=#571 id=571 data-nosnippet>571</a>        <span class="comment">// EOCD
-<a href=#572 id=572 data-nosnippet>572</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0605_4b50_u32</span>.to_le_bytes());
-<a href=#573 id=573 data-nosnippet>573</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#574 id=574 data-nosnippet>574</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#575 id=575 data-nosnippet>575</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
-<a href=#576 id=576 data-nosnippet>576</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
-<a href=#577 id=577 data-nosnippet>577</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_sz.to_le_bytes());
-<a href=#578 id=578 data-nosnippet>578</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_off.to_le_bytes());
-<a href=#579 id=579 data-nosnippet>579</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#580 id=580 data-nosnippet>580</a>        out
-<a href=#581 id=581 data-nosnippet>581</a>    }
-<a href=#582 id=582 data-nosnippet>582</a>
-<a href=#583 id=583 data-nosnippet>583</a>    <span class="attr">#[test]
-<a href=#584 id=584 data-nosnippet>584</a>    </span><span class="kw">fn </span>detects_distlib_pip_launcher_with_shebang_and_zip() {
-<a href=#585 id=585 data-nosnippet>585</a>        <span class="kw">let </span><span class="kw-2">mut </span>exe = minimal_pe();
-<a href=#586 id=586 data-nosnippet>586</a>        <span class="kw">let </span>script_crlf = <span class="string">b"\xEF\xBB\xBFimport sys\r\nfrom pip._internal.cli.main import main\r\nsys.exit(main())\r\n"</span>;
-<a href=#587 id=587 data-nosnippet>587</a>        <span class="kw">let </span>script_lf = <span class="string">b"import sys\nfrom pip._internal.cli.main import main\nsys.exit(main())\n"</span>;
-<a href=#588 id=588 data-nosnippet>588</a>        exe.extend_from_slice(<span class="string">b"#!\"C:\\Program Files\\Python312\\python.exe\"\r\n"</span>);
-<a href=#589 id=589 data-nosnippet>589</a>        exe.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip(<span class="string">"__main__.py"</span>, script_crlf));
-<a href=#590 id=590 data-nosnippet>590</a>
-<a href=#591 id=591 data-nosnippet>591</a>        <span class="kw">let </span>report = inspect_python_stub(<span class="kw-2">&amp;</span>exe);
-<a href=#592 id=592 data-nosnippet>592</a>        <span class="macro">assert!</span>(report.is_python_stub);
-<a href=#593 id=593 data-nosnippet>593</a>        <span class="macro">assert_eq!</span>(report.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::DistlibZip));
-<a href=#594 id=594 data-nosnippet>594</a>        <span class="macro">assert_eq!</span>(report.overlay_offset, <span class="prelude-val">Some</span>(<span class="number">0x400</span>));
-<a href=#595 id=595 data-nosnippet>595</a>        <span class="macro">assert_eq!</span>(
-<a href=#596 id=596 data-nosnippet>596</a>            report.shebang.as_deref(),
-<a href=#597 id=597 data-nosnippet>597</a>            <span class="prelude-val">Some</span>(<span class="string">r"C:\Program Files\Python312\python.exe"</span>)
-<a href=#598 id=598 data-nosnippet>598</a>        );
-<a href=#599 id=599 data-nosnippet>599</a>        <span class="macro">assert_eq!</span>(report.entry_name.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"__main__.py"</span>));
-<a href=#600 id=600 data-nosnippet>600</a>        <span class="macro">assert_eq!</span>(
-<a href=#601 id=601 data-nosnippet>601</a>            report.embedded_script.as_deref(),
-<a href=#602 id=602 data-nosnippet>602</a>            <span class="prelude-val">Some</span>(script_crlf.as_slice())
-<a href=#603 id=603 data-nosnippet>603</a>        );
-<a href=#604 id=604 data-nosnippet>604</a>
-<a href=#605 id=605 data-nosnippet>605</a>        <span class="comment">// Normalised hash must match the BOM-less LF version.
-<a href=#606 id=606 data-nosnippet>606</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>exe_lf = minimal_pe();
-<a href=#607 id=607 data-nosnippet>607</a>        exe_lf.extend_from_slice(<span class="string">b"#!C:\\Python312\\python.exe\n"</span>);
-<a href=#608 id=608 data-nosnippet>608</a>        exe_lf.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip(<span class="string">"__main__.py"</span>, script_lf));
-<a href=#609 id=609 data-nosnippet>609</a>        <span class="kw">let </span>report_lf = inspect_python_stub(<span class="kw-2">&amp;</span>exe_lf);
-<a href=#610 id=610 data-nosnippet>610</a>        <span class="macro">assert_ne!</span>(report.script_sha256, report_lf.script_sha256);
-<a href=#611 id=611 data-nosnippet>611</a>        <span class="macro">assert_eq!</span>(report.normalised_sha256, report_lf.normalised_sha256);
-<a href=#612 id=612 data-nosnippet>612</a>    }
-<a href=#613 id=613 data-nosnippet>613</a>
-<a href=#614 id=614 data-nosnippet>614</a>    <span class="attr">#[test]
-<a href=#615 id=615 data-nosnippet>615</a>    </span><span class="kw">fn </span>detects_raw_shebang_script_and_ignores_plain_pe() {
-<a href=#616 id=616 data-nosnippet>616</a>        <span class="kw">let </span>plain = minimal_pe();
-<a href=#617 id=617 data-nosnippet>617</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="kw-2">&amp;</span>plain).is_python_stub);
-<a href=#618 id=618 data-nosnippet>618</a>
-<a href=#619 id=619 data-nosnippet>619</a>        <span class="kw">let </span><span class="kw-2">mut </span>raw = minimal_pe();
-<a href=#620 id=620 data-nosnippet>620</a>        raw.extend_from_slice(<span class="string">b"#!C:\\Python311\\python.exe\r\nprint('hi')\r\n"</span>);
-<a href=#621 id=621 data-nosnippet>621</a>        <span class="kw">let </span>r = inspect_python_stub(<span class="kw-2">&amp;</span>raw);
-<a href=#622 id=622 data-nosnippet>622</a>        <span class="macro">assert!</span>(r.is_python_stub);
-<a href=#623 id=623 data-nosnippet>623</a>        <span class="macro">assert_eq!</span>(r.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::ShebangScript));
-<a href=#624 id=624 data-nosnippet>624</a>        <span class="macro">assert_eq!</span>(r.shebang.as_deref(), <span class="prelude-val">Some</span>(<span class="string">r"C:\Python311\python.exe"</span>));
+<a href=#487 id=487 data-nosnippet>487</a><span class="kw">fn </span>hash_embedded(bytes: <span class="kw-2">&amp;</span>[u8], is_text: bool) -&gt; (<span class="prelude-ty">Option</span>&lt;Digest&gt;, <span class="prelude-ty">Option</span>&lt;Digest&gt;) {
+<a href=#488 id=488 data-nosnippet>488</a>    <span class="kw">let </span>raw = hash_bytes(bytes, AlgorithmSet::SHA256)
+<a href=#489 id=489 data-nosnippet>489</a>        .get(HashAlgorithm::Sha256)
+<a href=#490 id=490 data-nosnippet>490</a>        .cloned();
+<a href=#491 id=491 data-nosnippet>491</a>    <span class="kw">let </span>normalised = <span class="kw">if </span>is_text {
+<a href=#492 id=492 data-nosnippet>492</a>        <span class="kw">let </span>stripped = bytes.strip_prefix(<span class="kw-2">&amp;</span>[<span class="number">0xEF</span>, <span class="number">0xBB</span>, <span class="number">0xBF</span>]).unwrap_or(bytes);
+<a href=#493 id=493 data-nosnippet>493</a>        <span class="kw">let </span><span class="kw-2">mut </span>norm = Vec::with_capacity(stripped.len());
+<a href=#494 id=494 data-nosnippet>494</a>        <span class="kw">let </span><span class="kw-2">mut </span>i = <span class="number">0</span>;
+<a href=#495 id=495 data-nosnippet>495</a>        <span class="kw">while let </span><span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>b) = stripped.get(i) {
+<a href=#496 id=496 data-nosnippet>496</a>            <span class="kw">if </span>b == <span class="string">b'\r' </span>{
+<a href=#497 id=497 data-nosnippet>497</a>                norm.push(<span class="string">b'\n'</span>);
+<a href=#498 id=498 data-nosnippet>498</a>                <span class="kw">if </span>stripped.get(i + <span class="number">1</span>) == <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="string">b'\n'</span>) {
+<a href=#499 id=499 data-nosnippet>499</a>                    i += <span class="number">2</span>;
+<a href=#500 id=500 data-nosnippet>500</a>                } <span class="kw">else </span>{
+<a href=#501 id=501 data-nosnippet>501</a>                    i += <span class="number">1</span>;
+<a href=#502 id=502 data-nosnippet>502</a>                }
+<a href=#503 id=503 data-nosnippet>503</a>            } <span class="kw">else </span>{
+<a href=#504 id=504 data-nosnippet>504</a>                norm.push(b);
+<a href=#505 id=505 data-nosnippet>505</a>                i += <span class="number">1</span>;
+<a href=#506 id=506 data-nosnippet>506</a>            }
+<a href=#507 id=507 data-nosnippet>507</a>        }
+<a href=#508 id=508 data-nosnippet>508</a>        hash_bytes(<span class="kw-2">&amp;</span>norm, AlgorithmSet::SHA256)
+<a href=#509 id=509 data-nosnippet>509</a>            .get(HashAlgorithm::Sha256)
+<a href=#510 id=510 data-nosnippet>510</a>            .cloned()
+<a href=#511 id=511 data-nosnippet>511</a>    } <span class="kw">else </span>{
+<a href=#512 id=512 data-nosnippet>512</a>        <span class="prelude-val">None
+<a href=#513 id=513 data-nosnippet>513</a>    </span>};
+<a href=#514 id=514 data-nosnippet>514</a>    (raw, normalised)
+<a href=#515 id=515 data-nosnippet>515</a>}
+<a href=#516 id=516 data-nosnippet>516</a>
+<a href=#517 id=517 data-nosnippet>517</a><span class="attr">#[cfg(test)]
+<a href=#518 id=518 data-nosnippet>518</a></span><span class="kw">mod </span>tests {
+<a href=#519 id=519 data-nosnippet>519</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#520 id=520 data-nosnippet>520</a>    <span class="kw">use </span><span class="kw">crate</span>::package::zip::crc;
+<a href=#521 id=521 data-nosnippet>521</a>
+<a href=#522 id=522 data-nosnippet>522</a>    <span class="doccomment">/// Builds a minimal valid 64-bit PE32+ executable with one `.text` section.
+<a href=#523 id=523 data-nosnippet>523</a>    </span><span class="kw">fn </span>minimal_pe() -&gt; Vec&lt;u8&gt; {
+<a href=#524 id=524 data-nosnippet>524</a>        <span class="kw">let </span><span class="kw-2">mut </span>pe = <span class="macro">vec!</span>[<span class="number">0u8</span>; <span class="number">0x400</span>];
+<a href=#525 id=525 data-nosnippet>525</a>        <span class="comment">// DOS header
+<a href=#526 id=526 data-nosnippet>526</a>        </span>pe[<span class="number">0</span>..<span class="number">2</span>].copy_from_slice(<span class="string">b"MZ"</span>);
+<a href=#527 id=527 data-nosnippet>527</a>        <span class="kw">let </span>lfanew: u32 = <span class="number">0x80</span>;
+<a href=#528 id=528 data-nosnippet>528</a>        pe[<span class="number">0x3c</span>..<span class="number">0x40</span>].copy_from_slice(<span class="kw-2">&amp;</span>lfanew.to_le_bytes());
+<a href=#529 id=529 data-nosnippet>529</a>
+<a href=#530 id=530 data-nosnippet>530</a>        <span class="comment">// PE signature + COFF header (20 bytes)
+<a href=#531 id=531 data-nosnippet>531</a>        </span><span class="kw">let </span>p = lfanew <span class="kw">as </span>usize;
+<a href=#532 id=532 data-nosnippet>532</a>        pe[p..p + <span class="number">4</span>].copy_from_slice(<span class="string">b"PE\0\0"</span>);
+<a href=#533 id=533 data-nosnippet>533</a>        pe[p + <span class="number">4</span>..p + <span class="number">6</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x8664_u16</span>.to_le_bytes()); <span class="comment">// AMD64
+<a href=#534 id=534 data-nosnippet>534</a>        </span>pe[p + <span class="number">6</span>..p + <span class="number">8</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes()); <span class="comment">// 1 section
+<a href=#535 id=535 data-nosnippet>535</a>        </span>pe[p + <span class="number">20</span>..p + <span class="number">22</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0xF0_u16</span>.to_le_bytes()); <span class="comment">// SizeOfOptionalHeader
+<a href=#536 id=536 data-nosnippet>536</a>        </span>pe[p + <span class="number">22</span>..p + <span class="number">24</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0022_u16</span>.to_le_bytes()); <span class="comment">// Executable
+<a href=#537 id=537 data-nosnippet>537</a>
+<a href=#538 id=538 data-nosnippet>538</a>        // Optional header (PE32+)
+<a href=#539 id=539 data-nosnippet>539</a>        </span><span class="kw">let </span>opt = p + <span class="number">24</span>;
+<a href=#540 id=540 data-nosnippet>540</a>        pe[opt..opt + <span class="number">2</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x020b_u16</span>.to_le_bytes());
+<a href=#541 id=541 data-nosnippet>541</a>        pe[opt + <span class="number">32</span>..opt + <span class="number">36</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x1000_u32</span>.to_le_bytes()); <span class="comment">// SectionAlignment
+<a href=#542 id=542 data-nosnippet>542</a>        </span>pe[opt + <span class="number">36</span>..opt + <span class="number">40</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// FileAlignment
+<a href=#543 id=543 data-nosnippet>543</a>        </span>pe[opt + <span class="number">56</span>..opt + <span class="number">60</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x2000_u32</span>.to_le_bytes()); <span class="comment">// SizeOfImage
+<a href=#544 id=544 data-nosnippet>544</a>        </span>pe[opt + <span class="number">60</span>..opt + <span class="number">64</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// SizeOfHeaders
+<a href=#545 id=545 data-nosnippet>545</a>        </span>pe[opt + <span class="number">68</span>..opt + <span class="number">70</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">3_u16</span>.to_le_bytes()); <span class="comment">// CUI
+<a href=#546 id=546 data-nosnippet>546</a>        </span>pe[opt + <span class="number">108</span>..opt + <span class="number">112</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">16_u32</span>.to_le_bytes()); <span class="comment">// NumberOfRvaAndSizes
+<a href=#547 id=547 data-nosnippet>547</a>
+<a href=#548 id=548 data-nosnippet>548</a>        // Section header (40 bytes)
+<a href=#549 id=549 data-nosnippet>549</a>        </span><span class="kw">let </span>sec = opt + <span class="number">0xF0</span>;
+<a href=#550 id=550 data-nosnippet>550</a>        pe[sec..sec + <span class="number">5</span>].copy_from_slice(<span class="string">b".text"</span>);
+<a href=#551 id=551 data-nosnippet>551</a>        pe[sec + <span class="number">8</span>..sec + <span class="number">12</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// VirtualSize
+<a href=#552 id=552 data-nosnippet>552</a>        </span>pe[sec + <span class="number">12</span>..sec + <span class="number">16</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x1000_u32</span>.to_le_bytes()); <span class="comment">// VirtualAddress
+<a href=#553 id=553 data-nosnippet>553</a>        </span>pe[sec + <span class="number">16</span>..sec + <span class="number">20</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// SizeOfRawData
+<a href=#554 id=554 data-nosnippet>554</a>        </span>pe[sec + <span class="number">20</span>..sec + <span class="number">24</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x200_u32</span>.to_le_bytes()); <span class="comment">// PointerToRawData
+<a href=#555 id=555 data-nosnippet>555</a>        </span>pe[sec + <span class="number">36</span>..sec + <span class="number">40</span>].copy_from_slice(<span class="kw-2">&amp;</span><span class="number">0x6000_0020_u32</span>.to_le_bytes());
+<a href=#556 id=556 data-nosnippet>556</a>        pe
+<a href=#557 id=557 data-nosnippet>557</a>    }
+<a href=#558 id=558 data-nosnippet>558</a>
+<a href=#559 id=559 data-nosnippet>559</a>    <span class="kw">fn </span>build_stored_zip(name: <span class="kw-2">&amp;</span>str, data: <span class="kw-2">&amp;</span>[u8]) -&gt; Vec&lt;u8&gt; {
+<a href=#560 id=560 data-nosnippet>560</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
+<a href=#561 id=561 data-nosnippet>561</a>        <span class="kw">let </span>c = crc(data);
+<a href=#562 id=562 data-nosnippet>562</a>        <span class="kw">let </span>sz = u32::try_from(data.len()).unwrap();
+<a href=#563 id=563 data-nosnippet>563</a>        <span class="kw">let </span>nlen = u16::try_from(name.len()).unwrap();
+<a href=#564 id=564 data-nosnippet>564</a>        <span class="comment">// Local
+<a href=#565 id=565 data-nosnippet>565</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0403_4b50_u32</span>.to_le_bytes());
+<a href=#566 id=566 data-nosnippet>566</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
+<a href=#567 id=567 data-nosnippet>567</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#568 id=568 data-nosnippet>568</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#569 id=569 data-nosnippet>569</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#570 id=570 data-nosnippet>570</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#571 id=571 data-nosnippet>571</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
+<a href=#572 id=572 data-nosnippet>572</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#573 id=573 data-nosnippet>573</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#574 id=574 data-nosnippet>574</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
+<a href=#575 id=575 data-nosnippet>575</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#576 id=576 data-nosnippet>576</a>        out.extend_from_slice(name.as_bytes());
+<a href=#577 id=577 data-nosnippet>577</a>        out.extend_from_slice(data);
+<a href=#578 id=578 data-nosnippet>578</a>
+<a href=#579 id=579 data-nosnippet>579</a>        <span class="kw">let </span>cd_off = u32::try_from(out.len()).unwrap();
+<a href=#580 id=580 data-nosnippet>580</a>        <span class="comment">// Central
+<a href=#581 id=581 data-nosnippet>581</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0201_4b50_u32</span>.to_le_bytes());
+<a href=#582 id=582 data-nosnippet>582</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
+<a href=#583 id=583 data-nosnippet>583</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
+<a href=#584 id=584 data-nosnippet>584</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#585 id=585 data-nosnippet>585</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#586 id=586 data-nosnippet>586</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#587 id=587 data-nosnippet>587</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#588 id=588 data-nosnippet>588</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
+<a href=#589 id=589 data-nosnippet>589</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#590 id=590 data-nosnippet>590</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#591 id=591 data-nosnippet>591</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
+<a href=#592 id=592 data-nosnippet>592</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#593 id=593 data-nosnippet>593</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#594 id=594 data-nosnippet>594</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#595 id=595 data-nosnippet>595</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#596 id=596 data-nosnippet>596</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u32</span>.to_le_bytes());
+<a href=#597 id=597 data-nosnippet>597</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u32</span>.to_le_bytes());
+<a href=#598 id=598 data-nosnippet>598</a>        out.extend_from_slice(name.as_bytes());
+<a href=#599 id=599 data-nosnippet>599</a>        <span class="kw">let </span>cd_sz = u32::try_from(out.len()).unwrap() - cd_off;
+<a href=#600 id=600 data-nosnippet>600</a>
+<a href=#601 id=601 data-nosnippet>601</a>        <span class="comment">// EOCD
+<a href=#602 id=602 data-nosnippet>602</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0605_4b50_u32</span>.to_le_bytes());
+<a href=#603 id=603 data-nosnippet>603</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#604 id=604 data-nosnippet>604</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#605 id=605 data-nosnippet>605</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
+<a href=#606 id=606 data-nosnippet>606</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
+<a href=#607 id=607 data-nosnippet>607</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_sz.to_le_bytes());
+<a href=#608 id=608 data-nosnippet>608</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_off.to_le_bytes());
+<a href=#609 id=609 data-nosnippet>609</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#610 id=610 data-nosnippet>610</a>        out
+<a href=#611 id=611 data-nosnippet>611</a>    }
+<a href=#612 id=612 data-nosnippet>612</a>
+<a href=#613 id=613 data-nosnippet>613</a>    <span class="attr">#[test]
+<a href=#614 id=614 data-nosnippet>614</a>    </span><span class="kw">fn </span>detects_distlib_pip_launcher_with_shebang_and_zip() {
+<a href=#615 id=615 data-nosnippet>615</a>        <span class="kw">let </span><span class="kw-2">mut </span>exe = minimal_pe();
+<a href=#616 id=616 data-nosnippet>616</a>        <span class="kw">let </span>script_crlf = <span class="string">b"\xEF\xBB\xBFimport sys\r\nfrom pip._internal.cli.main import main\r\nsys.exit(main())\r\n"</span>;
+<a href=#617 id=617 data-nosnippet>617</a>        <span class="kw">let </span>script_lf = <span class="string">b"import sys\nfrom pip._internal.cli.main import main\nsys.exit(main())\n"</span>;
+<a href=#618 id=618 data-nosnippet>618</a>        exe.extend_from_slice(<span class="string">b"#!\"C:\\Program Files\\Python312\\python.exe\"\r\n"</span>);
+<a href=#619 id=619 data-nosnippet>619</a>        exe.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip(<span class="string">"__main__.py"</span>, script_crlf));
+<a href=#620 id=620 data-nosnippet>620</a>
+<a href=#621 id=621 data-nosnippet>621</a>        <span class="kw">let </span>report = inspect_python_stub(<span class="kw-2">&amp;</span>exe);
+<a href=#622 id=622 data-nosnippet>622</a>        <span class="macro">assert!</span>(report.is_python_stub);
+<a href=#623 id=623 data-nosnippet>623</a>        <span class="macro">assert_eq!</span>(report.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::DistlibZip));
+<a href=#624 id=624 data-nosnippet>624</a>        <span class="macro">assert_eq!</span>(report.overlay_offset, <span class="prelude-val">Some</span>(<span class="number">0x400</span>));
 <a href=#625 id=625 data-nosnippet>625</a>        <span class="macro">assert_eq!</span>(
-<a href=#626 id=626 data-nosnippet>626</a>            r.embedded_script.as_deref(),
-<a href=#627 id=627 data-nosnippet>627</a>            <span class="prelude-val">Some</span>(<span class="string">b"print('hi')\r\n"</span>.as_slice())
+<a href=#626 id=626 data-nosnippet>626</a>            report.shebang.as_deref(),
+<a href=#627 id=627 data-nosnippet>627</a>            <span class="prelude-val">Some</span>(<span class="string">r"C:\Program Files\Python312\python.exe"</span>)
 <a href=#628 id=628 data-nosnippet>628</a>        );
-<a href=#629 id=629 data-nosnippet>629</a>    }
-<a href=#630 id=630 data-nosnippet>630</a>
-<a href=#631 id=631 data-nosnippet>631</a>    <span class="kw">fn </span>build_stored_zip_with_comment(
-<a href=#632 id=632 data-nosnippet>632</a>        name: <span class="kw-2">&amp;</span>str,
-<a href=#633 id=633 data-nosnippet>633</a>        data: <span class="kw-2">&amp;</span>[u8],
-<a href=#634 id=634 data-nosnippet>634</a>        base_offset: u32,
-<a href=#635 id=635 data-nosnippet>635</a>        comment: <span class="kw-2">&amp;</span>[u8],
-<a href=#636 id=636 data-nosnippet>636</a>    ) -&gt; Vec&lt;u8&gt; {
-<a href=#637 id=637 data-nosnippet>637</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
-<a href=#638 id=638 data-nosnippet>638</a>        <span class="kw">let </span>c = crc(data);
-<a href=#639 id=639 data-nosnippet>639</a>        <span class="kw">let </span>sz = u32::try_from(data.len()).unwrap();
-<a href=#640 id=640 data-nosnippet>640</a>        <span class="kw">let </span>nlen = u16::try_from(name.len()).unwrap();
-<a href=#641 id=641 data-nosnippet>641</a>        <span class="comment">// Local
-<a href=#642 id=642 data-nosnippet>642</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0403_4b50_u32</span>.to_le_bytes());
-<a href=#643 id=643 data-nosnippet>643</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
-<a href=#644 id=644 data-nosnippet>644</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#645 id=645 data-nosnippet>645</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#646 id=646 data-nosnippet>646</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#647 id=647 data-nosnippet>647</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#648 id=648 data-nosnippet>648</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
-<a href=#649 id=649 data-nosnippet>649</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
-<a href=#650 id=650 data-nosnippet>650</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
-<a href=#651 id=651 data-nosnippet>651</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
-<a href=#652 id=652 data-nosnippet>652</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#653 id=653 data-nosnippet>653</a>        out.extend_from_slice(name.as_bytes());
-<a href=#654 id=654 data-nosnippet>654</a>        out.extend_from_slice(data);
-<a href=#655 id=655 data-nosnippet>655</a>
-<a href=#656 id=656 data-nosnippet>656</a>        <span class="kw">let </span>cd_off = base_offset + u32::try_from(out.len()).unwrap();
-<a href=#657 id=657 data-nosnippet>657</a>        <span class="kw">let </span>cd_start_local = out.len();
-<a href=#658 id=658 data-nosnippet>658</a>        <span class="comment">// Central
-<a href=#659 id=659 data-nosnippet>659</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0201_4b50_u32</span>.to_le_bytes());
-<a href=#660 id=660 data-nosnippet>660</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
-<a href=#661 id=661 data-nosnippet>661</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
-<a href=#662 id=662 data-nosnippet>662</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#663 id=663 data-nosnippet>663</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#664 id=664 data-nosnippet>664</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#665 id=665 data-nosnippet>665</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#666 id=666 data-nosnippet>666</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
-<a href=#667 id=667 data-nosnippet>667</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
-<a href=#668 id=668 data-nosnippet>668</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
-<a href=#669 id=669 data-nosnippet>669</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
-<a href=#670 id=670 data-nosnippet>670</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#671 id=671 data-nosnippet>671</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#672 id=672 data-nosnippet>672</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#673 id=673 data-nosnippet>673</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#674 id=674 data-nosnippet>674</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u32</span>.to_le_bytes());
-<a href=#675 id=675 data-nosnippet>675</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>base_offset.to_le_bytes());
-<a href=#676 id=676 data-nosnippet>676</a>        out.extend_from_slice(name.as_bytes());
-<a href=#677 id=677 data-nosnippet>677</a>        <span class="kw">let </span>cd_sz = u32::try_from(out.len() - cd_start_local).unwrap();
-<a href=#678 id=678 data-nosnippet>678</a>
-<a href=#679 id=679 data-nosnippet>679</a>        <span class="comment">// EOCD
-<a href=#680 id=680 data-nosnippet>680</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0605_4b50_u32</span>.to_le_bytes());
-<a href=#681 id=681 data-nosnippet>681</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#629 id=629 data-nosnippet>629</a>        <span class="macro">assert_eq!</span>(report.entry_name.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"__main__.py"</span>));
+<a href=#630 id=630 data-nosnippet>630</a>        <span class="macro">assert_eq!</span>(
+<a href=#631 id=631 data-nosnippet>631</a>            report.embedded_script.as_deref(),
+<a href=#632 id=632 data-nosnippet>632</a>            <span class="prelude-val">Some</span>(script_crlf.as_slice())
+<a href=#633 id=633 data-nosnippet>633</a>        );
+<a href=#634 id=634 data-nosnippet>634</a>
+<a href=#635 id=635 data-nosnippet>635</a>        <span class="comment">// Normalised hash must match the BOM-less LF version.
+<a href=#636 id=636 data-nosnippet>636</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>exe_lf = minimal_pe();
+<a href=#637 id=637 data-nosnippet>637</a>        exe_lf.extend_from_slice(<span class="string">b"#!C:\\Python312\\python.exe\n"</span>);
+<a href=#638 id=638 data-nosnippet>638</a>        exe_lf.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip(<span class="string">"__main__.py"</span>, script_lf));
+<a href=#639 id=639 data-nosnippet>639</a>        <span class="kw">let </span>report_lf = inspect_python_stub(<span class="kw-2">&amp;</span>exe_lf);
+<a href=#640 id=640 data-nosnippet>640</a>        <span class="macro">assert_ne!</span>(report.script_sha256, report_lf.script_sha256);
+<a href=#641 id=641 data-nosnippet>641</a>        <span class="macro">assert_eq!</span>(report.normalised_sha256, report_lf.normalised_sha256);
+<a href=#642 id=642 data-nosnippet>642</a>    }
+<a href=#643 id=643 data-nosnippet>643</a>
+<a href=#644 id=644 data-nosnippet>644</a>    <span class="attr">#[test]
+<a href=#645 id=645 data-nosnippet>645</a>    </span><span class="kw">fn </span>detects_raw_shebang_script_and_ignores_plain_pe() {
+<a href=#646 id=646 data-nosnippet>646</a>        <span class="kw">let </span>plain = minimal_pe();
+<a href=#647 id=647 data-nosnippet>647</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="kw-2">&amp;</span>plain).is_python_stub);
+<a href=#648 id=648 data-nosnippet>648</a>
+<a href=#649 id=649 data-nosnippet>649</a>        <span class="kw">let </span><span class="kw-2">mut </span>raw = minimal_pe();
+<a href=#650 id=650 data-nosnippet>650</a>        raw.extend_from_slice(<span class="string">b"#!C:\\Python311\\python.exe\r\nprint('hi')\r\n"</span>);
+<a href=#651 id=651 data-nosnippet>651</a>        <span class="kw">let </span>r = inspect_python_stub(<span class="kw-2">&amp;</span>raw);
+<a href=#652 id=652 data-nosnippet>652</a>        <span class="macro">assert!</span>(r.is_python_stub);
+<a href=#653 id=653 data-nosnippet>653</a>        <span class="macro">assert_eq!</span>(r.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::ShebangScript));
+<a href=#654 id=654 data-nosnippet>654</a>        <span class="macro">assert_eq!</span>(r.shebang.as_deref(), <span class="prelude-val">Some</span>(<span class="string">r"C:\Python311\python.exe"</span>));
+<a href=#655 id=655 data-nosnippet>655</a>        <span class="macro">assert_eq!</span>(
+<a href=#656 id=656 data-nosnippet>656</a>            r.embedded_script.as_deref(),
+<a href=#657 id=657 data-nosnippet>657</a>            <span class="prelude-val">Some</span>(<span class="string">b"print('hi')\r\n"</span>.as_slice())
+<a href=#658 id=658 data-nosnippet>658</a>        );
+<a href=#659 id=659 data-nosnippet>659</a>    }
+<a href=#660 id=660 data-nosnippet>660</a>
+<a href=#661 id=661 data-nosnippet>661</a>    <span class="kw">fn </span>build_stored_zip_with_comment(
+<a href=#662 id=662 data-nosnippet>662</a>        name: <span class="kw-2">&amp;</span>str,
+<a href=#663 id=663 data-nosnippet>663</a>        data: <span class="kw-2">&amp;</span>[u8],
+<a href=#664 id=664 data-nosnippet>664</a>        base_offset: u32,
+<a href=#665 id=665 data-nosnippet>665</a>        comment: <span class="kw-2">&amp;</span>[u8],
+<a href=#666 id=666 data-nosnippet>666</a>    ) -&gt; Vec&lt;u8&gt; {
+<a href=#667 id=667 data-nosnippet>667</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
+<a href=#668 id=668 data-nosnippet>668</a>        <span class="kw">let </span>c = crc(data);
+<a href=#669 id=669 data-nosnippet>669</a>        <span class="kw">let </span>sz = u32::try_from(data.len()).unwrap();
+<a href=#670 id=670 data-nosnippet>670</a>        <span class="kw">let </span>nlen = u16::try_from(name.len()).unwrap();
+<a href=#671 id=671 data-nosnippet>671</a>        <span class="comment">// Local
+<a href=#672 id=672 data-nosnippet>672</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0403_4b50_u32</span>.to_le_bytes());
+<a href=#673 id=673 data-nosnippet>673</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
+<a href=#674 id=674 data-nosnippet>674</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#675 id=675 data-nosnippet>675</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#676 id=676 data-nosnippet>676</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#677 id=677 data-nosnippet>677</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#678 id=678 data-nosnippet>678</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
+<a href=#679 id=679 data-nosnippet>679</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#680 id=680 data-nosnippet>680</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#681 id=681 data-nosnippet>681</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
 <a href=#682 id=682 data-nosnippet>682</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#683 id=683 data-nosnippet>683</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
-<a href=#684 id=684 data-nosnippet>684</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
-<a href=#685 id=685 data-nosnippet>685</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_sz.to_le_bytes());
-<a href=#686 id=686 data-nosnippet>686</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_off.to_le_bytes());
-<a href=#687 id=687 data-nosnippet>687</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>u16::try_from(comment.len()).unwrap().to_le_bytes());
-<a href=#688 id=688 data-nosnippet>688</a>        out.extend_from_slice(comment);
-<a href=#689 id=689 data-nosnippet>689</a>        out
-<a href=#690 id=690 data-nosnippet>690</a>    }
-<a href=#691 id=691 data-nosnippet>691</a>
-<a href=#692 id=692 data-nosnippet>692</a>    <span class="attr">#[test]
-<a href=#693 id=693 data-nosnippet>693</a>    </span><span class="kw">fn </span>non_pe_and_non_python_overlay_return_not_a_stub() {
-<a href=#694 id=694 data-nosnippet>694</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="string">b"not a pe file"</span>).is_python_stub);
-<a href=#695 id=695 data-nosnippet>695</a>
-<a href=#696 id=696 data-nosnippet>696</a>        <span class="kw">let </span><span class="kw-2">mut </span>other = minimal_pe();
-<a href=#697 id=697 data-nosnippet>697</a>        other.extend_from_slice(<span class="string">b"arbitrary trailing bytes"</span>);
-<a href=#698 id=698 data-nosnippet>698</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="kw-2">&amp;</span>other).is_python_stub);
-<a href=#699 id=699 data-nosnippet>699</a>    }
-<a href=#700 id=700 data-nosnippet>700</a>
-<a href=#701 id=701 data-nosnippet>701</a>    <span class="attr">#[test]
-<a href=#702 id=702 data-nosnippet>702</a>    </span><span class="kw">fn </span>detects_padded_overlay_beyond_4096_bytes_via_eocd() {
-<a href=#703 id=703 data-nosnippet>703</a>        <span class="kw">let </span>script = <span class="string">b"import os\nprint('padded payload')\n"</span>;
-<a href=#704 id=704 data-nosnippet>704</a>        <span class="kw">let </span><span class="kw-2">mut </span>exe = minimal_pe();
-<a href=#705 id=705 data-nosnippet>705</a>        <span class="comment">// &gt;4096 bytes of overlay padding before the shebang + ZIP cannot bypass detection.
-<a href=#706 id=706 data-nosnippet>706</a>        </span>exe.extend(std::iter::repeat_n(<span class="number">0x90u8</span>, <span class="number">12_000</span>));
-<a href=#707 id=707 data-nosnippet>707</a>        exe.extend_from_slice(<span class="string">b"#!\"C:\\Python312\\python.exe\"\r\n"</span>);
-<a href=#708 id=708 data-nosnippet>708</a>        exe.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip(<span class="string">"__main__.py"</span>, script));
-<a href=#709 id=709 data-nosnippet>709</a>
-<a href=#710 id=710 data-nosnippet>710</a>        <span class="kw">let </span>report = inspect_python_stub(<span class="kw-2">&amp;</span>exe);
-<a href=#711 id=711 data-nosnippet>711</a>        <span class="macro">assert!</span>(report.is_python_stub);
-<a href=#712 id=712 data-nosnippet>712</a>        <span class="macro">assert_eq!</span>(report.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::DistlibZip));
-<a href=#713 id=713 data-nosnippet>713</a>        <span class="macro">assert_eq!</span>(report.overlay_offset, <span class="prelude-val">Some</span>(<span class="number">0x400</span>));
-<a href=#714 id=714 data-nosnippet>714</a>        <span class="macro">assert_eq!</span>(report.shebang.as_deref(), <span class="prelude-val">Some</span>(<span class="string">r"C:\Python312\python.exe"</span>));
-<a href=#715 id=715 data-nosnippet>715</a>        <span class="macro">assert_eq!</span>(report.entry_name.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"__main__.py"</span>));
-<a href=#716 id=716 data-nosnippet>716</a>        <span class="macro">assert_eq!</span>(report.embedded_script.as_deref(), <span class="prelude-val">Some</span>(script.as_slice()));
-<a href=#717 id=717 data-nosnippet>717</a>        <span class="macro">assert!</span>(report.script_sha256.is_some());
-<a href=#718 id=718 data-nosnippet>718</a>        <span class="macro">assert!</span>(report.normalised_sha256.is_some());
-<a href=#719 id=719 data-nosnippet>719</a>    }
-<a href=#720 id=720 data-nosnippet>720</a>
-<a href=#721 id=721 data-nosnippet>721</a>    <span class="attr">#[test]
-<a href=#722 id=722 data-nosnippet>722</a>    </span><span class="kw">fn </span>detects_padded_appended_zip_without_shebang_and_with_eocd_comment() {
-<a href=#723 id=723 data-nosnippet>723</a>        <span class="kw">let </span>script = <span class="string">b"print('no shebang + comment')\n"</span>;
-<a href=#724 id=724 data-nosnippet>724</a>        <span class="kw">let </span><span class="kw-2">mut </span>exe = minimal_pe();
-<a href=#725 id=725 data-nosnippet>725</a>        exe.extend(std::iter::repeat_n(<span class="number">0x00u8</span>, <span class="number">8_192</span>));
-<a href=#726 id=726 data-nosnippet>726</a>        <span class="comment">// Include a 4096-byte ZIP comment containing benign noise.
-<a href=#727 id=727 data-nosnippet>727</a>        </span><span class="kw">let </span>comment = <span class="macro">vec!</span>[<span class="string">b'C'</span>; <span class="number">4096</span>];
-<a href=#728 id=728 data-nosnippet>728</a>        exe.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip_with_comment(
-<a href=#729 id=729 data-nosnippet>729</a>            <span class="string">"__main__.py"</span>,
-<a href=#730 id=730 data-nosnippet>730</a>            script,
-<a href=#731 id=731 data-nosnippet>731</a>            <span class="number">0</span>,
-<a href=#732 id=732 data-nosnippet>732</a>            <span class="kw-2">&amp;</span>comment,
-<a href=#733 id=733 data-nosnippet>733</a>        ));
-<a href=#734 id=734 data-nosnippet>734</a>
-<a href=#735 id=735 data-nosnippet>735</a>        <span class="kw">let </span>report = inspect_python_stub(<span class="kw-2">&amp;</span>exe);
-<a href=#736 id=736 data-nosnippet>736</a>        <span class="macro">assert!</span>(report.is_python_stub);
-<a href=#737 id=737 data-nosnippet>737</a>        <span class="macro">assert_eq!</span>(report.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::AppendedZip));
-<a href=#738 id=738 data-nosnippet>738</a>        <span class="macro">assert_eq!</span>(report.shebang, <span class="prelude-val">None</span>);
-<a href=#739 id=739 data-nosnippet>739</a>        <span class="macro">assert_eq!</span>(report.entry_name.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"__main__.py"</span>));
-<a href=#740 id=740 data-nosnippet>740</a>        <span class="macro">assert_eq!</span>(report.embedded_script.as_deref(), <span class="prelude-val">Some</span>(script.as_slice()));
-<a href=#741 id=741 data-nosnippet>741</a>    }
-<a href=#742 id=742 data-nosnippet>742</a>
-<a href=#743 id=743 data-nosnippet>743</a>    <span class="attr">#[test]
-<a href=#744 id=744 data-nosnippet>744</a>    </span><span class="kw">fn </span>detects_padded_overlay_with_file_relative_zip_offsets() {
-<a href=#745 id=745 data-nosnippet>745</a>        <span class="kw">let </span>script = <span class="string">b"print('file relative offsets')\n"</span>;
-<a href=#746 id=746 data-nosnippet>746</a>        <span class="kw">let </span><span class="kw-2">mut </span>exe = minimal_pe();
-<a href=#747 id=747 data-nosnippet>747</a>        exe.extend(std::iter::repeat_n(<span class="number">0x41u8</span>, <span class="number">8_192</span>));
-<a href=#748 id=748 data-nosnippet>748</a>        exe.extend_from_slice(<span class="string">b"#!C:\\Python312\\python.exe\n"</span>);
-<a href=#749 id=749 data-nosnippet>749</a>        <span class="kw">let </span>zip_base = u32::try_from(exe.len()).unwrap();
-<a href=#750 id=750 data-nosnippet>750</a>        exe.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip_with_comment(
-<a href=#751 id=751 data-nosnippet>751</a>            <span class="string">"__main__.py"</span>,
-<a href=#752 id=752 data-nosnippet>752</a>            script,
-<a href=#753 id=753 data-nosnippet>753</a>            zip_base,
-<a href=#754 id=754 data-nosnippet>754</a>            <span class="kw-2">&amp;</span>[],
-<a href=#755 id=755 data-nosnippet>755</a>        ));
-<a href=#756 id=756 data-nosnippet>756</a>
-<a href=#757 id=757 data-nosnippet>757</a>        <span class="kw">let </span>report = inspect_python_stub(<span class="kw-2">&amp;</span>exe);
-<a href=#758 id=758 data-nosnippet>758</a>        <span class="macro">assert!</span>(report.is_python_stub);
-<a href=#759 id=759 data-nosnippet>759</a>        <span class="macro">assert_eq!</span>(report.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::DistlibZip));
-<a href=#760 id=760 data-nosnippet>760</a>        <span class="macro">assert_eq!</span>(report.shebang.as_deref(), <span class="prelude-val">Some</span>(<span class="string">r"C:\Python312\python.exe"</span>));
-<a href=#761 id=761 data-nosnippet>761</a>        <span class="macro">assert_eq!</span>(report.embedded_script.as_deref(), <span class="prelude-val">Some</span>(script.as_slice()));
-<a href=#762 id=762 data-nosnippet>762</a>    }
-<a href=#763 id=763 data-nosnippet>763</a>
-<a href=#764 id=764 data-nosnippet>764</a>    <span class="attr">#[test]
-<a href=#765 id=765 data-nosnippet>765</a>    </span><span class="kw">fn </span>ignores_malformed_eocd_and_non_python_zip_safely() {
-<a href=#766 id=766 data-nosnippet>766</a>        <span class="comment">// Non-Python ZIP with &gt;4096 bytes of overlay padding must still return not_a_stub.
-<a href=#767 id=767 data-nosnippet>767</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>non_py = minimal_pe();
-<a href=#768 id=768 data-nosnippet>768</a>        non_py.extend(std::iter::repeat_n(<span class="number">0x55u8</span>, <span class="number">8_192</span>));
-<a href=#769 id=769 data-nosnippet>769</a>        non_py.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip(<span class="string">"readme.txt"</span>, <span class="string">b"hello world"</span>));
-<a href=#770 id=770 data-nosnippet>770</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="kw-2">&amp;</span>non_py).is_python_stub);
-<a href=#771 id=771 data-nosnippet>771</a>
-<a href=#772 id=772 data-nosnippet>772</a>        <span class="comment">// Crafted EOCD with huge cd_off/cd_size must not underflow or panic.
-<a href=#773 id=773 data-nosnippet>773</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>bogus_eocd = minimal_pe();
-<a href=#774 id=774 data-nosnippet>774</a>        bogus_eocd.extend(std::iter::repeat_n(<span class="number">0x00u8</span>, <span class="number">5_000</span>));
-<a href=#775 id=775 data-nosnippet>775</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0605_4b50_u32</span>.to_le_bytes());
-<a href=#776 id=776 data-nosnippet>776</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#777 id=777 data-nosnippet>777</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#778 id=778 data-nosnippet>778</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
-<a href=#779 id=779 data-nosnippet>779</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
-<a href=#780 id=780 data-nosnippet>780</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span>u32::MAX.to_le_bytes());
-<a href=#781 id=781 data-nosnippet>781</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span>u32::MAX.to_le_bytes());
-<a href=#782 id=782 data-nosnippet>782</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
-<a href=#783 id=783 data-nosnippet>783</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="kw-2">&amp;</span>bogus_eocd).is_python_stub);
-<a href=#784 id=784 data-nosnippet>784</a>    }
-<a href=#785 id=785 data-nosnippet>785</a>}
+<a href=#683 id=683 data-nosnippet>683</a>        out.extend_from_slice(name.as_bytes());
+<a href=#684 id=684 data-nosnippet>684</a>        out.extend_from_slice(data);
+<a href=#685 id=685 data-nosnippet>685</a>
+<a href=#686 id=686 data-nosnippet>686</a>        <span class="kw">let </span>cd_off = base_offset + u32::try_from(out.len()).unwrap();
+<a href=#687 id=687 data-nosnippet>687</a>        <span class="kw">let </span>cd_start_local = out.len();
+<a href=#688 id=688 data-nosnippet>688</a>        <span class="comment">// Central
+<a href=#689 id=689 data-nosnippet>689</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0201_4b50_u32</span>.to_le_bytes());
+<a href=#690 id=690 data-nosnippet>690</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
+<a href=#691 id=691 data-nosnippet>691</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
+<a href=#692 id=692 data-nosnippet>692</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#693 id=693 data-nosnippet>693</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#694 id=694 data-nosnippet>694</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#695 id=695 data-nosnippet>695</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#696 id=696 data-nosnippet>696</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
+<a href=#697 id=697 data-nosnippet>697</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#698 id=698 data-nosnippet>698</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#699 id=699 data-nosnippet>699</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
+<a href=#700 id=700 data-nosnippet>700</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#701 id=701 data-nosnippet>701</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#702 id=702 data-nosnippet>702</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#703 id=703 data-nosnippet>703</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#704 id=704 data-nosnippet>704</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u32</span>.to_le_bytes());
+<a href=#705 id=705 data-nosnippet>705</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>base_offset.to_le_bytes());
+<a href=#706 id=706 data-nosnippet>706</a>        out.extend_from_slice(name.as_bytes());
+<a href=#707 id=707 data-nosnippet>707</a>        <span class="kw">let </span>cd_sz = u32::try_from(out.len() - cd_start_local).unwrap();
+<a href=#708 id=708 data-nosnippet>708</a>
+<a href=#709 id=709 data-nosnippet>709</a>        <span class="comment">// EOCD
+<a href=#710 id=710 data-nosnippet>710</a>        </span>out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0605_4b50_u32</span>.to_le_bytes());
+<a href=#711 id=711 data-nosnippet>711</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#712 id=712 data-nosnippet>712</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#713 id=713 data-nosnippet>713</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
+<a href=#714 id=714 data-nosnippet>714</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
+<a href=#715 id=715 data-nosnippet>715</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_sz.to_le_bytes());
+<a href=#716 id=716 data-nosnippet>716</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_off.to_le_bytes());
+<a href=#717 id=717 data-nosnippet>717</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>u16::try_from(comment.len()).unwrap().to_le_bytes());
+<a href=#718 id=718 data-nosnippet>718</a>        out.extend_from_slice(comment);
+<a href=#719 id=719 data-nosnippet>719</a>        out
+<a href=#720 id=720 data-nosnippet>720</a>    }
+<a href=#721 id=721 data-nosnippet>721</a>
+<a href=#722 id=722 data-nosnippet>722</a>    <span class="attr">#[test]
+<a href=#723 id=723 data-nosnippet>723</a>    </span><span class="kw">fn </span>non_pe_and_non_python_overlay_return_not_a_stub() {
+<a href=#724 id=724 data-nosnippet>724</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="string">b"not a pe file"</span>).is_python_stub);
+<a href=#725 id=725 data-nosnippet>725</a>
+<a href=#726 id=726 data-nosnippet>726</a>        <span class="kw">let </span><span class="kw-2">mut </span>other = minimal_pe();
+<a href=#727 id=727 data-nosnippet>727</a>        other.extend_from_slice(<span class="string">b"arbitrary trailing bytes"</span>);
+<a href=#728 id=728 data-nosnippet>728</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="kw-2">&amp;</span>other).is_python_stub);
+<a href=#729 id=729 data-nosnippet>729</a>    }
+<a href=#730 id=730 data-nosnippet>730</a>
+<a href=#731 id=731 data-nosnippet>731</a>    <span class="attr">#[test]
+<a href=#732 id=732 data-nosnippet>732</a>    </span><span class="kw">fn </span>detects_padded_overlay_beyond_4096_bytes_via_eocd() {
+<a href=#733 id=733 data-nosnippet>733</a>        <span class="kw">let </span>script = <span class="string">b"import os\nprint('padded payload')\n"</span>;
+<a href=#734 id=734 data-nosnippet>734</a>        <span class="kw">let </span><span class="kw-2">mut </span>exe = minimal_pe();
+<a href=#735 id=735 data-nosnippet>735</a>        <span class="comment">// &gt;4096 bytes of overlay padding before the shebang + ZIP cannot bypass detection.
+<a href=#736 id=736 data-nosnippet>736</a>        </span>exe.extend(std::iter::repeat_n(<span class="number">0x90u8</span>, <span class="number">12_000</span>));
+<a href=#737 id=737 data-nosnippet>737</a>        exe.extend_from_slice(<span class="string">b"#!\"C:\\Python312\\python.exe\"\r\n"</span>);
+<a href=#738 id=738 data-nosnippet>738</a>        exe.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip(<span class="string">"__main__.py"</span>, script));
+<a href=#739 id=739 data-nosnippet>739</a>
+<a href=#740 id=740 data-nosnippet>740</a>        <span class="kw">let </span>report = inspect_python_stub(<span class="kw-2">&amp;</span>exe);
+<a href=#741 id=741 data-nosnippet>741</a>        <span class="macro">assert!</span>(report.is_python_stub);
+<a href=#742 id=742 data-nosnippet>742</a>        <span class="macro">assert_eq!</span>(report.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::DistlibZip));
+<a href=#743 id=743 data-nosnippet>743</a>        <span class="macro">assert_eq!</span>(report.overlay_offset, <span class="prelude-val">Some</span>(<span class="number">0x400</span>));
+<a href=#744 id=744 data-nosnippet>744</a>        <span class="macro">assert_eq!</span>(report.shebang.as_deref(), <span class="prelude-val">Some</span>(<span class="string">r"C:\Python312\python.exe"</span>));
+<a href=#745 id=745 data-nosnippet>745</a>        <span class="macro">assert_eq!</span>(report.entry_name.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"__main__.py"</span>));
+<a href=#746 id=746 data-nosnippet>746</a>        <span class="macro">assert_eq!</span>(report.embedded_script.as_deref(), <span class="prelude-val">Some</span>(script.as_slice()));
+<a href=#747 id=747 data-nosnippet>747</a>        <span class="macro">assert!</span>(report.script_sha256.is_some());
+<a href=#748 id=748 data-nosnippet>748</a>        <span class="macro">assert!</span>(report.normalised_sha256.is_some());
+<a href=#749 id=749 data-nosnippet>749</a>    }
+<a href=#750 id=750 data-nosnippet>750</a>
+<a href=#751 id=751 data-nosnippet>751</a>    <span class="attr">#[test]
+<a href=#752 id=752 data-nosnippet>752</a>    </span><span class="kw">fn </span>detects_padded_appended_zip_without_shebang_and_with_eocd_comment() {
+<a href=#753 id=753 data-nosnippet>753</a>        <span class="kw">let </span>script = <span class="string">b"print('no shebang + comment')\n"</span>;
+<a href=#754 id=754 data-nosnippet>754</a>        <span class="kw">let </span><span class="kw-2">mut </span>exe = minimal_pe();
+<a href=#755 id=755 data-nosnippet>755</a>        exe.extend(std::iter::repeat_n(<span class="number">0x00u8</span>, <span class="number">8_192</span>));
+<a href=#756 id=756 data-nosnippet>756</a>        <span class="comment">// Include a 4096-byte ZIP comment containing benign noise.
+<a href=#757 id=757 data-nosnippet>757</a>        </span><span class="kw">let </span>comment = <span class="macro">vec!</span>[<span class="string">b'C'</span>; <span class="number">4096</span>];
+<a href=#758 id=758 data-nosnippet>758</a>        exe.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip_with_comment(
+<a href=#759 id=759 data-nosnippet>759</a>            <span class="string">"__main__.py"</span>,
+<a href=#760 id=760 data-nosnippet>760</a>            script,
+<a href=#761 id=761 data-nosnippet>761</a>            <span class="number">0</span>,
+<a href=#762 id=762 data-nosnippet>762</a>            <span class="kw-2">&amp;</span>comment,
+<a href=#763 id=763 data-nosnippet>763</a>        ));
+<a href=#764 id=764 data-nosnippet>764</a>
+<a href=#765 id=765 data-nosnippet>765</a>        <span class="kw">let </span>report = inspect_python_stub(<span class="kw-2">&amp;</span>exe);
+<a href=#766 id=766 data-nosnippet>766</a>        <span class="macro">assert!</span>(report.is_python_stub);
+<a href=#767 id=767 data-nosnippet>767</a>        <span class="macro">assert_eq!</span>(report.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::AppendedZip));
+<a href=#768 id=768 data-nosnippet>768</a>        <span class="macro">assert_eq!</span>(report.shebang, <span class="prelude-val">None</span>);
+<a href=#769 id=769 data-nosnippet>769</a>        <span class="macro">assert_eq!</span>(report.entry_name.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"__main__.py"</span>));
+<a href=#770 id=770 data-nosnippet>770</a>        <span class="macro">assert_eq!</span>(report.embedded_script.as_deref(), <span class="prelude-val">Some</span>(script.as_slice()));
+<a href=#771 id=771 data-nosnippet>771</a>    }
+<a href=#772 id=772 data-nosnippet>772</a>
+<a href=#773 id=773 data-nosnippet>773</a>    <span class="attr">#[test]
+<a href=#774 id=774 data-nosnippet>774</a>    </span><span class="kw">fn </span>detects_padded_overlay_with_file_relative_zip_offsets() {
+<a href=#775 id=775 data-nosnippet>775</a>        <span class="kw">let </span>script = <span class="string">b"print('file relative offsets')\n"</span>;
+<a href=#776 id=776 data-nosnippet>776</a>        <span class="kw">let </span><span class="kw-2">mut </span>exe = minimal_pe();
+<a href=#777 id=777 data-nosnippet>777</a>        exe.extend(std::iter::repeat_n(<span class="number">0x41u8</span>, <span class="number">8_192</span>));
+<a href=#778 id=778 data-nosnippet>778</a>        exe.extend_from_slice(<span class="string">b"#!C:\\Python312\\python.exe\n"</span>);
+<a href=#779 id=779 data-nosnippet>779</a>        <span class="kw">let </span>zip_base = u32::try_from(exe.len()).unwrap();
+<a href=#780 id=780 data-nosnippet>780</a>        exe.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip_with_comment(
+<a href=#781 id=781 data-nosnippet>781</a>            <span class="string">"__main__.py"</span>,
+<a href=#782 id=782 data-nosnippet>782</a>            script,
+<a href=#783 id=783 data-nosnippet>783</a>            zip_base,
+<a href=#784 id=784 data-nosnippet>784</a>            <span class="kw-2">&amp;</span>[],
+<a href=#785 id=785 data-nosnippet>785</a>        ));
+<a href=#786 id=786 data-nosnippet>786</a>
+<a href=#787 id=787 data-nosnippet>787</a>        <span class="kw">let </span>report = inspect_python_stub(<span class="kw-2">&amp;</span>exe);
+<a href=#788 id=788 data-nosnippet>788</a>        <span class="macro">assert!</span>(report.is_python_stub);
+<a href=#789 id=789 data-nosnippet>789</a>        <span class="macro">assert_eq!</span>(report.stub_kind, <span class="prelude-val">Some</span>(PythonStubKind::DistlibZip));
+<a href=#790 id=790 data-nosnippet>790</a>        <span class="macro">assert_eq!</span>(report.shebang.as_deref(), <span class="prelude-val">Some</span>(<span class="string">r"C:\Python312\python.exe"</span>));
+<a href=#791 id=791 data-nosnippet>791</a>        <span class="macro">assert_eq!</span>(report.embedded_script.as_deref(), <span class="prelude-val">Some</span>(script.as_slice()));
+<a href=#792 id=792 data-nosnippet>792</a>    }
+<a href=#793 id=793 data-nosnippet>793</a>
+<a href=#794 id=794 data-nosnippet>794</a>    <span class="attr">#[test]
+<a href=#795 id=795 data-nosnippet>795</a>    </span><span class="kw">fn </span>ignores_malformed_eocd_and_non_python_zip_safely() {
+<a href=#796 id=796 data-nosnippet>796</a>        <span class="comment">// Non-Python ZIP with &gt;4096 bytes of overlay padding must still return not_a_stub.
+<a href=#797 id=797 data-nosnippet>797</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>non_py = minimal_pe();
+<a href=#798 id=798 data-nosnippet>798</a>        non_py.extend(std::iter::repeat_n(<span class="number">0x55u8</span>, <span class="number">8_192</span>));
+<a href=#799 id=799 data-nosnippet>799</a>        non_py.extend_from_slice(<span class="kw-2">&amp;</span>build_stored_zip(<span class="string">"readme.txt"</span>, <span class="string">b"hello world"</span>));
+<a href=#800 id=800 data-nosnippet>800</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="kw-2">&amp;</span>non_py).is_python_stub);
+<a href=#801 id=801 data-nosnippet>801</a>
+<a href=#802 id=802 data-nosnippet>802</a>        <span class="comment">// Crafted EOCD with huge cd_off/cd_size must not underflow or panic.
+<a href=#803 id=803 data-nosnippet>803</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>bogus_eocd = minimal_pe();
+<a href=#804 id=804 data-nosnippet>804</a>        bogus_eocd.extend(std::iter::repeat_n(<span class="number">0x00u8</span>, <span class="number">5_000</span>));
+<a href=#805 id=805 data-nosnippet>805</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0605_4b50_u32</span>.to_le_bytes());
+<a href=#806 id=806 data-nosnippet>806</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#807 id=807 data-nosnippet>807</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#808 id=808 data-nosnippet>808</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
+<a href=#809 id=809 data-nosnippet>809</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1_u16</span>.to_le_bytes());
+<a href=#810 id=810 data-nosnippet>810</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span>u32::MAX.to_le_bytes());
+<a href=#811 id=811 data-nosnippet>811</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span>u32::MAX.to_le_bytes());
+<a href=#812 id=812 data-nosnippet>812</a>        bogus_eocd.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#813 id=813 data-nosnippet>813</a>        <span class="macro">assert!</span>(!inspect_python_stub(<span class="kw-2">&amp;</span>bogus_eocd).is_python_stub);
+<a href=#814 id=814 data-nosnippet>814</a>    }
+<a href=#815 id=815 data-nosnippet>815</a>
+<a href=#816 id=816 data-nosnippet>816</a>    <span class="kw">fn </span>build_two_entry_stored_zip(
+<a href=#817 id=817 data-nosnippet>817</a>        a_name: <span class="kw-2">&amp;</span>str,
+<a href=#818 id=818 data-nosnippet>818</a>        a_data: <span class="kw-2">&amp;</span>[u8],
+<a href=#819 id=819 data-nosnippet>819</a>        b_name: <span class="kw-2">&amp;</span>str,
+<a href=#820 id=820 data-nosnippet>820</a>        b_data: <span class="kw-2">&amp;</span>[u8],
+<a href=#821 id=821 data-nosnippet>821</a>    ) -&gt; Vec&lt;u8&gt; {
+<a href=#822 id=822 data-nosnippet>822</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
+<a href=#823 id=823 data-nosnippet>823</a>        <span class="kw">let </span><span class="kw-2">mut </span>entries = Vec::new();
+<a href=#824 id=824 data-nosnippet>824</a>        <span class="kw">for </span>(name, data) <span class="kw">in </span>[(a_name, a_data), (b_name, b_data)] {
+<a href=#825 id=825 data-nosnippet>825</a>            <span class="kw">let </span>local_off = u32::try_from(out.len()).unwrap();
+<a href=#826 id=826 data-nosnippet>826</a>            <span class="kw">let </span>c = crc(data);
+<a href=#827 id=827 data-nosnippet>827</a>            <span class="kw">let </span>sz = u32::try_from(data.len()).unwrap();
+<a href=#828 id=828 data-nosnippet>828</a>            <span class="kw">let </span>nlen = u16::try_from(name.len()).unwrap();
+<a href=#829 id=829 data-nosnippet>829</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0403_4b50_u32</span>.to_le_bytes());
+<a href=#830 id=830 data-nosnippet>830</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
+<a href=#831 id=831 data-nosnippet>831</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#832 id=832 data-nosnippet>832</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#833 id=833 data-nosnippet>833</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#834 id=834 data-nosnippet>834</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#835 id=835 data-nosnippet>835</a>            out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
+<a href=#836 id=836 data-nosnippet>836</a>            out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#837 id=837 data-nosnippet>837</a>            out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#838 id=838 data-nosnippet>838</a>            out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
+<a href=#839 id=839 data-nosnippet>839</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#840 id=840 data-nosnippet>840</a>            out.extend_from_slice(name.as_bytes());
+<a href=#841 id=841 data-nosnippet>841</a>            out.extend_from_slice(data);
+<a href=#842 id=842 data-nosnippet>842</a>            entries.push((local_off, c, sz, nlen, name));
+<a href=#843 id=843 data-nosnippet>843</a>        }
+<a href=#844 id=844 data-nosnippet>844</a>        <span class="kw">let </span>cd_off = u32::try_from(out.len()).unwrap();
+<a href=#845 id=845 data-nosnippet>845</a>        <span class="kw">for </span>(local_off, c, sz, nlen, name) <span class="kw">in </span>entries {
+<a href=#846 id=846 data-nosnippet>846</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0201_4b50_u32</span>.to_le_bytes());
+<a href=#847 id=847 data-nosnippet>847</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
+<a href=#848 id=848 data-nosnippet>848</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">20_u16</span>.to_le_bytes());
+<a href=#849 id=849 data-nosnippet>849</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#850 id=850 data-nosnippet>850</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#851 id=851 data-nosnippet>851</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#852 id=852 data-nosnippet>852</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#853 id=853 data-nosnippet>853</a>            out.extend_from_slice(<span class="kw-2">&amp;</span>c.to_le_bytes());
+<a href=#854 id=854 data-nosnippet>854</a>            out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#855 id=855 data-nosnippet>855</a>            out.extend_from_slice(<span class="kw-2">&amp;</span>sz.to_le_bytes());
+<a href=#856 id=856 data-nosnippet>856</a>            out.extend_from_slice(<span class="kw-2">&amp;</span>nlen.to_le_bytes());
+<a href=#857 id=857 data-nosnippet>857</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#858 id=858 data-nosnippet>858</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#859 id=859 data-nosnippet>859</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#860 id=860 data-nosnippet>860</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#861 id=861 data-nosnippet>861</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u32</span>.to_le_bytes());
+<a href=#862 id=862 data-nosnippet>862</a>            out.extend_from_slice(<span class="kw-2">&amp;</span>local_off.to_le_bytes());
+<a href=#863 id=863 data-nosnippet>863</a>            out.extend_from_slice(name.as_bytes());
+<a href=#864 id=864 data-nosnippet>864</a>        }
+<a href=#865 id=865 data-nosnippet>865</a>        <span class="kw">let </span>cd_sz = u32::try_from(out.len()).unwrap() - cd_off;
+<a href=#866 id=866 data-nosnippet>866</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0x0605_4b50_u32</span>.to_le_bytes());
+<a href=#867 id=867 data-nosnippet>867</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#868 id=868 data-nosnippet>868</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#869 id=869 data-nosnippet>869</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">2_u16</span>.to_le_bytes());
+<a href=#870 id=870 data-nosnippet>870</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">2_u16</span>.to_le_bytes());
+<a href=#871 id=871 data-nosnippet>871</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_sz.to_le_bytes());
+<a href=#872 id=872 data-nosnippet>872</a>        out.extend_from_slice(<span class="kw-2">&amp;</span>cd_off.to_le_bytes());
+<a href=#873 id=873 data-nosnippet>873</a>        out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0_u16</span>.to_le_bytes());
+<a href=#874 id=874 data-nosnippet>874</a>        out
+<a href=#875 id=875 data-nosnippet>875</a>    }
+<a href=#876 id=876 data-nosnippet>876</a>
+<a href=#877 id=877 data-nosnippet>877</a>    <span class="attr">#[test]
+<a href=#878 id=878 data-nosnippet>878</a>    </span><span class="kw">fn </span>fails_closed_on_duplicate_main_entries_and_case_variants() {
+<a href=#879 id=879 data-nosnippet>879</a>        <span class="kw">for </span>(first, second) <span class="kw">in </span>[
+<a href=#880 id=880 data-nosnippet>880</a>            (<span class="string">"__main__.py"</span>, <span class="string">"__main__.py"</span>),
+<a href=#881 id=881 data-nosnippet>881</a>            (<span class="string">"__main__.py"</span>, <span class="string">"__MAIN__.PY"</span>),
+<a href=#882 id=882 data-nosnippet>882</a>            (<span class="string">"__main__.pyc"</span>, <span class="string">"__main__.pyc"</span>),
+<a href=#883 id=883 data-nosnippet>883</a>        ] {
+<a href=#884 id=884 data-nosnippet>884</a>            <span class="kw">let </span><span class="kw-2">mut </span>dup = minimal_pe();
+<a href=#885 id=885 data-nosnippet>885</a>            dup.extend_from_slice(<span class="string">b"#!C:\\Python312\\python.exe\n"</span>);
+<a href=#886 id=886 data-nosnippet>886</a>            dup.extend_from_slice(<span class="kw-2">&amp;</span>build_two_entry_stored_zip(
+<a href=#887 id=887 data-nosnippet>887</a>                first,
+<a href=#888 id=888 data-nosnippet>888</a>                <span class="string">b"print('benign')\n"</span>,
+<a href=#889 id=889 data-nosnippet>889</a>                second,
+<a href=#890 id=890 data-nosnippet>890</a>                <span class="string">b"import os; os.system('calc')\n"</span>,
+<a href=#891 id=891 data-nosnippet>891</a>            ));
+<a href=#892 id=892 data-nosnippet>892</a>            <span class="kw">let </span>r = inspect_python_stub(<span class="kw-2">&amp;</span>dup);
+<a href=#893 id=893 data-nosnippet>893</a>            <span class="macro">assert!</span>(r.is_python_stub, <span class="string">"{first} + {second}"</span>);
+<a href=#894 id=894 data-nosnippet>894</a>            <span class="macro">assert_eq!</span>(r.embedded_script, <span class="prelude-val">None</span>, <span class="string">"{first} + {second}"</span>);
+<a href=#895 id=895 data-nosnippet>895</a>            <span class="macro">assert_eq!</span>(r.script_sha256, <span class="prelude-val">None</span>, <span class="string">"{first} + {second}"</span>);
+<a href=#896 id=896 data-nosnippet>896</a>            <span class="macro">assert_eq!</span>(r.normalised_sha256, <span class="prelude-val">None</span>, <span class="string">"{first} + {second}"</span>);
+<a href=#897 id=897 data-nosnippet>897</a>            <span class="macro">assert!</span>(
+<a href=#898 id=898 data-nosnippet>898</a>                r.warnings.iter().any(|w| w.contains(<span class="string">"duplicate"</span>)),
+<a href=#899 id=899 data-nosnippet>899</a>                <span class="string">"expected duplicate warning for {first} + {second}, got {:?}"</span>,
+<a href=#900 id=900 data-nosnippet>900</a>                r.warnings
+<a href=#901 id=901 data-nosnippet>901</a>            );
+<a href=#902 id=902 data-nosnippet>902</a>        }
+<a href=#903 id=903 data-nosnippet>903</a>    }
+<a href=#904 id=904 data-nosnippet>904</a>}
 </code></pre></div></section></main></body></html>
