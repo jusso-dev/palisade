@@ -405,7 +405,16 @@ impl CompiledSection {
         }
         for e in &self.entries {
             // The section's location and the entry's both gate the entry.
-            let entry_loc = location.entries.get(e.index).copied().unwrap_or(Tri::Match);
+            let default_entry_loc = if e.location.is_empty() {
+                Tri::Match
+            } else {
+                Tri::Unknown
+            };
+            let entry_loc = location
+                .entries
+                .get(e.index)
+                .copied()
+                .unwrap_or(default_entry_loc);
             // (A section that does not match returned above.)
             let combined = match (location.section, entry_loc) {
                 (Tri::Match, Tri::Match) => Tri::Match,

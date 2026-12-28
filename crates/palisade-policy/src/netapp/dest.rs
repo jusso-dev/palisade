@@ -98,8 +98,13 @@ impl CompiledIntranet {
         }
         let mut suffixes = Vec::with_capacity(def.domain_suffixes.len());
         for s in &def.domain_suffixes {
-            let folded = fold_host(s.trim_start_matches("*.").trim_start_matches('.'));
-            if !valid_host(&folded) {
+            let trimmed = s.trim();
+            let stripped = trimmed
+                .strip_prefix("*.")
+                .or_else(|| trimmed.strip_prefix('.'))
+                .unwrap_or(trimmed);
+            let folded = fold_host(stripped);
+            if !valid_host(&folded) || folded.contains(['*', '?']) {
                 return Err(format!("`{s}` is not a domain suffix"));
             }
             suffixes.push(folded);
@@ -193,11 +198,15 @@ impl HostPattern {
     ///
     /// Returns why the value is not a host name pattern.
     pub fn compile(value: &str, include_subdomains: bool) -> Result<Self, String> {
-        let v = fold_host(value);
-        if v == "*" {
+        let trimmed = value.trim();
+        if trimmed == "*" {
             return Ok(Self::Any);
         }
-        if !valid_host(&v) {
+        if trimmed.starts_with("*.") && trimmed.trim_end_matches('.').eq("*") {
+            return Err(format!("`{value}` is not a host name"));
+        }
+        let v = fold_host(trimmed);
+        if !valid_host(&v) || v == "*" {
             return Err(format!("`{value}` is not a host name"));
         }
         if let Some(rest) = v.strip_prefix("*.")
@@ -232,6 +241,9 @@ impl HostPattern {
 /// separators after the leading `\\`.
 #[must_use]
 pub fn fold_unc(path: &str) -> Option<String> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
     let p = path.trim().replace('/', "\\");
     let rest = p.strip_prefix("\\\\")?;
     let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
@@ -435,13 +447,28 @@ mod tests {
         }
         assert_eq!(NetScope::parse(" Link_Local "), Some(NetScope::LinkLocal));
         assert_eq!(NetScope::parse("dmz"), None);
-        assert!(
-            CompiledIntranet::compile(&IntranetDefinition {
-                domain_suffixes: vec!["not a suffix".into()],
-                ..IntranetDefinition::default()
-            })
-            .is_err()
-        );
+        for bad in [
+            "not a suffix",
+            "*",
+            "*.corp.*",
+            "a?b.example",
+            "..corp.example",
+        ] {
+            assert!(
+                CompiledIntranet::compile(&IntranetDefinition {
+                    domain_suffixes: vec![bad.into()],
+                    ..IntranetDefinition::default()
+                })
+                .is_err(),
+                "{bad}"
+            );
+        }
+        let spaced = CompiledIntranet::compile(&IntranetDefinition {
+            domain_suffixes: vec!["  *.Corp.Example.  ".into()],
+            ..IntranetDefinition::default()
+        })
+        .unwrap();
+        assert!(spaced.name_is_intranet("git.corp.example"));
     }
 
     #[test]
@@ -458,7 +485,7 @@ mod tests {
         assert!(glob.matches("cdn-01.example.net") && !glob.matches("cdn-1.example.net"));
         assert_eq!(HostPattern::compile("*", false).unwrap(), HostPattern::Any);
         assert!(HostPattern::Any.matches("anything.example"));
-        for bad in ["", "exa mple.org", ".x", "a..b", "x/y"] {
+        for bad in ["", "*.", "*..", "exa mple.org", ".x", "a..b", "x/y"] {
             assert!(HostPattern::compile(bad, false).is_err(), "{bad}");
         }
     }
@@ -482,6 +509,7 @@ mod tests {
         let glob = UncPattern::compile("\\\\*\\admin$", true).unwrap();
         assert!(glob.matches(&fold_unc("\\\\host1\\admin$\\system32").unwrap()));
         assert_eq!(fold_unc("\\\\fs\\..\\x"), None);
+        assert_eq!(fold_unc("\\\\fs\\share\0evil"), None);
         assert!(UncPattern::compile("c:\\x", false).is_err());
         assert!(UncPattern::compile("\\\\f*s\\x", false).is_err());
     }

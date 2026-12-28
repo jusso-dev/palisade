@@ -4,8 +4,9 @@
 //! `https://downloads.example.com:8443/tools/*` into a new entry. The result
 //! fills `dest_kind`, `value`, `ports` and `url_path`.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
+use super::dest::{UncPattern, fold_host, valid_host};
 use super::model::{DestKind, limits::MAX_URL_CHARS};
 
 /// The entry fields a pasted URL becomes.
@@ -42,6 +43,7 @@ pub fn split_url(input: &str) -> Result<SplitUrl, String> {
         return Err("the URL has control characters".to_owned());
     }
     if s.starts_with("\\\\") {
+        UncPattern::compile(s, false)?;
         return Ok(SplitUrl {
             dest_kind: DestKind::Unc,
             value: s.to_owned(),
@@ -55,10 +57,15 @@ pub fn split_url(input: &str) -> Result<SplitUrl, String> {
         None => (None, s),
     };
     if scheme.as_deref() == Some("file") {
+        if rest.is_empty() || rest.starts_with(['/', '\\']) || rest.contains(['?', '#']) {
+            return Err("`file://` URL must name a network share".to_owned());
+        }
         let unc = format!("\\\\{}", rest.replace('/', "\\"));
+        let trimmed = unc.trim_end_matches('\\');
+        UncPattern::compile(trimmed, false)?;
         return Ok(SplitUrl {
             dest_kind: DestKind::Unc,
-            value: unc.trim_end_matches('\\').to_owned(),
+            value: trimmed.to_owned(),
             ports: None,
             url_path: None,
             https: false,
@@ -77,24 +84,31 @@ pub fn split_url(input: &str) -> Result<SplitUrl, String> {
         Some(i) => rest.split_at(i),
         None => (rest, ""),
     };
+    if authority.contains('\\') {
+        return Err("the URL authority contains a backslash".to_owned());
+    }
     // Credentials never become part of a rule.
     let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let (host, port) = split_host_port(authority)?;
+    let (host, port, bracketed) = split_host_port(authority)?;
     if host.is_empty() {
         return Err("the URL has no host".to_owned());
     }
     let port = port.or(default_port);
-    let dest_kind = match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(_)) => DestKind::Ipv4,
-        Ok(IpAddr::V6(_)) => DestKind::Ipv6,
-        Err(_) => {
-            if !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'*'))
-            {
-                return Err(format!("`{host}` is not a host name"));
+    let (dest_kind, value) = if bracketed {
+        host.parse::<Ipv6Addr>()
+            .map_err(|_| format!("`[{host}]` is not an IPv6 address"))?;
+        (DestKind::Ipv6, host.to_ascii_lowercase())
+    } else {
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => (DestKind::Ipv4, host.to_ascii_lowercase()),
+            Ok(IpAddr::V6(_)) => (DestKind::Ipv6, host.to_ascii_lowercase()),
+            Err(_) => {
+                let folded = fold_host(host);
+                if !valid_host(&folded) || folded.contains('?') {
+                    return Err(format!("`{host}` is not a host name"));
+                }
+                (DestKind::Hostname, folded)
             }
-            DestKind::Hostname
         }
     };
     let web = matches!(scheme.as_deref(), Some("http" | "https" | "ws" | "wss"));
@@ -103,14 +117,14 @@ pub fn split_url(input: &str) -> Result<SplitUrl, String> {
     let url_path = (web && !path.is_empty() && path != "/").then(|| path.to_owned());
     Ok(SplitUrl {
         dest_kind,
-        value: host.to_ascii_lowercase(),
+        value,
         ports: port.map(|p| p.to_string()),
         url_path,
         https: matches!(scheme.as_deref(), Some("https" | "wss")),
     })
 }
 
-fn split_host_port(authority: &str) -> Result<(&str, Option<u16>), String> {
+fn split_host_port(authority: &str) -> Result<(&str, Option<u16>, bool), String> {
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, after) = rest
             .split_once(']')
@@ -119,13 +133,13 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<u16>), String> {
             "" => None,
             p => Some(port(p.strip_prefix(':').ok_or("junk after `]`")?)?),
         };
-        return Ok((host, port));
+        return Ok((host, port, true));
     }
     match authority.rsplit_once(':') {
         // An IPv6 address written without brackets has no port.
-        Some((host, _)) if host.contains(':') => Ok((authority, None)),
-        Some((host, p)) => Ok((host, Some(port(p)?))),
-        None => Ok((authority, None)),
+        Some((host, _)) if host.contains(':') => Ok((authority, None, false)),
+        Some((host, p)) => Ok((host, Some(port(p)?), false)),
+        None => Ok((authority, None, false)),
     }
 }
 
@@ -203,11 +217,26 @@ mod tests {
             "http://x:99999",
             "http://[::1",
             "http://[::1]x",
+            "http://[example.org]",
             "http://x:",
+            "https://evil.example\\@trusted.example/tools",
+            "https://..",
+            "https://.example.org",
+            "https://a..b.example.org",
+            "\\\\",
+            "\\\\fs\\..\\secret",
+            "file://",
+            "file:///C:/Windows/System32",
+            "file://fs/finance/../hr",
+            "file://fs/finance?x=1",
             long.as_str(),
             "http://x\u{7}",
         ] {
             assert!(split_url(bad).is_err(), "{bad}");
         }
+        assert_eq!(
+            split_url("https://Example.ORG./tools").unwrap().value,
+            "example.org"
+        );
     }
 }
