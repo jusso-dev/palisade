@@ -343,257 +343,283 @@
 <a href=#343 id=343 data-nosnippet>343</a>    </span><span class="kw">pub </span>signatures: BoundedVec&lt;ManifestSignature, MAX_MANIFEST_SIGNATURES&gt;,
 <a href=#344 id=344 data-nosnippet>344</a>}
 <a href=#345 id=345 data-nosnippet>345</a>
-<a href=#346 id=346 data-nosnippet>346</a><span class="kw">impl </span>SignedManifest {
-<a href=#347 id=347 data-nosnippet>347</a>    <span class="doccomment">/// Reads a served envelope, refusing one over [`MAX_MANIFEST_BYTES`] before parsing.
-<a href=#348 id=348 data-nosnippet>348</a>    </span><span class="kw">pub fn </span>decode(bytes: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, UpdateError&gt; {
-<a href=#349 id=349 data-nosnippet>349</a>        <span class="kw">if </span>bytes.len() &gt; MAX_MANIFEST_BYTES {
-<a href=#350 id=350 data-nosnippet>350</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Malformed);
-<a href=#351 id=351 data-nosnippet>351</a>        }
-<a href=#352 id=352 data-nosnippet>352</a>        serde_json::from_slice(bytes).map_err(|<span class="kw">_</span>| UpdateError::Malformed)
-<a href=#353 id=353 data-nosnippet>353</a>    }
-<a href=#354 id=354 data-nosnippet>354</a>
-<a href=#355 id=355 data-nosnippet>355</a>    <span class="doccomment">/// The envelope as published.
-<a href=#356 id=356 data-nosnippet>356</a>    </span><span class="kw">pub fn </span>encode(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;u8&gt;, UpdateError&gt; {
-<a href=#357 id=357 data-nosnippet>357</a>        serde_json::to_vec(<span class="self">self</span>).map_err(|<span class="kw">_</span>| UpdateError::Malformed)
-<a href=#358 id=358 data-nosnippet>358</a>    }
-<a href=#359 id=359 data-nosnippet>359</a>
-<a href=#360 id=360 data-nosnippet>360</a>    <span class="doccomment">/// What to remember once `manifest`, verified from this envelope, is acted on.
-<a href=#361 id=361 data-nosnippet>361</a>    </span><span class="attr">#[must_use]
-<a href=#362 id=362 data-nosnippet>362</a>    </span><span class="kw">pub fn </span>accepted(<span class="kw-2">&amp;</span><span class="self">self</span>, manifest: <span class="kw-2">&amp;</span>UpdateManifest) -&gt; Accepted {
-<a href=#363 id=363 data-nosnippet>363</a>        Accepted {
-<a href=#364 id=364 data-nosnippet>364</a>            manifest_version: manifest.manifest_version,
-<a href=#365 id=365 data-nosnippet>365</a>            payload_sha256: sha256(<span class="self">self</span>.payload.as_bytes()),
+<a href=#346 id=346 data-nosnippet>346</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>is_safe_https_url(url: <span class="kw-2">&amp;</span>str) -&gt; bool {
+<a href=#347 id=347 data-nosnippet>347</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(rest) = url.strip_prefix(<span class="string">"https://"</span>) <span class="kw">else </span>{
+<a href=#348 id=348 data-nosnippet>348</a>        <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#349 id=349 data-nosnippet>349</a>    };
+<a href=#350 id=350 data-nosnippet>350</a>    <span class="kw">if </span>rest.is_empty()
+<a href=#351 id=351 data-nosnippet>351</a>        || url
+<a href=#352 id=352 data-nosnippet>352</a>            .bytes()
+<a href=#353 id=353 data-nosnippet>353</a>            .any(|b| b &lt;= <span class="number">0x20 </span>|| b == <span class="number">0x7f </span>|| b.is_ascii_control())
+<a href=#354 id=354 data-nosnippet>354</a>    {
+<a href=#355 id=355 data-nosnippet>355</a>        <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#356 id=356 data-nosnippet>356</a>    }
+<a href=#357 id=357 data-nosnippet>357</a>    <span class="kw">let </span>host = rest.split([<span class="string">'/'</span>, <span class="string">'?'</span>, <span class="string">'#'</span>]).next().unwrap_or(<span class="string">""</span>);
+<a href=#358 id=358 data-nosnippet>358</a>    !host.is_empty() &amp;&amp; !host.starts_with(<span class="string">'.'</span>) &amp;&amp; !host.contains(<span class="string">'@'</span>)
+<a href=#359 id=359 data-nosnippet>359</a>}
+<a href=#360 id=360 data-nosnippet>360</a>
+<a href=#361 id=361 data-nosnippet>361</a><span class="kw">impl </span>SignedManifest {
+<a href=#362 id=362 data-nosnippet>362</a>    <span class="doccomment">/// Reads a served envelope, refusing one over [`MAX_MANIFEST_BYTES`] before parsing.
+<a href=#363 id=363 data-nosnippet>363</a>    </span><span class="kw">pub fn </span>decode(bytes: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, UpdateError&gt; {
+<a href=#364 id=364 data-nosnippet>364</a>        <span class="kw">if </span>bytes.len() &gt; MAX_MANIFEST_BYTES {
+<a href=#365 id=365 data-nosnippet>365</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Malformed);
 <a href=#366 id=366 data-nosnippet>366</a>        }
-<a href=#367 id=367 data-nosnippet>367</a>    }
-<a href=#368 id=368 data-nosnippet>368</a>
-<a href=#369 id=369 data-nosnippet>369</a>    <span class="doccomment">/// Signs `manifest` with each of `kids` (release tooling; #226).
-<a href=#370 id=370 data-nosnippet>370</a>    </span><span class="kw">pub fn </span>sign&lt;S: Signer + <span class="question-mark">?</span>Sized&gt;(
-<a href=#371 id=371 data-nosnippet>371</a>        manifest: <span class="kw-2">&amp;</span>UpdateManifest,
-<a href=#372 id=372 data-nosnippet>372</a>        signer: <span class="kw-2">&amp;</span>S,
-<a href=#373 id=373 data-nosnippet>373</a>        kids: <span class="kw-2">&amp;</span>[Kid],
-<a href=#374 id=374 data-nosnippet>374</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, UpdateError&gt; {
-<a href=#375 id=375 data-nosnippet>375</a>        <span class="kw">let </span>payload = serde_json::to_vec(manifest).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>;
-<a href=#376 id=376 data-nosnippet>376</a>        <span class="kw">let </span><span class="kw-2">mut </span>sigs = Vec::new();
-<a href=#377 id=377 data-nosnippet>377</a>        <span class="kw">for </span>kid <span class="kw">in </span>kids {
-<a href=#378 id=378 data-nosnippet>378</a>            <span class="kw">let </span>s = signer
-<a href=#379 id=379 data-nosnippet>379</a>                .sign(kid, Domain::Update, <span class="kw-2">&amp;</span>payload)
-<a href=#380 id=380 data-nosnippet>380</a>                .map_err(UpdateError::Sign)<span class="question-mark">?</span>;
-<a href=#381 id=381 data-nosnippet>381</a>            sigs.push(ManifestSignature {
-<a href=#382 id=382 data-nosnippet>382</a>                kid: Text::new(kid.to_string()).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
-<a href=#383 id=383 data-nosnippet>383</a>                alg: Text::new(s.algorithm().label()).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
-<a href=#384 id=384 data-nosnippet>384</a>                sig: Base64::new(s.bytes().to_vec()).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
-<a href=#385 id=385 data-nosnippet>385</a>            });
-<a href=#386 id=386 data-nosnippet>386</a>        }
-<a href=#387 id=387 data-nosnippet>387</a>        <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
-<a href=#388 id=388 data-nosnippet>388</a>            payload: Base64::new(payload).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
-<a href=#389 id=389 data-nosnippet>389</a>            signatures: BoundedVec::new(sigs).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
-<a href=#390 id=390 data-nosnippet>390</a>        })
-<a href=#391 id=391 data-nosnippet>391</a>    }
-<a href=#392 id=392 data-nosnippet>392</a>
-<a href=#393 id=393 data-nosnippet>393</a>    <span class="doccomment">/// Verifies the signatures against `root`, parses the payload, and checks validity and rollback.
-<a href=#394 id=394 data-nosnippet>394</a>    </span><span class="kw">pub fn </span>verify(
-<a href=#395 id=395 data-nosnippet>395</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#396 id=396 data-nosnippet>396</a>        root: <span class="kw-2">&amp;</span>UpdateRoot,
-<a href=#397 id=397 data-nosnippet>397</a>        now: Timestamp,
-<a href=#398 id=398 data-nosnippet>398</a>        skew: SkewTolerance,
-<a href=#399 id=399 data-nosnippet>399</a>        previous: <span class="prelude-ty">Option</span>&lt;Accepted&gt;,
-<a href=#400 id=400 data-nosnippet>400</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;UpdateManifest, UpdateError&gt; {
-<a href=#401 id=401 data-nosnippet>401</a>        <span class="kw">let </span>payload = <span class="self">self</span>.payload.as_bytes();
-<a href=#402 id=402 data-nosnippet>402</a>        <span class="kw">let </span><span class="kw-2">mut </span>valid: Vec&lt;Kid&gt; = Vec::new();
-<a href=#403 id=403 data-nosnippet>403</a>        <span class="kw">for </span>s <span class="kw">in </span><span class="self">self</span>.signatures.iter() {
-<a href=#404 id=404 data-nosnippet>404</a>            <span class="kw">let </span><span class="prelude-val">Ok</span>(kid) = s.kid.as_str().parse::&lt;Kid&gt;() <span class="kw">else </span>{
-<a href=#405 id=405 data-nosnippet>405</a>                <span class="kw">continue</span>;
-<a href=#406 id=406 data-nosnippet>406</a>            };
-<a href=#407 id=407 data-nosnippet>407</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(key) = root.key(<span class="kw-2">&amp;</span>kid) <span class="kw">else </span>{ <span class="kw">continue </span>};
-<a href=#408 id=408 data-nosnippet>408</a>            <span class="kw">let </span>alg = alg_of(key);
-<a href=#409 id=409 data-nosnippet>409</a>            <span class="kw">let </span>sig = Signature::new(kid, alg, s.sig.as_bytes().to_vec())
-<a href=#410 id=410 data-nosnippet>410</a>                .map_err(|<span class="kw">_</span>| UpdateError::BadSignature)<span class="question-mark">?</span>;
-<a href=#411 id=411 data-nosnippet>411</a>            <span class="kw">if </span>s.alg.as_str() != alg.label()
-<a href=#412 id=412 data-nosnippet>412</a>                || !key.verify(alg, Domain::Update, payload, sig.bytes())
-<a href=#413 id=413 data-nosnippet>413</a>            {
-<a href=#414 id=414 data-nosnippet>414</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::BadSignature);
-<a href=#415 id=415 data-nosnippet>415</a>            }
-<a href=#416 id=416 data-nosnippet>416</a>            <span class="kw">if </span>!valid.contains(<span class="kw-2">&amp;</span>kid) {
-<a href=#417 id=417 data-nosnippet>417</a>                valid.push(kid);
-<a href=#418 id=418 data-nosnippet>418</a>            }
-<a href=#419 id=419 data-nosnippet>419</a>        }
-<a href=#420 id=420 data-nosnippet>420</a>        <span class="kw">if </span>valid.len() &lt; usize::from(root.threshold) {
-<a href=#421 id=421 data-nosnippet>421</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::NotEnoughSignatures);
-<a href=#422 id=422 data-nosnippet>422</a>        }
-<a href=#423 id=423 data-nosnippet>423</a>        <span class="kw">let </span>manifest: UpdateManifest =
-<a href=#424 id=424 data-nosnippet>424</a>            serde_json::from_slice(payload).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>;
-<a href=#425 id=425 data-nosnippet>425</a>        <span class="kw">if </span>manifest.size == <span class="number">0 </span>|| manifest.size &gt; MAX_PACKAGE {
-<a href=#426 id=426 data-nosnippet>426</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Malformed);
-<a href=#427 id=427 data-nosnippet>427</a>        }
-<a href=#428 id=428 data-nosnippet>428</a>        <span class="kw">let </span>skew = skew.as_micros();
-<a href=#429 id=429 data-nosnippet>429</a>        <span class="kw">if </span>now.unix_micros() &lt; manifest.issued_at.unix_micros().saturating_sub(skew) {
-<a href=#430 id=430 data-nosnippet>430</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::NotYetValid);
-<a href=#431 id=431 data-nosnippet>431</a>        }
-<a href=#432 id=432 data-nosnippet>432</a>        <span class="kw">if </span>now.unix_micros() &gt; manifest.expires_at.unix_micros().saturating_add(skew) {
-<a href=#433 id=433 data-nosnippet>433</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Expired);
-<a href=#434 id=434 data-nosnippet>434</a>        }
-<a href=#435 id=435 data-nosnippet>435</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(previous) = previous {
-<a href=#436 id=436 data-nosnippet>436</a>            <span class="kw">let </span>current = <span class="self">self</span>.accepted(<span class="kw-2">&amp;</span>manifest);
-<a href=#437 id=437 data-nosnippet>437</a>            <span class="kw">if </span>current.manifest_version &lt; previous.manifest_version {
-<a href=#438 id=438 data-nosnippet>438</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Rollback);
-<a href=#439 id=439 data-nosnippet>439</a>            }
-<a href=#440 id=440 data-nosnippet>440</a>            <span class="kw">if </span>current.manifest_version == previous.manifest_version
-<a href=#441 id=441 data-nosnippet>441</a>                &amp;&amp; current.payload_sha256 != previous.payload_sha256
-<a href=#442 id=442 data-nosnippet>442</a>            {
-<a href=#443 id=443 data-nosnippet>443</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Equivocation);
-<a href=#444 id=444 data-nosnippet>444</a>            }
-<a href=#445 id=445 data-nosnippet>445</a>        }
-<a href=#446 id=446 data-nosnippet>446</a>        <span class="prelude-val">Ok</span>(manifest)
-<a href=#447 id=447 data-nosnippet>447</a>    }
-<a href=#448 id=448 data-nosnippet>448</a>}
-<a href=#449 id=449 data-nosnippet>449</a>
-<a href=#450 id=450 data-nosnippet>450</a><span class="doccomment">/// What the server offers a device at check-in.
-<a href=#451 id=451 data-nosnippet>451</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#452 id=452 data-nosnippet>452</a>#[serde(deny_unknown_fields)]
-<a href=#453 id=453 data-nosnippet>453</a></span><span class="kw">pub struct </span>UpdateOffer {
-<a href=#454 id=454 data-nosnippet>454</a>    <span class="doccomment">/// The version the device should run.
-<a href=#455 id=455 data-nosnippet>455</a>    </span><span class="kw">pub </span>version: AgentVersion,
-<a href=#456 id=456 data-nosnippet>456</a>    <span class="doccomment">/// The rollout this offer belongs to.
-<a href=#457 id=457 data-nosnippet>457</a>    </span><span class="kw">pub </span>rollout: Uuid7,
-<a href=#458 id=458 data-nosnippet>458</a>    <span class="doccomment">/// The share of devices, 0 to 100, that take it now.
-<a href=#459 id=459 data-nosnippet>459</a>    </span><span class="kw">pub </span>percent: u8,
-<a href=#460 id=460 data-nosnippet>460</a>}
-<a href=#461 id=461 data-nosnippet>461</a>
-<a href=#462 id=462 data-nosnippet>462</a><span class="doccomment">/// Whether `device` is inside the first `percent` of `rollout`.
-<a href=#463 id=463 data-nosnippet>463</a></span><span class="attr">#[must_use]
-<a href=#464 id=464 data-nosnippet>464</a></span><span class="kw">pub fn </span>in_rollout(device: HostId, rollout: Uuid7, percent: u8) -&gt; bool {
-<a href=#465 id=465 data-nosnippet>465</a>    <span class="kw">let </span><span class="kw-2">mut </span>input = Vec::with_capacity(<span class="number">32</span>);
-<a href=#466 id=466 data-nosnippet>466</a>    input.extend_from_slice(device.<span class="number">0</span>.as_bytes());
-<a href=#467 id=467 data-nosnippet>467</a>    input.extend_from_slice(rollout.as_bytes());
-<a href=#468 id=468 data-nosnippet>468</a>    <span class="kw">let </span>[a, b, ..] = <span class="kw-2">*</span>sha256(<span class="kw-2">&amp;</span>input).as_bytes();
-<a href=#469 id=469 data-nosnippet>469</a>    (u16::from_be_bytes([a, b]) % <span class="number">100</span>) &lt; u16::from(percent.min(<span class="number">100</span>))
-<a href=#470 id=470 data-nosnippet>470</a>}
-<a href=#471 id=471 data-nosnippet>471</a>
-<a href=#472 id=472 data-nosnippet>472</a><span class="doccomment">/// What the agent reports about an update with check-in.
-<a href=#473 id=473 data-nosnippet>473</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#474 id=474 data-nosnippet>474</a>#[serde(deny_unknown_fields)]
-<a href=#475 id=475 data-nosnippet>475</a></span><span class="kw">pub struct </span>UpdateReport {
-<a href=#476 id=476 data-nosnippet>476</a>    <span class="doccomment">/// The target version.
-<a href=#477 id=477 data-nosnippet>477</a>    </span><span class="kw">pub </span>version: AgentVersion,
-<a href=#478 id=478 data-nosnippet>478</a>    <span class="doccomment">/// Where it stands.
-<a href=#479 id=479 data-nosnippet>479</a>    </span><span class="kw">pub </span>state: UpdateState,
-<a href=#480 id=480 data-nosnippet>480</a>    <span class="doccomment">/// Why it is blocked, failed or rolled back.
-<a href=#481 id=481 data-nosnippet>481</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
-<a href=#482 id=482 data-nosnippet>482</a>    </span><span class="kw">pub </span>reason: <span class="prelude-ty">Option</span>&lt;Text&lt;<span class="number">256</span>&gt;&gt;,
-<a href=#483 id=483 data-nosnippet>483</a>}
-<a href=#484 id=484 data-nosnippet>484</a>
-<a href=#485 id=485 data-nosnippet>485</a><span class="doccomment">/// Where an update stands, as reported.
-<a href=#486 id=486 data-nosnippet>486</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-<a href=#487 id=487 data-nosnippet>487</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
-<a href=#488 id=488 data-nosnippet>488</a></span><span class="kw">pub enum </span>UpdateState {
-<a href=#489 id=489 data-nosnippet>489</a>    <span class="doccomment">/// Waiting for a pre-flight condition or the window.
-<a href=#490 id=490 data-nosnippet>490</a>    </span>Blocked,
-<a href=#491 id=491 data-nosnippet>491</a>    <span class="doccomment">/// Downloading.
-<a href=#492 id=492 data-nosnippet>492</a>    </span>Downloading,
-<a href=#493 id=493 data-nosnippet>493</a>    <span class="doccomment">/// Downloaded and verified; waiting to install.
-<a href=#494 id=494 data-nosnippet>494</a>    </span>Staged,
-<a href=#495 id=495 data-nosnippet>495</a>    <span class="doccomment">/// Installed; waiting for the health-verified commit.
-<a href=#496 id=496 data-nosnippet>496</a>    </span>Installing,
-<a href=#497 id=497 data-nosnippet>497</a>    <span class="doccomment">/// Committed.
-<a href=#498 id=498 data-nosnippet>498</a>    </span>Succeeded,
-<a href=#499 id=499 data-nosnippet>499</a>    <span class="doccomment">/// Failed health checks; the previous version was restored.
-<a href=#500 id=500 data-nosnippet>500</a>    </span>RolledBack,
-<a href=#501 id=501 data-nosnippet>501</a>    <span class="doccomment">/// Refused or failed for good (a bad signature, a hash mismatch).
-<a href=#502 id=502 data-nosnippet>502</a>    </span>Failed,
-<a href=#503 id=503 data-nosnippet>503</a>}
-<a href=#504 id=504 data-nosnippet>504</a>
-<a href=#505 id=505 data-nosnippet>505</a><span class="doccomment">/// What the agent should do with a verified manifest.
-<a href=#506 id=506 data-nosnippet>506</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
-<a href=#507 id=507 data-nosnippet>507</a></span><span class="kw">pub enum </span>Decision {
-<a href=#508 id=508 data-nosnippet>508</a>    <span class="doccomment">/// Already running it.
-<a href=#509 id=509 data-nosnippet>509</a>    </span>Current,
-<a href=#510 id=510 data-nosnippet>510</a>    <span class="doccomment">/// Install it.
-<a href=#511 id=511 data-nosnippet>511</a>    </span>Install,
-<a href=#512 id=512 data-nosnippet>512</a>    <span class="doccomment">/// Do not install it.
-<a href=#513 id=513 data-nosnippet>513</a>    </span>Refuse(UpdateError),
-<a href=#514 id=514 data-nosnippet>514</a>}
-<a href=#515 id=515 data-nosnippet>515</a>
-<a href=#516 id=516 data-nosnippet>516</a><span class="doccomment">/// Decides on a verified `manifest` for an agent running `running` on `arch`, offered as `offered`.
-<a href=#517 id=517 data-nosnippet>517</a></span><span class="attr">#[must_use]
-<a href=#518 id=518 data-nosnippet>518</a></span><span class="kw">pub fn </span>decide(
-<a href=#519 id=519 data-nosnippet>519</a>    manifest: <span class="kw-2">&amp;</span>UpdateManifest,
-<a href=#520 id=520 data-nosnippet>520</a>    offered: AgentVersion,
-<a href=#521 id=521 data-nosnippet>521</a>    running: AgentVersion,
-<a href=#522 id=522 data-nosnippet>522</a>    arch: <span class="prelude-ty">Option</span>&lt;Arch&gt;,
-<a href=#523 id=523 data-nosnippet>523</a>    downgrade_authorised: bool,
-<a href=#524 id=524 data-nosnippet>524</a>) -&gt; Decision {
-<a href=#525 id=525 data-nosnippet>525</a>    <span class="kw">if </span>manifest.version != offered {
-<a href=#526 id=526 data-nosnippet>526</a>        <span class="kw">return </span>Decision::Refuse(UpdateError::NotOffered);
-<a href=#527 id=527 data-nosnippet>527</a>    }
-<a href=#528 id=528 data-nosnippet>528</a>    <span class="kw">if </span><span class="prelude-val">Some</span>(manifest.arch) != arch {
-<a href=#529 id=529 data-nosnippet>529</a>        <span class="kw">return </span>Decision::Refuse(UpdateError::WrongArch);
-<a href=#530 id=530 data-nosnippet>530</a>    }
-<a href=#531 id=531 data-nosnippet>531</a>    <span class="kw">match </span>manifest.version.cmp(<span class="kw-2">&amp;</span>running) {
-<a href=#532 id=532 data-nosnippet>532</a>        Ordering::Equal =&gt; Decision::Current,
-<a href=#533 id=533 data-nosnippet>533</a>        Ordering::Less <span class="kw">if </span>!downgrade_authorised =&gt; Decision::Refuse(UpdateError::Downgrade),
-<a href=#534 id=534 data-nosnippet>534</a>        Ordering::Greater <span class="kw">if </span>running &lt; manifest.min_from_version =&gt; {
-<a href=#535 id=535 data-nosnippet>535</a>            Decision::Refuse(UpdateError::UpgradePath)
-<a href=#536 id=536 data-nosnippet>536</a>        }
-<a href=#537 id=537 data-nosnippet>537</a>        <span class="kw">_ </span>=&gt; Decision::Install,
-<a href=#538 id=538 data-nosnippet>538</a>    }
-<a href=#539 id=539 data-nosnippet>539</a>}
-<a href=#540 id=540 data-nosnippet>540</a>
-<a href=#541 id=541 data-nosnippet>541</a><span class="doccomment">/// Why an update was refused.
-<a href=#542 id=542 data-nosnippet>542</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
-<a href=#543 id=543 data-nosnippet>543</a></span><span class="kw">pub enum </span>UpdateError {
-<a href=#544 id=544 data-nosnippet>544</a>    <span class="doccomment">/// A value does not parse.
-<a href=#545 id=545 data-nosnippet>545</a>    </span>Malformed,
-<a href=#546 id=546 data-nosnippet>546</a>    <span class="doccomment">/// The trust set names no update root.
-<a href=#547 id=547 data-nosnippet>547</a>    </span>NoRoot,
-<a href=#548 id=548 data-nosnippet>548</a>    <span class="doccomment">/// The update-root bytes are not the ones the trust set names.
-<a href=#549 id=549 data-nosnippet>549</a>    </span>RootMismatch,
-<a href=#550 id=550 data-nosnippet>550</a>    <span class="doccomment">/// The update root is not valid.
-<a href=#551 id=551 data-nosnippet>551</a>    </span>BadRoot,
-<a href=#552 id=552 data-nosnippet>552</a>    <span class="doccomment">/// A listed key's signature is bad or mislabelled.
-<a href=#553 id=553 data-nosnippet>553</a>    </span>BadSignature,
-<a href=#554 id=554 data-nosnippet>554</a>    <span class="doccomment">/// Fewer valid signatures than the threshold.
-<a href=#555 id=555 data-nosnippet>555</a>    </span>NotEnoughSignatures,
-<a href=#556 id=556 data-nosnippet>556</a>    <span class="doccomment">/// The manifest is not valid yet.
-<a href=#557 id=557 data-nosnippet>557</a>    </span>NotYetValid,
-<a href=#558 id=558 data-nosnippet>558</a>    <span class="doccomment">/// The manifest has expired.
-<a href=#559 id=559 data-nosnippet>559</a>    </span>Expired,
-<a href=#560 id=560 data-nosnippet>560</a>    <span class="doccomment">/// The manifest is not the version offered.
-<a href=#561 id=561 data-nosnippet>561</a>    </span>NotOffered,
-<a href=#562 id=562 data-nosnippet>562</a>    <span class="doccomment">/// The package is for another architecture.
-<a href=#563 id=563 data-nosnippet>563</a>    </span>WrongArch,
-<a href=#564 id=564 data-nosnippet>564</a>    <span class="doccomment">/// An older version without an authorised downgrade.
-<a href=#565 id=565 data-nosnippet>565</a>    </span>Downgrade,
-<a href=#566 id=566 data-nosnippet>566</a>    <span class="doccomment">/// The running version is older than the manifest's `min_from_version`.
-<a href=#567 id=567 data-nosnippet>567</a>    </span>UpgradePath,
-<a href=#568 id=568 data-nosnippet>568</a>    <span class="doccomment">/// The manifest is older than the last one accepted.
-<a href=#569 id=569 data-nosnippet>569</a>    </span>Rollback,
-<a href=#570 id=570 data-nosnippet>570</a>    <span class="doccomment">/// A different manifest was accepted at the same `manifest_version`.
-<a href=#571 id=571 data-nosnippet>571</a>    </span>Equivocation,
-<a href=#572 id=572 data-nosnippet>572</a>    <span class="doccomment">/// A package's length or a digest is not the manifest's.
-<a href=#573 id=573 data-nosnippet>573</a>    </span>PackageMismatch,
-<a href=#574 id=574 data-nosnippet>574</a>    <span class="doccomment">/// Signing failed.
-<a href=#575 id=575 data-nosnippet>575</a>    </span>Sign(SignerError),
-<a href=#576 id=576 data-nosnippet>576</a>}
-<a href=#577 id=577 data-nosnippet>577</a>
-<a href=#578 id=578 data-nosnippet>578</a><span class="macro">crate::impl_display_error!</span>(UpdateError {
-<a href=#579 id=579 data-nosnippet>579</a>    <span class="self">Self</span>::Malformed =&gt; <span class="string">"the update metadata is malformed"</span>,
-<a href=#580 id=580 data-nosnippet>580</a>    <span class="self">Self</span>::NoRoot =&gt; <span class="string">"the trust set names no update root"</span>,
-<a href=#581 id=581 data-nosnippet>581</a>    <span class="self">Self</span>::RootMismatch =&gt; <span class="string">"the update root is not the one the trust set names"</span>,
-<a href=#582 id=582 data-nosnippet>582</a>    <span class="self">Self</span>::BadRoot =&gt; <span class="string">"the update root is not valid"</span>,
-<a href=#583 id=583 data-nosnippet>583</a>    <span class="self">Self</span>::BadSignature =&gt; <span class="string">"a manifest signature from a listed key is bad"</span>,
-<a href=#584 id=584 data-nosnippet>584</a>    <span class="self">Self</span>::NotEnoughSignatures =&gt; <span class="string">"the manifest has too few valid signatures"</span>,
-<a href=#585 id=585 data-nosnippet>585</a>    <span class="self">Self</span>::NotYetValid =&gt; <span class="string">"the manifest is not valid yet"</span>,
-<a href=#586 id=586 data-nosnippet>586</a>    <span class="self">Self</span>::Expired =&gt; <span class="string">"the manifest has expired"</span>,
-<a href=#587 id=587 data-nosnippet>587</a>    <span class="self">Self</span>::NotOffered =&gt; <span class="string">"the manifest is not the version offered"</span>,
-<a href=#588 id=588 data-nosnippet>588</a>    <span class="self">Self</span>::WrongArch =&gt; <span class="string">"the package is for another architecture"</span>,
-<a href=#589 id=589 data-nosnippet>589</a>    <span class="self">Self</span>::Downgrade =&gt; <span class="string">"a downgrade needs an authorised downgrade token"</span>,
-<a href=#590 id=590 data-nosnippet>590</a>    <span class="self">Self</span>::UpgradePath =&gt; <span class="string">"this version cannot upgrade to it directly"</span>,
-<a href=#591 id=591 data-nosnippet>591</a>    <span class="self">Self</span>::Rollback =&gt; <span class="string">"the manifest is older than the last one accepted"</span>,
-<a href=#592 id=592 data-nosnippet>592</a>    <span class="self">Self</span>::Equivocation =&gt; <span class="string">"a different manifest was accepted at the same manifest version"</span>,
-<a href=#593 id=593 data-nosnippet>593</a>    <span class="self">Self</span>::PackageMismatch =&gt; <span class="string">"the package's length or digest does not match the manifest"</span>,
-<a href=#594 id=594 data-nosnippet>594</a>    <span class="self">Self</span>::Sign(<span class="kw">_</span>) =&gt; <span class="string">"the manifest could not be signed"</span>,
-<a href=#595 id=595 data-nosnippet>595</a>});
-<a href=#596 id=596 data-nosnippet>596</a>
-<a href=#597 id=597 data-nosnippet>597</a><span class="attr">#[cfg(test)]
-<a href=#598 id=598 data-nosnippet>598</a></span><span class="kw">mod </span>tests;
+<a href=#367 id=367 data-nosnippet>367</a>        serde_json::from_slice(bytes).map_err(|<span class="kw">_</span>| UpdateError::Malformed)
+<a href=#368 id=368 data-nosnippet>368</a>    }
+<a href=#369 id=369 data-nosnippet>369</a>
+<a href=#370 id=370 data-nosnippet>370</a>    <span class="doccomment">/// The envelope as published.
+<a href=#371 id=371 data-nosnippet>371</a>    </span><span class="kw">pub fn </span>encode(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;u8&gt;, UpdateError&gt; {
+<a href=#372 id=372 data-nosnippet>372</a>        <span class="kw">let </span>bytes = serde_json::to_vec(<span class="self">self</span>).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>;
+<a href=#373 id=373 data-nosnippet>373</a>        <span class="kw">if </span>bytes.len() &gt; MAX_MANIFEST_BYTES {
+<a href=#374 id=374 data-nosnippet>374</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Malformed);
+<a href=#375 id=375 data-nosnippet>375</a>        }
+<a href=#376 id=376 data-nosnippet>376</a>        <span class="prelude-val">Ok</span>(bytes)
+<a href=#377 id=377 data-nosnippet>377</a>    }
+<a href=#378 id=378 data-nosnippet>378</a>
+<a href=#379 id=379 data-nosnippet>379</a>    <span class="doccomment">/// What to remember once `manifest`, verified from this envelope, is acted on.
+<a href=#380 id=380 data-nosnippet>380</a>    </span><span class="attr">#[must_use]
+<a href=#381 id=381 data-nosnippet>381</a>    </span><span class="kw">pub fn </span>accepted(<span class="kw-2">&amp;</span><span class="self">self</span>, manifest: <span class="kw-2">&amp;</span>UpdateManifest) -&gt; Accepted {
+<a href=#382 id=382 data-nosnippet>382</a>        Accepted {
+<a href=#383 id=383 data-nosnippet>383</a>            manifest_version: manifest.manifest_version,
+<a href=#384 id=384 data-nosnippet>384</a>            payload_sha256: sha256(<span class="self">self</span>.payload.as_bytes()),
+<a href=#385 id=385 data-nosnippet>385</a>        }
+<a href=#386 id=386 data-nosnippet>386</a>    }
+<a href=#387 id=387 data-nosnippet>387</a>
+<a href=#388 id=388 data-nosnippet>388</a>    <span class="doccomment">/// Signs `manifest` with each of `kids` (release tooling; #226).
+<a href=#389 id=389 data-nosnippet>389</a>    </span><span class="kw">pub fn </span>sign&lt;S: Signer + <span class="question-mark">?</span>Sized&gt;(
+<a href=#390 id=390 data-nosnippet>390</a>        manifest: <span class="kw-2">&amp;</span>UpdateManifest,
+<a href=#391 id=391 data-nosnippet>391</a>        signer: <span class="kw-2">&amp;</span>S,
+<a href=#392 id=392 data-nosnippet>392</a>        kids: <span class="kw-2">&amp;</span>[Kid],
+<a href=#393 id=393 data-nosnippet>393</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, UpdateError&gt; {
+<a href=#394 id=394 data-nosnippet>394</a>        <span class="kw">let </span>payload = serde_json::to_vec(manifest).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>;
+<a href=#395 id=395 data-nosnippet>395</a>        <span class="kw">let </span><span class="kw-2">mut </span>sigs = Vec::new();
+<a href=#396 id=396 data-nosnippet>396</a>        <span class="kw">for </span>kid <span class="kw">in </span>kids {
+<a href=#397 id=397 data-nosnippet>397</a>            <span class="kw">let </span>s = signer
+<a href=#398 id=398 data-nosnippet>398</a>                .sign(kid, Domain::Update, <span class="kw-2">&amp;</span>payload)
+<a href=#399 id=399 data-nosnippet>399</a>                .map_err(UpdateError::Sign)<span class="question-mark">?</span>;
+<a href=#400 id=400 data-nosnippet>400</a>            sigs.push(ManifestSignature {
+<a href=#401 id=401 data-nosnippet>401</a>                kid: Text::new(kid.to_string()).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
+<a href=#402 id=402 data-nosnippet>402</a>                alg: Text::new(s.algorithm().label()).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
+<a href=#403 id=403 data-nosnippet>403</a>                sig: Base64::new(s.bytes().to_vec()).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
+<a href=#404 id=404 data-nosnippet>404</a>            });
+<a href=#405 id=405 data-nosnippet>405</a>        }
+<a href=#406 id=406 data-nosnippet>406</a>        <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
+<a href=#407 id=407 data-nosnippet>407</a>            payload: Base64::new(payload).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
+<a href=#408 id=408 data-nosnippet>408</a>            signatures: BoundedVec::new(sigs).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>,
+<a href=#409 id=409 data-nosnippet>409</a>        })
+<a href=#410 id=410 data-nosnippet>410</a>    }
+<a href=#411 id=411 data-nosnippet>411</a>
+<a href=#412 id=412 data-nosnippet>412</a>    <span class="doccomment">/// Verifies the signatures against `root`, parses the payload, and checks validity and rollback.
+<a href=#413 id=413 data-nosnippet>413</a>    </span><span class="kw">pub fn </span>verify(
+<a href=#414 id=414 data-nosnippet>414</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#415 id=415 data-nosnippet>415</a>        root: <span class="kw-2">&amp;</span>UpdateRoot,
+<a href=#416 id=416 data-nosnippet>416</a>        now: Timestamp,
+<a href=#417 id=417 data-nosnippet>417</a>        skew: SkewTolerance,
+<a href=#418 id=418 data-nosnippet>418</a>        previous: <span class="prelude-ty">Option</span>&lt;Accepted&gt;,
+<a href=#419 id=419 data-nosnippet>419</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;UpdateManifest, UpdateError&gt; {
+<a href=#420 id=420 data-nosnippet>420</a>        <span class="kw">let </span>payload = <span class="self">self</span>.payload.as_bytes();
+<a href=#421 id=421 data-nosnippet>421</a>        <span class="kw">let </span><span class="kw-2">mut </span>valid: Vec&lt;Kid&gt; = Vec::new();
+<a href=#422 id=422 data-nosnippet>422</a>        <span class="kw">for </span>s <span class="kw">in </span><span class="self">self</span>.signatures.iter() {
+<a href=#423 id=423 data-nosnippet>423</a>            <span class="kw">let </span><span class="prelude-val">Ok</span>(kid) = s.kid.as_str().parse::&lt;Kid&gt;() <span class="kw">else </span>{
+<a href=#424 id=424 data-nosnippet>424</a>                <span class="kw">continue</span>;
+<a href=#425 id=425 data-nosnippet>425</a>            };
+<a href=#426 id=426 data-nosnippet>426</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(key) = root.key(<span class="kw-2">&amp;</span>kid) <span class="kw">else </span>{ <span class="kw">continue </span>};
+<a href=#427 id=427 data-nosnippet>427</a>            <span class="kw">let </span>alg = alg_of(key);
+<a href=#428 id=428 data-nosnippet>428</a>            <span class="kw">let </span>sig = Signature::new(kid, alg, s.sig.as_bytes().to_vec())
+<a href=#429 id=429 data-nosnippet>429</a>                .map_err(|<span class="kw">_</span>| UpdateError::BadSignature)<span class="question-mark">?</span>;
+<a href=#430 id=430 data-nosnippet>430</a>            <span class="kw">if </span>s.alg.as_str() != alg.label()
+<a href=#431 id=431 data-nosnippet>431</a>                || !key.verify(alg, Domain::Update, payload, sig.bytes())
+<a href=#432 id=432 data-nosnippet>432</a>            {
+<a href=#433 id=433 data-nosnippet>433</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::BadSignature);
+<a href=#434 id=434 data-nosnippet>434</a>            }
+<a href=#435 id=435 data-nosnippet>435</a>            <span class="kw">if </span>!valid.contains(<span class="kw-2">&amp;</span>kid) {
+<a href=#436 id=436 data-nosnippet>436</a>                valid.push(kid);
+<a href=#437 id=437 data-nosnippet>437</a>            }
+<a href=#438 id=438 data-nosnippet>438</a>        }
+<a href=#439 id=439 data-nosnippet>439</a>        <span class="kw">if </span>valid.len() &lt; usize::from(root.threshold) {
+<a href=#440 id=440 data-nosnippet>440</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::NotEnoughSignatures);
+<a href=#441 id=441 data-nosnippet>441</a>        }
+<a href=#442 id=442 data-nosnippet>442</a>        <span class="kw">let </span>manifest: UpdateManifest =
+<a href=#443 id=443 data-nosnippet>443</a>            serde_json::from_slice(payload).map_err(|<span class="kw">_</span>| UpdateError::Malformed)<span class="question-mark">?</span>;
+<a href=#444 id=444 data-nosnippet>444</a>        <span class="kw">if </span>manifest.size == <span class="number">0
+<a href=#445 id=445 data-nosnippet>445</a>            </span>|| manifest.size &gt; MAX_PACKAGE
+<a href=#446 id=446 data-nosnippet>446</a>            || manifest.expires_at &lt;= manifest.issued_at
+<a href=#447 id=447 data-nosnippet>447</a>            || manifest
+<a href=#448 id=448 data-nosnippet>448</a>                .release_notes_url
+<a href=#449 id=449 data-nosnippet>449</a>                .as_ref()
+<a href=#450 id=450 data-nosnippet>450</a>                .is_some_and(|u| !is_safe_https_url(u.as_str()))
+<a href=#451 id=451 data-nosnippet>451</a>        {
+<a href=#452 id=452 data-nosnippet>452</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Malformed);
+<a href=#453 id=453 data-nosnippet>453</a>        }
+<a href=#454 id=454 data-nosnippet>454</a>        <span class="kw">let </span>skew = skew.as_micros();
+<a href=#455 id=455 data-nosnippet>455</a>        <span class="kw">if </span>now.unix_micros() &lt; manifest.issued_at.unix_micros().saturating_sub(skew) {
+<a href=#456 id=456 data-nosnippet>456</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::NotYetValid);
+<a href=#457 id=457 data-nosnippet>457</a>        }
+<a href=#458 id=458 data-nosnippet>458</a>        <span class="kw">if </span>now.unix_micros() &gt; manifest.expires_at.unix_micros().saturating_add(skew) {
+<a href=#459 id=459 data-nosnippet>459</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Expired);
+<a href=#460 id=460 data-nosnippet>460</a>        }
+<a href=#461 id=461 data-nosnippet>461</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(previous) = previous {
+<a href=#462 id=462 data-nosnippet>462</a>            <span class="kw">let </span>current = <span class="self">self</span>.accepted(<span class="kw-2">&amp;</span>manifest);
+<a href=#463 id=463 data-nosnippet>463</a>            <span class="kw">if </span>current.manifest_version &lt; previous.manifest_version {
+<a href=#464 id=464 data-nosnippet>464</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Rollback);
+<a href=#465 id=465 data-nosnippet>465</a>            }
+<a href=#466 id=466 data-nosnippet>466</a>            <span class="kw">if </span>current.manifest_version == previous.manifest_version
+<a href=#467 id=467 data-nosnippet>467</a>                &amp;&amp; current.payload_sha256 != previous.payload_sha256
+<a href=#468 id=468 data-nosnippet>468</a>            {
+<a href=#469 id=469 data-nosnippet>469</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(UpdateError::Equivocation);
+<a href=#470 id=470 data-nosnippet>470</a>            }
+<a href=#471 id=471 data-nosnippet>471</a>        }
+<a href=#472 id=472 data-nosnippet>472</a>        <span class="prelude-val">Ok</span>(manifest)
+<a href=#473 id=473 data-nosnippet>473</a>    }
+<a href=#474 id=474 data-nosnippet>474</a>}
+<a href=#475 id=475 data-nosnippet>475</a>
+<a href=#476 id=476 data-nosnippet>476</a><span class="doccomment">/// What the server offers a device at check-in.
+<a href=#477 id=477 data-nosnippet>477</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#478 id=478 data-nosnippet>478</a>#[serde(deny_unknown_fields)]
+<a href=#479 id=479 data-nosnippet>479</a></span><span class="kw">pub struct </span>UpdateOffer {
+<a href=#480 id=480 data-nosnippet>480</a>    <span class="doccomment">/// The version the device should run.
+<a href=#481 id=481 data-nosnippet>481</a>    </span><span class="kw">pub </span>version: AgentVersion,
+<a href=#482 id=482 data-nosnippet>482</a>    <span class="doccomment">/// The rollout this offer belongs to.
+<a href=#483 id=483 data-nosnippet>483</a>    </span><span class="kw">pub </span>rollout: Uuid7,
+<a href=#484 id=484 data-nosnippet>484</a>    <span class="doccomment">/// The share of devices, 0 to 100, that take it now.
+<a href=#485 id=485 data-nosnippet>485</a>    </span><span class="kw">pub </span>percent: u8,
+<a href=#486 id=486 data-nosnippet>486</a>}
+<a href=#487 id=487 data-nosnippet>487</a>
+<a href=#488 id=488 data-nosnippet>488</a><span class="doccomment">/// Whether `device` is inside the first `percent` of `rollout`.
+<a href=#489 id=489 data-nosnippet>489</a></span><span class="attr">#[must_use]
+<a href=#490 id=490 data-nosnippet>490</a></span><span class="kw">pub fn </span>in_rollout(device: HostId, rollout: Uuid7, percent: u8) -&gt; bool {
+<a href=#491 id=491 data-nosnippet>491</a>    <span class="kw">let </span><span class="kw-2">mut </span>input = Vec::with_capacity(<span class="number">32</span>);
+<a href=#492 id=492 data-nosnippet>492</a>    input.extend_from_slice(device.<span class="number">0</span>.as_bytes());
+<a href=#493 id=493 data-nosnippet>493</a>    input.extend_from_slice(rollout.as_bytes());
+<a href=#494 id=494 data-nosnippet>494</a>    <span class="kw">let </span>[a, b, ..] = <span class="kw-2">*</span>sha256(<span class="kw-2">&amp;</span>input).as_bytes();
+<a href=#495 id=495 data-nosnippet>495</a>    (u16::from_be_bytes([a, b]) % <span class="number">100</span>) &lt; u16::from(percent.min(<span class="number">100</span>))
+<a href=#496 id=496 data-nosnippet>496</a>}
+<a href=#497 id=497 data-nosnippet>497</a>
+<a href=#498 id=498 data-nosnippet>498</a><span class="doccomment">/// What the agent reports about an update with check-in.
+<a href=#499 id=499 data-nosnippet>499</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#500 id=500 data-nosnippet>500</a>#[serde(deny_unknown_fields)]
+<a href=#501 id=501 data-nosnippet>501</a></span><span class="kw">pub struct </span>UpdateReport {
+<a href=#502 id=502 data-nosnippet>502</a>    <span class="doccomment">/// The target version.
+<a href=#503 id=503 data-nosnippet>503</a>    </span><span class="kw">pub </span>version: AgentVersion,
+<a href=#504 id=504 data-nosnippet>504</a>    <span class="doccomment">/// Where it stands.
+<a href=#505 id=505 data-nosnippet>505</a>    </span><span class="kw">pub </span>state: UpdateState,
+<a href=#506 id=506 data-nosnippet>506</a>    <span class="doccomment">/// Why it is blocked, failed or rolled back.
+<a href=#507 id=507 data-nosnippet>507</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#508 id=508 data-nosnippet>508</a>    </span><span class="kw">pub </span>reason: <span class="prelude-ty">Option</span>&lt;Text&lt;<span class="number">256</span>&gt;&gt;,
+<a href=#509 id=509 data-nosnippet>509</a>}
+<a href=#510 id=510 data-nosnippet>510</a>
+<a href=#511 id=511 data-nosnippet>511</a><span class="doccomment">/// Where an update stands, as reported.
+<a href=#512 id=512 data-nosnippet>512</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+<a href=#513 id=513 data-nosnippet>513</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#514 id=514 data-nosnippet>514</a></span><span class="kw">pub enum </span>UpdateState {
+<a href=#515 id=515 data-nosnippet>515</a>    <span class="doccomment">/// Waiting for a pre-flight condition or the window.
+<a href=#516 id=516 data-nosnippet>516</a>    </span>Blocked,
+<a href=#517 id=517 data-nosnippet>517</a>    <span class="doccomment">/// Downloading.
+<a href=#518 id=518 data-nosnippet>518</a>    </span>Downloading,
+<a href=#519 id=519 data-nosnippet>519</a>    <span class="doccomment">/// Downloaded and verified; waiting to install.
+<a href=#520 id=520 data-nosnippet>520</a>    </span>Staged,
+<a href=#521 id=521 data-nosnippet>521</a>    <span class="doccomment">/// Installed; waiting for the health-verified commit.
+<a href=#522 id=522 data-nosnippet>522</a>    </span>Installing,
+<a href=#523 id=523 data-nosnippet>523</a>    <span class="doccomment">/// Committed.
+<a href=#524 id=524 data-nosnippet>524</a>    </span>Succeeded,
+<a href=#525 id=525 data-nosnippet>525</a>    <span class="doccomment">/// Failed health checks; the previous version was restored.
+<a href=#526 id=526 data-nosnippet>526</a>    </span>RolledBack,
+<a href=#527 id=527 data-nosnippet>527</a>    <span class="doccomment">/// Refused or failed for good (a bad signature, a hash mismatch).
+<a href=#528 id=528 data-nosnippet>528</a>    </span>Failed,
+<a href=#529 id=529 data-nosnippet>529</a>}
+<a href=#530 id=530 data-nosnippet>530</a>
+<a href=#531 id=531 data-nosnippet>531</a><span class="doccomment">/// What the agent should do with a verified manifest.
+<a href=#532 id=532 data-nosnippet>532</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
+<a href=#533 id=533 data-nosnippet>533</a></span><span class="kw">pub enum </span>Decision {
+<a href=#534 id=534 data-nosnippet>534</a>    <span class="doccomment">/// Already running it.
+<a href=#535 id=535 data-nosnippet>535</a>    </span>Current,
+<a href=#536 id=536 data-nosnippet>536</a>    <span class="doccomment">/// Install it.
+<a href=#537 id=537 data-nosnippet>537</a>    </span>Install,
+<a href=#538 id=538 data-nosnippet>538</a>    <span class="doccomment">/// Do not install it.
+<a href=#539 id=539 data-nosnippet>539</a>    </span>Refuse(UpdateError),
+<a href=#540 id=540 data-nosnippet>540</a>}
+<a href=#541 id=541 data-nosnippet>541</a>
+<a href=#542 id=542 data-nosnippet>542</a><span class="doccomment">/// Decides on a verified `manifest` for an agent running `running` on `arch`, offered as `offered`.
+<a href=#543 id=543 data-nosnippet>543</a></span><span class="attr">#[must_use]
+<a href=#544 id=544 data-nosnippet>544</a></span><span class="kw">pub fn </span>decide(
+<a href=#545 id=545 data-nosnippet>545</a>    manifest: <span class="kw-2">&amp;</span>UpdateManifest,
+<a href=#546 id=546 data-nosnippet>546</a>    offered: AgentVersion,
+<a href=#547 id=547 data-nosnippet>547</a>    running: AgentVersion,
+<a href=#548 id=548 data-nosnippet>548</a>    arch: <span class="prelude-ty">Option</span>&lt;Arch&gt;,
+<a href=#549 id=549 data-nosnippet>549</a>    downgrade_authorised: bool,
+<a href=#550 id=550 data-nosnippet>550</a>) -&gt; Decision {
+<a href=#551 id=551 data-nosnippet>551</a>    <span class="kw">if </span>manifest.version != offered {
+<a href=#552 id=552 data-nosnippet>552</a>        <span class="kw">return </span>Decision::Refuse(UpdateError::NotOffered);
+<a href=#553 id=553 data-nosnippet>553</a>    }
+<a href=#554 id=554 data-nosnippet>554</a>    <span class="kw">if </span><span class="prelude-val">Some</span>(manifest.arch) != arch {
+<a href=#555 id=555 data-nosnippet>555</a>        <span class="kw">return </span>Decision::Refuse(UpdateError::WrongArch);
+<a href=#556 id=556 data-nosnippet>556</a>    }
+<a href=#557 id=557 data-nosnippet>557</a>    <span class="kw">match </span>manifest.version.cmp(<span class="kw-2">&amp;</span>running) {
+<a href=#558 id=558 data-nosnippet>558</a>        Ordering::Equal =&gt; Decision::Current,
+<a href=#559 id=559 data-nosnippet>559</a>        Ordering::Less <span class="kw">if </span>!downgrade_authorised =&gt; Decision::Refuse(UpdateError::Downgrade),
+<a href=#560 id=560 data-nosnippet>560</a>        Ordering::Greater <span class="kw">if </span>running &lt; manifest.min_from_version =&gt; {
+<a href=#561 id=561 data-nosnippet>561</a>            Decision::Refuse(UpdateError::UpgradePath)
+<a href=#562 id=562 data-nosnippet>562</a>        }
+<a href=#563 id=563 data-nosnippet>563</a>        <span class="kw">_ </span>=&gt; Decision::Install,
+<a href=#564 id=564 data-nosnippet>564</a>    }
+<a href=#565 id=565 data-nosnippet>565</a>}
+<a href=#566 id=566 data-nosnippet>566</a>
+<a href=#567 id=567 data-nosnippet>567</a><span class="doccomment">/// Why an update was refused.
+<a href=#568 id=568 data-nosnippet>568</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
+<a href=#569 id=569 data-nosnippet>569</a></span><span class="kw">pub enum </span>UpdateError {
+<a href=#570 id=570 data-nosnippet>570</a>    <span class="doccomment">/// A value does not parse.
+<a href=#571 id=571 data-nosnippet>571</a>    </span>Malformed,
+<a href=#572 id=572 data-nosnippet>572</a>    <span class="doccomment">/// The trust set names no update root.
+<a href=#573 id=573 data-nosnippet>573</a>    </span>NoRoot,
+<a href=#574 id=574 data-nosnippet>574</a>    <span class="doccomment">/// The update-root bytes are not the ones the trust set names.
+<a href=#575 id=575 data-nosnippet>575</a>    </span>RootMismatch,
+<a href=#576 id=576 data-nosnippet>576</a>    <span class="doccomment">/// The update root is not valid.
+<a href=#577 id=577 data-nosnippet>577</a>    </span>BadRoot,
+<a href=#578 id=578 data-nosnippet>578</a>    <span class="doccomment">/// A listed key's signature is bad or mislabelled.
+<a href=#579 id=579 data-nosnippet>579</a>    </span>BadSignature,
+<a href=#580 id=580 data-nosnippet>580</a>    <span class="doccomment">/// Fewer valid signatures than the threshold.
+<a href=#581 id=581 data-nosnippet>581</a>    </span>NotEnoughSignatures,
+<a href=#582 id=582 data-nosnippet>582</a>    <span class="doccomment">/// The manifest is not valid yet.
+<a href=#583 id=583 data-nosnippet>583</a>    </span>NotYetValid,
+<a href=#584 id=584 data-nosnippet>584</a>    <span class="doccomment">/// The manifest has expired.
+<a href=#585 id=585 data-nosnippet>585</a>    </span>Expired,
+<a href=#586 id=586 data-nosnippet>586</a>    <span class="doccomment">/// The manifest is not the version offered.
+<a href=#587 id=587 data-nosnippet>587</a>    </span>NotOffered,
+<a href=#588 id=588 data-nosnippet>588</a>    <span class="doccomment">/// The package is for another architecture.
+<a href=#589 id=589 data-nosnippet>589</a>    </span>WrongArch,
+<a href=#590 id=590 data-nosnippet>590</a>    <span class="doccomment">/// An older version without an authorised downgrade.
+<a href=#591 id=591 data-nosnippet>591</a>    </span>Downgrade,
+<a href=#592 id=592 data-nosnippet>592</a>    <span class="doccomment">/// The running version is older than the manifest's `min_from_version`.
+<a href=#593 id=593 data-nosnippet>593</a>    </span>UpgradePath,
+<a href=#594 id=594 data-nosnippet>594</a>    <span class="doccomment">/// The manifest is older than the last one accepted.
+<a href=#595 id=595 data-nosnippet>595</a>    </span>Rollback,
+<a href=#596 id=596 data-nosnippet>596</a>    <span class="doccomment">/// A different manifest was accepted at the same `manifest_version`.
+<a href=#597 id=597 data-nosnippet>597</a>    </span>Equivocation,
+<a href=#598 id=598 data-nosnippet>598</a>    <span class="doccomment">/// A package's length or a digest is not the manifest's.
+<a href=#599 id=599 data-nosnippet>599</a>    </span>PackageMismatch,
+<a href=#600 id=600 data-nosnippet>600</a>    <span class="doccomment">/// Signing failed.
+<a href=#601 id=601 data-nosnippet>601</a>    </span>Sign(SignerError),
+<a href=#602 id=602 data-nosnippet>602</a>}
+<a href=#603 id=603 data-nosnippet>603</a>
+<a href=#604 id=604 data-nosnippet>604</a><span class="macro">crate::impl_display_error!</span>(UpdateError {
+<a href=#605 id=605 data-nosnippet>605</a>    <span class="self">Self</span>::Malformed =&gt; <span class="string">"the update metadata is malformed"</span>,
+<a href=#606 id=606 data-nosnippet>606</a>    <span class="self">Self</span>::NoRoot =&gt; <span class="string">"the trust set names no update root"</span>,
+<a href=#607 id=607 data-nosnippet>607</a>    <span class="self">Self</span>::RootMismatch =&gt; <span class="string">"the update root is not the one the trust set names"</span>,
+<a href=#608 id=608 data-nosnippet>608</a>    <span class="self">Self</span>::BadRoot =&gt; <span class="string">"the update root is not valid"</span>,
+<a href=#609 id=609 data-nosnippet>609</a>    <span class="self">Self</span>::BadSignature =&gt; <span class="string">"a manifest signature from a listed key is bad"</span>,
+<a href=#610 id=610 data-nosnippet>610</a>    <span class="self">Self</span>::NotEnoughSignatures =&gt; <span class="string">"the manifest has too few valid signatures"</span>,
+<a href=#611 id=611 data-nosnippet>611</a>    <span class="self">Self</span>::NotYetValid =&gt; <span class="string">"the manifest is not valid yet"</span>,
+<a href=#612 id=612 data-nosnippet>612</a>    <span class="self">Self</span>::Expired =&gt; <span class="string">"the manifest has expired"</span>,
+<a href=#613 id=613 data-nosnippet>613</a>    <span class="self">Self</span>::NotOffered =&gt; <span class="string">"the manifest is not the version offered"</span>,
+<a href=#614 id=614 data-nosnippet>614</a>    <span class="self">Self</span>::WrongArch =&gt; <span class="string">"the package is for another architecture"</span>,
+<a href=#615 id=615 data-nosnippet>615</a>    <span class="self">Self</span>::Downgrade =&gt; <span class="string">"a downgrade needs an authorised downgrade token"</span>,
+<a href=#616 id=616 data-nosnippet>616</a>    <span class="self">Self</span>::UpgradePath =&gt; <span class="string">"this version cannot upgrade to it directly"</span>,
+<a href=#617 id=617 data-nosnippet>617</a>    <span class="self">Self</span>::Rollback =&gt; <span class="string">"the manifest is older than the last one accepted"</span>,
+<a href=#618 id=618 data-nosnippet>618</a>    <span class="self">Self</span>::Equivocation =&gt; <span class="string">"a different manifest was accepted at the same manifest version"</span>,
+<a href=#619 id=619 data-nosnippet>619</a>    <span class="self">Self</span>::PackageMismatch =&gt; <span class="string">"the package's length or digest does not match the manifest"</span>,
+<a href=#620 id=620 data-nosnippet>620</a>    <span class="self">Self</span>::Sign(<span class="kw">_</span>) =&gt; <span class="string">"the manifest could not be signed"</span>,
+<a href=#621 id=621 data-nosnippet>621</a>});
+<a href=#622 id=622 data-nosnippet>622</a>
+<a href=#623 id=623 data-nosnippet>623</a><span class="attr">#[cfg(test)]
+<a href=#624 id=624 data-nosnippet>624</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>
