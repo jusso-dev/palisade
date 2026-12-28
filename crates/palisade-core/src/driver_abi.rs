@@ -910,9 +910,15 @@ impl ProcessCreateMsg {
         }
     }
 
-    /// Copies the normalised image path into [`Self::image_path_utf8`].
+    /// Copies the normalised image path into [`Self::image_path_utf8`], clearing
+    /// [`PROCESS_FLAG_IMAGE_PATH_TRUNCATED`] on success.
     pub fn set_image_path(&mut self, path: &str) -> bool {
-        copy_utf8_field(path, &mut self.image_path_utf8, &mut self.image_path_len)
+        if copy_utf8_field(path, &mut self.image_path_utf8, &mut self.image_path_len) {
+            self.flags &= !PROCESS_FLAG_IMAGE_PATH_TRUNCATED;
+            true
+        } else {
+            false
+        }
     }
 
     /// Copies the image path, truncating on a UTF-8 boundary and setting
@@ -1046,9 +1052,15 @@ impl ImageLoadMsg {
         }
     }
 
-    /// Copies the image path into [`Self::path_utf8`].
+    /// Copies the image path into [`Self::path_utf8`], clearing
+    /// [`IMAGE_FLAG_PATH_TRUNCATED`] on success.
     pub fn set_path(&mut self, path: &str) -> bool {
-        copy_utf8_field(path, &mut self.path_utf8, &mut self.path_len)
+        if copy_utf8_field(path, &mut self.path_utf8, &mut self.path_len) {
+            self.flags &= !IMAGE_FLAG_PATH_TRUNCATED;
+            true
+        } else {
+            false
+        }
     }
 
     /// Copies the image path, truncating on a UTF-8 boundary and setting
@@ -1342,10 +1354,12 @@ impl RegistryAccessMsg {
         }
     }
 
-    /// Copies the key path, truncating and setting [`REGISTRY_FLAG_PATH_TRUNCATED`] if needed.
+    /// Copies the key path, truncating and updating [`REGISTRY_FLAG_PATH_TRUNCATED`].
     pub fn set_key_path_truncating(&mut self, path: &str) {
         if copy_utf8_truncating(path, &mut self.key_path_utf8, &mut self.key_path_len) {
             self.flags |= REGISTRY_FLAG_PATH_TRUNCATED;
+        } else {
+            self.flags &= !REGISTRY_FLAG_PATH_TRUNCATED;
         }
     }
 
@@ -1846,6 +1860,19 @@ mod tests {
         assert_eq!(msg.image_path_str().map(str::len), Some(MAX_ABI_PATH_BYTES));
         msg.set_image_path_truncating(r"C:\a.exe");
         assert_eq!(msg.flags & PROCESS_FLAG_IMAGE_PATH_TRUNCATED, 0);
+        // Non-truncating set_image_path also clears a stale truncation flag on success.
+        msg.set_image_path_truncating(&long);
+        assert_ne!(msg.flags & PROCESS_FLAG_IMAGE_PATH_TRUNCATED, 0);
+        assert!(msg.set_image_path(r"C:\b.exe"));
+        assert_eq!(msg.flags & PROCESS_FLAG_IMAGE_PATH_TRUNCATED, 0);
+        assert_eq!(msg.image_path_str(), Some(r"C:\b.exe"));
+
+        let mut img = ImageLoadMsg::new(2, 10, 0x1000, 0x2000);
+        img.set_path_truncating(&long);
+        assert_ne!(img.flags & IMAGE_FLAG_PATH_TRUNCATED, 0);
+        assert!(img.set_path(r"C:\c.dll"));
+        assert_eq!(img.flags & IMAGE_FLAG_PATH_TRUNCATED, 0);
+        assert_eq!(img.path_str(), Some(r"C:\c.dll"));
         msg.set_cmdline_truncating(&"é".repeat(MAX_ABI_CMDLINE_BYTES));
         assert!(msg.cmdline_truncated());
         msg.set_cmdline_truncating("cmd.exe /c dir");
@@ -1903,6 +1930,12 @@ mod tests {
         );
         rec.set_key_path_truncating(&"k".repeat(MAX_ABI_PATH_BYTES + 1));
         assert_ne!(rec.flags & REGISTRY_FLAG_PATH_TRUNCATED, 0);
+        rec.set_key_path_truncating(r"\REGISTRY\MACHINE\SOFTWARE\Palisade");
+        assert_eq!(rec.flags & REGISTRY_FLAG_PATH_TRUNCATED, 0);
+        assert_eq!(
+            rec.key_path_str(),
+            Some(r"\REGISTRY\MACHINE\SOFTWARE\Palisade")
+        );
     }
 
     #[test]

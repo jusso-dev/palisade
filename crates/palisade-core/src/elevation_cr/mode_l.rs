@@ -245,13 +245,13 @@ impl ModeLRequestPayload {
                 "device_id and user_sid must not be empty",
             ));
         }
+        self.requested_profile.validate()?;
         for s in [
             Some(self.device_id.as_str()),
             Some(self.user_sid.as_str()),
             self.signer.as_deref(),
             self.product.as_deref(),
             self.version.as_deref(),
-            Some(self.requested_profile.as_str()),
         ]
         .into_iter()
         .flatten()
@@ -490,6 +490,7 @@ impl SignedAuthorisationClaims {
                 return Err(ElevationCrError::Malformed("user_sid exceeds limit"));
             }
         }
+        self.profile_id.validate()?;
         let lifetime = self
             .not_after_unix_secs
             .checked_sub(self.issued_at_unix_secs)
@@ -497,6 +498,15 @@ impl SignedAuthorisationClaims {
         if lifetime <= 0 {
             return Err(ElevationCrError::LifetimeOutOfBounds(
                 "not_after must be strictly after issued_at",
+            ));
+        }
+        if let AuthorisationPeriod::Until {
+            expires_at_unix_secs,
+        } = self.period
+            && expires_at_unix_secs <= self.issued_at_unix_secs
+        {
+            return Err(ElevationCrError::LifetimeOutOfBounds(
+                "until deadline must be strictly after issued_at",
             ));
         }
         let lifetime_u64 = u64::try_from(lifetime)
@@ -757,6 +767,16 @@ impl SignedAuthorisationEnvelope {
     /// Returns [`ElevationCrError::Malformed`] if `claims_bytes` exceeds
     /// `u16::MAX` bytes or the signature is not 64 bytes.
     pub fn to_base32_blob(&self) -> Result<String, ElevationCrError> {
+        if self.version != MODE_L_WIRE_VERSION {
+            return Err(ElevationCrError::Malformed(
+                "unsupported authorisation envelope version",
+            ));
+        }
+        if self.claims_bytes.is_empty() || self.claims_bytes.len() > MODE_L_MAX_BLOB_BYTES {
+            return Err(ElevationCrError::Malformed(
+                "claims length out of allowed range",
+            ));
+        }
         let sig = self.signature_bytes()?;
         let mut raw = Vec::with_capacity(1 + 8 + 2 + self.claims_bytes.len() + 64);
         raw.push(self.version);

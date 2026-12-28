@@ -832,13 +832,14 @@ impl RuleOption {
 }
 
 /// Encodes a set of [`RuleOption`] values into the 32-bit binary header
-/// `OptionFlags` word. Always sets bit 31 (`0x80000000`).
+/// `OptionFlags` word. Always sets bit 31 (`0x80000000`) and never sets
+/// structural bit 30 (`HEADER_FLAG_FROM_SUPPLEMENTALS`).
 #[must_use]
 pub fn options_to_header_flags(options: &BTreeSet<RuleOption>) -> u32 {
     let mut flags = HEADER_FLAG_VALID;
     for opt in options {
         if let Some(bit) = opt.binary_bit()
-            && bit < 31
+            && bit < 30
         {
             flags |= 1_u32 << bit;
         }
@@ -1071,23 +1072,18 @@ impl FromStr for VersionEx {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         const ERR: ParseError = ParseError("expected a four-part version number such as 10.0.0.0");
+        let parse_part = |part: Option<&str>| -> Result<u16, ParseError> {
+            let part = part.ok_or(ERR)?;
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ERR);
+            }
+            part.parse::<u16>().map_err(|_| ERR)
+        };
         let mut parts = s.split('.');
-        let major = parts
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .ok_or(ERR)?;
-        let minor = parts
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .ok_or(ERR)?;
-        let build = parts
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .ok_or(ERR)?;
-        let revision = parts
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .ok_or(ERR)?;
+        let major = parse_part(parts.next())?;
+        let minor = parse_part(parts.next())?;
+        let build = parse_part(parts.next())?;
+        let revision = parse_part(parts.next())?;
         if parts.next().is_some() {
             return Err(ERR);
         }
@@ -1390,6 +1386,17 @@ mod tests {
         assert!(header_flags_from_supplementals(flags));
         let decoded = decode_header_flags(flags);
         assert_eq!(decoded, [RuleOption::Unknown(1), RuleOption::EnabledUmci]);
+
+        // Structural bits 30 and 31 must never be forgeable via RuleOption::Unknown.
+        let forged = BTreeSet::from([
+            RuleOption::Unknown(1),
+            RuleOption::Unknown(30),
+            RuleOption::Unknown(31),
+        ]);
+        let encoded = options_to_header_flags(&forged);
+        assert_eq!(encoded & HEADER_FLAG_VALID, HEADER_FLAG_VALID);
+        assert!(!header_flags_from_supplementals(encoded));
+        assert_eq!(decode_header_flags(encoded), [RuleOption::Unknown(1)]);
     }
 
     #[test]
@@ -1402,6 +1409,9 @@ mod tests {
         );
         let v = VersionEx::new(10, 1, 20348, 7);
         assert_eq!(v.to_string().parse::<VersionEx>().unwrap(), v);
+        assert!("+10.0.0.0".parse::<VersionEx>().is_err());
+        assert!("10.+1.0.0".parse::<VersionEx>().is_err());
+        assert!("10.0.0.-1".parse::<VersionEx>().is_err());
         let cip = v.to_cip_bytes();
         // Order: revision (7), build (20348), minor (1), major (10) LE
         assert_eq!(&cip[0..2], &7_u16.to_le_bytes());

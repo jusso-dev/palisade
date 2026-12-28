@@ -154,12 +154,29 @@ fn well_known_groups_and_sid_helpers() {
     assert!(!is_valid_sid_syntax(
         "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16"
     ));
+    // Reject signed components, leading zeros on multi-digit fields, and >48-bit authorities.
+    assert!(!is_valid_sid_syntax("S-1-+5-32-544"));
+    assert!(!is_valid_sid_syntax("S-1-5-32-+544"));
+    assert!(!is_valid_sid_syntax("S-1-05-32-544"));
+    assert!(!is_valid_sid_syntax("S-1-5-32-0544"));
+    assert!(is_valid_sid_syntax("S-1-281474976710655-1"));
+    assert!(!is_valid_sid_syntax("S-1-281474976710656-1"));
+    assert!(!is_valid_sid_syntax("S-1-18446744073709551615-1"));
 
     assert!(is_logon_sid("S-1-5-5-0-123456"));
     assert!(is_logon_sid("s-1-5-5-1-9999"));
+    // Non-canonical leading-zero spellings still trigger logon/privileged detection.
+    assert!(is_logon_sid("S-1-05-05-00-123456"));
+    assert!(!is_logon_sid("S-1-5-5-+0-+1"));
     assert!(!is_logon_sid("S-1-5-5-0"));
     assert!(!is_logon_sid("S-1-5-5-0-1-2"));
     assert!(!is_logon_sid("S-1-5-32-544"));
+
+    assert!(is_privileged_local_group_sid("S-1-5-32-544"));
+    assert!(is_privileged_local_group_sid("S-1-5-32-0544"));
+    assert!(is_privileged_local_group_sid("S-1-05-032-0578"));
+    assert!(!is_privileged_local_group_sid("S-1-5-32-+544"));
+    assert!(!is_privileged_local_group_sid("S-1-5-32-545"));
 }
 
 #[test]

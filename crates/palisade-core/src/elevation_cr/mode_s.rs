@@ -415,6 +415,7 @@ pub fn canonical_context_digest_input(ctx: &ModeSContext) -> Result<Vec<u8>, Ele
             "device_id and user_sid must not be empty",
         ));
     }
+    ctx.profile_id.validate()?;
     let profile = ctx.profile_id.as_str();
     let mut out = Vec::with_capacity(
         MODE_S_CONTEXT_DOMAIN.len()
@@ -461,6 +462,7 @@ pub fn canonical_response_input(
     if ctx.user_sid.is_empty() {
         return Err(ElevationCrError::Malformed("user_sid must not be empty"));
     }
+    ctx.profile_id.validate()?;
     let chal = challenge.as_digits();
     let profile = ctx.profile_id.as_str();
     let mut out = Vec::with_capacity(

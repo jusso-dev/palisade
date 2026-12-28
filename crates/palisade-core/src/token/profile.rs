@@ -989,55 +989,92 @@ impl TokenProfile {
     }
 }
 
-/// Checks whether `s` has valid Windows string-SID syntax (`S-1-<authority>[-<subauth>...]`).
-#[must_use]
-pub fn is_valid_sid_syntax(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("S-1-").or_else(|| s.strip_prefix("s-1-")) else {
-        return false;
-    };
-    let mut parts = rest.split('-');
-    let Some(authority) = parts.next() else {
-        return false;
-    };
-    if authority.is_empty() || authority.parse::<u64>().is_err() {
-        return false;
+/// Maximum valid 48-bit Windows `SID_IDENTIFIER_AUTHORITY` value (`2^48 - 1`).
+const MAX_SID_AUTHORITY: u64 = (1u64 << 48) - 1;
+
+/// Maximum number of sub-authorities in a Windows SID (`SID_MAX_SUB_AUTHORITIES`).
+const MAX_SID_SUB_AUTHORITIES: usize = 15;
+
+/// Parses a decimal SID component consisting exclusively of ASCII digits.
+/// When `canonical_only` is `true`, leading zeroes on multi-digit numbers are rejected.
+fn parse_sid_u64(part: &str, canonical_only: bool) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    if canonical_only && part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+/// Parses a `u32` decimal SID sub-authority consisting exclusively of ASCII digits.
+fn parse_sid_u32(part: &str, canonical_only: bool) -> Option<u32> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if canonical_only && part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    part.parse::<u32>().ok()
+}
+
+/// Parses `S-1-<authority>-<sub1>[-<sub2>...]` into `(authority, sub_authorities, count)`.
+fn parse_sid_components(
+    s: &str,
+    canonical_only: bool,
+) -> Option<(u64, [u32; MAX_SID_SUB_AUTHORITIES], usize)> {
+    let rest = s.strip_prefix("S-1-").or_else(|| s.strip_prefix("s-1-"))?;
+    let mut parts = rest.split('-');
+    let authority = parse_sid_u64(parts.next()?, canonical_only)?;
+    if authority > MAX_SID_AUTHORITY {
+        return None;
+    }
+    let mut subs = [0u32; MAX_SID_SUB_AUTHORITIES];
     let mut sub_count = 0usize;
     for sub in parts {
-        if sub.is_empty() || sub.parse::<u32>().is_err() {
-            return false;
-        }
+        let val = parse_sid_u32(sub, canonical_only)?;
+        let slot = subs.get_mut(sub_count)?;
+        *slot = val;
         sub_count += 1;
-        // Windows SIDs have at most 15 sub-authorities (SID_MAX_SUB_AUTHORITIES).
-        if sub_count > 15 {
-            return false;
-        }
     }
-    sub_count >= 1
+    if sub_count == 0 {
+        return None;
+    }
+    Some((authority, subs, sub_count))
+}
+
+/// Checks whether `s` has valid canonical Windows string-SID syntax
+/// (`S-1-<authority>-<subauth>[-...]`), rejecting signed components, leading
+/// zeros on multi-digit numbers, authorities exceeding 48 bits, and more than
+/// 15 sub-authorities.
+#[must_use]
+pub fn is_valid_sid_syntax(s: &str) -> bool {
+    parse_sid_components(s, true).is_some()
 }
 
 /// Returns `true` if `sid` is a Windows logon session SID (`S-1-5-5-X-Y`).
+///
+/// Parses decimal authority and sub-authority components numerically so
+/// non-canonical leading-zero spellings cannot bypass logon-SID protection,
+/// while rejecting signed or non-digit components.
 #[must_use]
 pub fn is_logon_sid(sid: &str) -> bool {
-    let trimmed = sid.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("S-1-5-5-")
-        .or_else(|| trimmed.strip_prefix("s-1-5-5-"))
-    else {
+    let Some((authority, subs, sub_count)) = parse_sid_components(sid.trim(), false) else {
         return false;
     };
-    let mut parts = rest.split('-');
-    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    !a.is_empty() && !b.is_empty() && a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok()
+    authority == 5 && sub_count == 3 && subs[0] == 5
 }
 
-/// Returns `true` if `sid` is a privileged local group SID (case-insensitive).
+/// Returns `true` if `sid` is a privileged local group SID.
+///
+/// Compares parsed numeric SID components against [`PRIVILEGED_LOCAL_GROUP_SIDS`]
+/// so non-canonical leading-zero spellings cannot bypass privileged-group checks.
 #[must_use]
 pub fn is_privileged_local_group_sid(sid: &str) -> bool {
-    let trimmed = sid.trim();
+    let Some(parsed) = parse_sid_components(sid.trim(), false) else {
+        return false;
+    };
     PRIVILEGED_LOCAL_GROUP_SIDS
         .iter()
-        .any(|known| trimmed.eq_ignore_ascii_case(known))
+        .any(|known| parse_sid_components(known, true) == Some(parsed))
 }
