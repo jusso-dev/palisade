@@ -9,7 +9,9 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use palisade_fileid::hash::{AlgorithmSet, HashAlgorithm, HashOptions, HashStatus, hash_file};
-use palisade_fileid::script::jar::{JarOptions, verify_jar_file};
+use palisade_fileid::script::jar::{
+    JarOptions, JarSignatureReport, JarSignerStatus, JarSigningState, verify_jar_file,
+};
 use palisade_fileid::script::python_stub::{DEFAULT_MAX_STUB_FILE_SIZE, inspect_python_stub_file};
 use palisade_fileid::script::{
     ScriptKind as FileIdScriptKind, ScriptOptions, ScriptSigningState, verify_script_file,
@@ -318,16 +320,8 @@ fn verify_script_cmd(args: &VerifyScriptArgs) -> Result<(bool, Value), String> {
     {
         let jar = verify_jar_file(&args.path, &JarOptions::default())
             .map_err(|e| format!("{}: {e}", args.path.display()))?;
-        let verified = matches!(
-            jar.signing_state,
-            palisade_fileid::script::jar::JarSigningState::Valid
-        );
-        let publisher = jar
-            .signers
-            .first()
-            .and_then(|s| s.signer_cert.as_ref())
-            .and_then(|c| c.subject.common_name())
-            .map(str::to_owned);
+        let verified = matches!(jar.signing_state, JarSigningState::Valid);
+        let publisher = verified_jar_publisher(&jar);
         let mut report = json!({
             "path": args.path.display().to_string(),
             "format": "jar",
@@ -649,4 +643,119 @@ fn rule_test(args: &RuleTestArgs) -> Result<Value, String> {
             "matched_rule_name": matched_rule_name,
         }
     }))
+}
+
+/// Extracts the Common Name from the verified JAR signer only.
+///
+/// Never attributes a multi-signer JAR's verified status to an earlier invalid
+/// signature block.
+fn verified_jar_publisher(jar: &JarSignatureReport) -> Option<String> {
+    if !matches!(jar.signing_state, JarSigningState::Valid) {
+        return None;
+    }
+    jar.signers
+        .iter()
+        .find(|s| s.status == JarSignerStatus::Valid)
+        .and_then(|s| s.signer_cert.as_ref())
+        .and_then(|c| c.subject.common_name())
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_fileid::authenticode::CertSummary;
+    use palisade_fileid::script::jar::{JarInvalidReason, JarSigner};
+
+    const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(u8::try_from(len).unwrap());
+        } else {
+            out.push(0x81);
+            out.push(u8::try_from(len).unwrap());
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    fn fake_cert(cn: &str) -> CertSummary {
+        let cn_oid = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+        let cn_val = der_tlv(0x0c, cn.as_bytes());
+        let name = der_seq(&[&der_tlv(0x31, &der_seq(&[&cn_oid, &cn_val]))]);
+        let version = der_tlv(0xa0, &der_tlv(0x02, &[2]));
+        let serial = der_tlv(0x02, &[0x01]);
+        let sig_alg = der_seq(&[&der_tlv(0x06, OID_ECDSA_WITH_SHA256)]);
+        let validity = der_seq(&[
+            &der_tlv(0x17, b"260101000000Z"),
+            &der_tlv(0x17, b"300101000000Z"),
+        ]);
+        let spki_alg = der_seq(&[&der_tlv(0x06, OID_EC_PUBLIC_KEY), &der_tlv(0x06, OID_P256)]);
+        let mut pubkey = vec![0x00, 0x04];
+        pubkey.extend_from_slice(&[0x11; 64]);
+        let spki = der_seq(&[&spki_alg, &der_tlv(0x03, &pubkey)]);
+        let tbs = der_seq(&[&version, &serial, &sig_alg, &name, &validity, &name, &spki]);
+        let sig = der_tlv(
+            0x03,
+            &[0x00, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+        );
+        let cert = der_seq(&[&tbs, &sig_alg, &sig]);
+        CertSummary::from_der(&cert).unwrap()
+    }
+
+    fn fake_signer(name: &str, status: JarSignerStatus, cn: &str) -> JarSigner {
+        JarSigner {
+            block_name: format!("META-INF/{name}.EC"),
+            sf_name: format!("META-INF/{name}.SF"),
+            status,
+            digest_algorithm: None,
+            signature_algorithm: None,
+            signer_cert: Some(fake_cert(cn)),
+            certificates: Vec::new(),
+            manifest_digest_ok: true,
+            entries_checked: 1,
+            entries_failed: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn verified_jar_publisher_uses_valid_signer_not_invalid_first_signer() {
+        let report = JarSignatureReport {
+            size: 100,
+            signing_state: JarSigningState::Valid,
+            signers: vec![
+                fake_signer(
+                    "FORGED",
+                    JarSignerStatus::Invalid(JarInvalidReason::InvalidSignature),
+                    "Forged Trusted Corp",
+                ),
+                fake_signer("REAL", JarSignerStatus::Valid, "Actual Signer"),
+            ],
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            verified_jar_publisher(&report).as_deref(),
+            Some("Actual Signer")
+        );
+
+        let invalid = JarSignatureReport {
+            signing_state: JarSigningState::DigestMismatch,
+            ..report
+        };
+        assert_eq!(verified_jar_publisher(&invalid), None);
+    }
 }

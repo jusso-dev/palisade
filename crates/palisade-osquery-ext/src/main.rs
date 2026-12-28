@@ -45,14 +45,38 @@ fn schema_json() -> serde_json::Value {
     tables::TABLES.iter().map(table).collect()
 }
 
+/// Maximum bytes echoed from a malformed CLI argument in an error message so
+/// trailing diagnostics are never truncated by `tables::text`.
+const MAX_ARG_PREVIEW_BYTES: usize = 128;
+
+fn preview(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(MAX_ARG_PREVIEW_BYTES));
+    let mut truncated = false;
+    for ch in s.chars().filter(|c| !c.is_control()) {
+        if out.len() + ch.len_utf8() > MAX_ARG_PREVIEW_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
 fn parse_constraints(table: &Table, raw: &[String]) -> Result<Vec<(String, String)>, String> {
     raw.iter()
         .map(|c| {
             let (column, value) = c
                 .split_once('=')
-                .ok_or_else(|| format!("`{c}` is not COLUMN=VALUE"))?;
+                .ok_or_else(|| format!("`{}` is not COLUMN=VALUE", preview(c)))?;
             if !table.columns.iter().any(|col| col.name == column) {
-                return Err(format!("{} has no column `{column}`", table.name));
+                return Err(format!(
+                    "{} has no column `{}`",
+                    table.name,
+                    preview(column)
+                ));
             }
             Ok((column.to_owned(), value.to_owned()))
         })
@@ -79,7 +103,7 @@ fn main() -> ExitCode {
         }
         Command::Generate { table, constraints } => {
             let Some(table) = tables::find(&table) else {
-                eprintln!("unknown table `{table}`");
+                eprintln!("unknown table `{}`", tables::text(&table));
                 return ExitCode::from(2);
             };
             let result = parse_constraints(table, &constraints)
@@ -91,7 +115,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("{}: {e}", table.name);
+                    eprintln!("{}: {}", table.name, tables::text(&e));
                     ExitCode::FAILURE
                 }
             }
@@ -133,6 +157,13 @@ mod tests {
         );
         assert!(parse_constraints(t, &["nope=1".into()]).is_err());
         assert!(parse_constraints(t, &["path".into()]).is_err());
+
+        // A 5,000-byte malformed argument must still preserve the diagnostic after `tables::text`.
+        let huge = format!("{}\x1b[31m", "x".repeat(5_000));
+        let err = parse_constraints(t, &[huge]).unwrap_err();
+        let rendered = tables::text(&err);
+        assert!(rendered.contains("is not COLUMN=VALUE"), "{rendered}");
+        assert!(!rendered.contains('\x1b'));
     }
 
     #[test]

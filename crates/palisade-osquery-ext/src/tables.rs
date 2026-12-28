@@ -6,7 +6,7 @@
 //! and anything else becomes an empty cell. No table returns more than
 //! [`MAX_ROWS`] rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_proto::local::MAX_EVENTS_TAIL_LIMIT;
 use serde_json::Value;
@@ -260,7 +260,7 @@ fn status(t: &mut impl Transport) -> Result<Row, Error> {
         return Err(Error::Malformed);
     };
     let health = match optional(query(t, &ReadRequest::Subsystems))? {
-        Some(Answer::Checks(checks)) => {
+        Some(Answer::Checks(checks)) if !checks.is_empty() => {
             if checks.iter().any(|c| c == "fail") {
                 "unhealthy"
             } else if checks.iter().any(|c| c == "warn") {
@@ -329,21 +329,21 @@ fn decisions(t: &mut impl Transport, constraints: &Constraints) -> Result<Vec<Ro
 }
 
 fn inventory(t: &mut impl Transport, constraints: &Constraints) -> Result<Vec<Row>, Error> {
-    let mut paths: Vec<&str> = constraints
-        .iter()
-        .filter(|(c, _)| c == "path")
-        .map(|(_, v)| v.as_str())
-        .collect();
-    paths.sort_unstable();
-    paths.dedup();
+    let mut paths: BTreeSet<&str> = BTreeSet::new();
+    for (col, val) in constraints {
+        if col != "path" {
+            continue;
+        }
+        paths.insert(val.as_str());
+        if paths.len() > MAX_INVENTORY_PATHS {
+            return Err(Error::InvalidArgument(
+                "palisade_inventory accepts at most 64 paths per query",
+            ));
+        }
+    }
     if paths.is_empty() {
         return Err(Error::InvalidArgument(
             "palisade_inventory needs a `path = '...'` constraint",
-        ));
-    }
-    if paths.len() > MAX_INVENTORY_PATHS {
-        return Err(Error::InvalidArgument(
-            "palisade_inventory accepts at most 64 paths per query",
         ));
     }
     let mut rows = Vec::with_capacity(paths.len());
@@ -571,6 +571,11 @@ mod tests {
             generate(&mut agent, &STATUS, &[]).unwrap()[0]["health"],
             "unhealthy"
         );
+        // Empty subsystem check list must report unavailable (""), not "healthy".
+        let mut agent = Agent::default()
+            .with("status", state("running"))
+            .with("subsystems", checks(&[]));
+        assert_eq!(generate(&mut agent, &STATUS, &[]).unwrap()[0]["health"], "");
     }
 
     #[test]

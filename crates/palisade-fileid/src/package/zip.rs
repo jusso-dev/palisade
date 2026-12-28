@@ -330,6 +330,9 @@ impl<'a> Archive<'a> {
         if disk != 0 || cd_disk != 0 || n_disk != n_total {
             return Err(ZipError::MultiDisk);
         }
+        if n_total == 0xffff || cd_size32 == u32::MAX || cd_off32 == u32::MAX {
+            return Err(ZipError::Zip64);
+        }
         let count = usize::from(n_total);
         if count > MAX_ENTRIES {
             return Err(ZipError::TooManyEntries);
@@ -361,8 +364,23 @@ impl<'a> Archive<'a> {
                 w.first().cloned().unwrap_or_default(),
             ));
         }
-        for m in &mut members {
+        let mut spans: Vec<(u64, u64, usize)> = Vec::with_capacity(members.len());
+        for (idx, m) in members.iter_mut().enumerate() {
             Self::standard_local_entry(data, m, cd_off)?;
+            spans.push((m.local_offset, m.end_offset, idx));
+        }
+        // Reject overlapping local member byte ranges (ZIP smuggling).
+        spans.sort_unstable_by_key(|&(start, end, _)| (start, end));
+        for pair in spans.windows(2) {
+            if let [(_, prev_end, _), (next_start, _, idx)] = pair
+                && *next_start < *prev_end
+            {
+                let name = members
+                    .get(*idx)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+                return Err(ZipError::LocalHeader(name));
+            }
         }
         Ok(Self {
             data,
@@ -404,6 +422,9 @@ impl<'a> Archive<'a> {
             || !matches!(method, 0 | 8)
         {
             return Err(ZipError::Unsupported(name));
+        }
+        if usize32 == u32::MAX || csize32 == u32::MAX || off32 == u32::MAX {
+            return Err(ZipError::Zip64);
         }
         let size = u64::from(usize32);
         let compressed_size = u64::from(csize32);
@@ -783,5 +804,106 @@ mod tests {
         commented[20] = 1;
         commented.push(b'x');
         assert_eq!(Archive::parse(&commented).unwrap_err(), ZipError::EndRecord);
+    }
+
+    #[test]
+    fn parse_standard_rejects_overlapping_members_and_zip64_sentinels() {
+        // 1. EOCD with ZIP64 entry count sentinel (0xffff) must fail with ZipError::Zip64.
+        let mut z64 = vec![0x50, 0x4b, 5, 6];
+        z64.extend_from_slice(&0_u16.to_le_bytes()); // disk
+        z64.extend_from_slice(&0_u16.to_le_bytes()); // cd_disk
+        z64.extend_from_slice(&0xffff_u16.to_le_bytes()); // n_disk
+        z64.extend_from_slice(&0xffff_u16.to_le_bytes()); // n_total
+        z64.extend_from_slice(&0_u32.to_le_bytes()); // cd_size
+        z64.extend_from_slice(&0_u32.to_le_bytes()); // cd_off
+        z64.extend_from_slice(&0_u16.to_le_bytes()); // comment_len
+        assert_eq!(Archive::parse_standard(&z64).unwrap_err(), ZipError::Zip64);
+
+        // 2. Two central directory entries whose local spans overlap must be rejected.
+        // Build inner local entry `b` embedded inside outer entry `a`'s payload bytes.
+        let mut inner = Vec::new();
+        let b_name = b"b";
+        let b_data = b"hi";
+        let b_crc = crc(b_data);
+        let b_len = u32::try_from(b_data.len()).unwrap();
+        let b_name_len = u16::try_from(b_name.len()).unwrap();
+        inner.extend_from_slice(&LOCAL_SIG.to_le_bytes());
+        inner.extend_from_slice(&20_u16.to_le_bytes());
+        inner.extend_from_slice(&0_u16.to_le_bytes());
+        inner.extend_from_slice(&0_u16.to_le_bytes());
+        inner.extend_from_slice(&0_u16.to_le_bytes());
+        inner.extend_from_slice(&0_u16.to_le_bytes());
+        inner.extend_from_slice(&b_crc.to_le_bytes());
+        inner.extend_from_slice(&b_len.to_le_bytes());
+        inner.extend_from_slice(&b_len.to_le_bytes());
+        inner.extend_from_slice(&b_name_len.to_le_bytes());
+        inner.extend_from_slice(&0_u16.to_le_bytes());
+        inner.extend_from_slice(b_name);
+        inner.extend_from_slice(b_data);
+
+        let a_name = b"a";
+        let a_data = inner.as_slice();
+        let a_crc = crc(a_data);
+        let a_len = u32::try_from(a_data.len()).unwrap();
+        let a_name_len = u16::try_from(a_name.len()).unwrap();
+        let b_offset = u32::try_from(30 + a_name.len()).unwrap();
+
+        let mut zip = Vec::new();
+        zip.extend_from_slice(&LOCAL_SIG.to_le_bytes());
+        zip.extend_from_slice(&20_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&a_crc.to_le_bytes());
+        zip.extend_from_slice(&a_len.to_le_bytes());
+        zip.extend_from_slice(&a_len.to_le_bytes());
+        zip.extend_from_slice(&a_name_len.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(a_name);
+        zip.extend_from_slice(a_data);
+
+        let cd_offset = u32::try_from(zip.len()).unwrap();
+        let mut central = Vec::new();
+        for (name, data, entry_crc, off) in [
+            (a_name.as_slice(), a_data, a_crc, 0_u32),
+            (b_name.as_slice(), b_data.as_slice(), b_crc, b_offset),
+        ] {
+            let dlen = u32::try_from(data.len()).unwrap();
+            let nlen = u16::try_from(name.len()).unwrap();
+            central.extend_from_slice(&CENTRAL_SIG.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&entry_crc.to_le_bytes());
+            central.extend_from_slice(&dlen.to_le_bytes());
+            central.extend_from_slice(&dlen.to_le_bytes());
+            central.extend_from_slice(&nlen.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u32.to_le_bytes());
+            central.extend_from_slice(&off.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let cd_size = u32::try_from(central.len()).unwrap();
+        zip.extend_from_slice(&central);
+        zip.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&2_u16.to_le_bytes());
+        zip.extend_from_slice(&2_u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+
+        assert!(matches!(
+            Archive::parse_standard(&zip),
+            Err(ZipError::LocalHeader(_))
+        ));
     }
 }

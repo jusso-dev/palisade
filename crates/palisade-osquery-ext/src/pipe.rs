@@ -67,6 +67,11 @@ impl AgentPipe {
     pub fn open() -> std::io::Result<Self> {
         let pid = running_pid()?;
         let process = PipeServerProcess::open(pid)?;
+        // Confirm SCM still reports the same PID after pinning the process
+        // handle, closing the PID-reuse window between query and OpenProcess.
+        if running_pid()? != pid {
+            return Err(unverified());
+        }
         let path = process.image_path()?;
         if !path
             .file_name()
