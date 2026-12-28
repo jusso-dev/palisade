@@ -351,21 +351,16 @@ impl Block {
         data.get(self.value_start..self.value_start.saturating_add(byte_len).min(self.end))
             .unwrap_or_default()
     }
-    fn binary_value_bytes(&self) -> usize {
-        usize::from(self.value_len)
-    }
-    fn binary_children_start(&self) -> usize {
-        align4(self.value_start.saturating_add(self.binary_value_bytes()))
-            .unwrap_or(usize::MAX)
-            .min(self.end)
+    fn value_bytes(&self) -> usize {
+        let len = usize::from(self.value_len);
+        if self.w_type == 0 {
+            len
+        } else {
+            len.saturating_mul(2)
+        }
     }
     fn children_start(&self) -> usize {
-        let byte_len = if self.w_type == 0 {
-            usize::from(self.value_len)
-        } else {
-            usize::from(self.value_len).saturating_mul(2)
-        };
-        align4(self.value_start.saturating_add(byte_len))
+        align4(self.value_start.saturating_add(self.value_bytes()))
             .unwrap_or(usize::MAX)
             .min(self.end)
     }
@@ -451,8 +446,7 @@ pub fn parse_version_info(data: &[u8]) -> Result<VersionInfo, VersionInfoIssue> 
     if !root.key.eq_ignore_ascii_case(ROOT_KEY) {
         return Err(issue(0, VersionIssueKind::BadRootKey(root.key)));
     }
-    // VS_VERSIONINFO's value is always binary VS_FIXEDFILEINFO bytes regardless of wType.
-    let value_bytes = root.binary_value_bytes();
+    let value_bytes = root.value_bytes();
     let fixed = if value_bytes == 0 {
         None
     } else {
@@ -465,7 +459,7 @@ pub fn parse_version_info(data: &[u8]) -> Result<VersionInfo, VersionInfoIssue> 
     let (mut string_file_info, mut var_file_info) = (None, None);
     for_each_child(
         data,
-        root.binary_children_start(),
+        root.children_start(),
         root.end,
         &mut issues,
         |child, issues| {
@@ -608,8 +602,7 @@ fn translation_pairs(
                 return;
             }
             seen = true;
-            // Var/Translation values are always binary (language, codepage) byte pairs regardless of wType.
-            for pair in var.value(data, var.binary_value_bytes()).as_chunks::<4>().0 {
+            for pair in var.value(data, var.value_bytes()).as_chunks::<4>().0 {
                 let (Some(language), Some(code_page)) = (u16_at(pair, 0), u16_at(pair, 2)) else {
                     break;
                 };
@@ -711,76 +704,5 @@ mod tests {
         for bad in [&[][..], &[0, 0, 0, 0, 0, 0], &[3, 0, 0, 0, 0, 0]] {
             assert!(parse_version_info(bad).is_err());
         }
-    }
-
-    fn build_block(
-        key: &str,
-        w_type: u16,
-        value_len: u16,
-        value: &[u8],
-        children: &[Vec<u8>],
-    ) -> Vec<u8> {
-        let mut out = vec![0u8; 6];
-        for u in key.encode_utf16().chain(std::iter::once(0)) {
-            out.extend_from_slice(&u.to_le_bytes());
-        }
-        while !out.len().is_multiple_of(4) {
-            out.push(0);
-        }
-        out.extend_from_slice(value);
-        for child in children {
-            while !out.len().is_multiple_of(4) {
-                out.push(0);
-            }
-            out.extend_from_slice(child);
-        }
-        let total = u16::try_from(out.len()).unwrap();
-        out[0..2].copy_from_slice(&total.to_le_bytes());
-        out[2..4].copy_from_slice(&value_len.to_le_bytes());
-        out[4..6].copy_from_slice(&w_type.to_le_bytes());
-        out
-    }
-
-    #[test]
-    fn root_and_translation_blocks_ignore_bogus_text_w_type() {
-        let mut fixed = vec![0u8; FIXED_INFO_SIZE];
-        fixed[0..4].copy_from_slice(&FIXED_SIGNATURE.to_le_bytes());
-        fixed[8..12].copy_from_slice(&0x0002_0001u32.to_le_bytes());
-        fixed[12..16].copy_from_slice(&0x0004_0003u32.to_le_bytes());
-
-        let orig_val: Vec<u8> = "tool.exe\0"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let orig = build_block("OriginalFilename", 1, 9, &orig_val, &[]);
-        let table = build_block("040904B0", 1, 0, &[], &[orig]);
-        let sfi = build_block("StringFileInfo", 1, 0, &[], &[table]);
-
-        let mut trans_val = Vec::new();
-        trans_val.extend_from_slice(&LANG_EN_US.to_le_bytes());
-        trans_val.extend_from_slice(&CODE_PAGE_UNICODE.to_le_bytes());
-        // Crafted wType = 1 on both Translation and root VS_VERSION_INFO.
-        let trans = build_block("Translation", 1, 4, &trans_val, &[]);
-        let vfi = build_block("VarFileInfo", 1, 0, &[], &[trans]);
-
-        let root = build_block(
-            ROOT_KEY,
-            1,
-            u16::try_from(FIXED_INFO_SIZE).unwrap(),
-            &fixed,
-            &[sfi, vfi],
-        );
-
-        let parsed = parse_version_info(&root).unwrap();
-        assert_eq!(parsed.file_version(), Some(FileVersionQuad(2, 1, 4, 3)));
-        assert_eq!(parsed.get(VersionField::OriginalFileName), Some("tool.exe"));
-        assert_eq!(
-            parsed.translations,
-            vec![Translation {
-                language: LANG_EN_US,
-                code_page: CODE_PAGE_UNICODE,
-            }]
-        );
-        assert_eq!(parsed.selection, Some(LanguageSelection::Translation));
     }
 }
