@@ -157,18 +157,30 @@ pub(crate) fn parse(
     if count > MAX_PROPERTIES {
         return Err(SummaryError::TooManyProperties);
     }
+    let table_end = 8_usize
+        .checked_add(
+            count
+                .checked_mul(8)
+                .ok_or(SummaryError::Header("property table"))?,
+        )
+        .ok_or(SummaryError::Header("property table"))?;
+    if table_end > section.len() {
+        return Err(SummaryError::Header("property table"));
+    }
     let entry = |i: usize| -> Option<(u32, usize)> {
         let at = 8 + 8 * i;
         let off = usize::try_from(u32_le(section, at + 4)?).ok()?;
-        (off < section.len()).then_some((u32_le(section, at)?, off))
+        (off >= table_end && off < section.len()).then_some((u32_le(section, at)?, off))
     };
     let mut codepage = 0_u32;
+    let mut saw_codepage = false;
     for i in 0..count {
         let (id, off) = entry(i).ok_or(SummaryError::Header("property table"))?;
         if id == pid::CODEPAGE {
-            if u32_le(section, off) != Some(VT_I2) {
+            if saw_codepage || u32_le(section, off) != Some(VT_I2) {
                 return Err(SummaryError::Property(id));
             }
+            saw_codepage = true;
             codepage = u32::from(u16_le(section, off + 4).ok_or(SummaryError::Property(id))?);
         }
     }
@@ -333,6 +345,25 @@ mod tests {
         assert_eq!(
             parse(&stream(&[(pid::TITLE, VT_LPSTR, long)]), ascii),
             Err(SummaryError::Property(pid::TITLE))
+        );
+        // Property offset pointing inside the property table header must be rejected.
+        let mut overlapping = stream(&[(pid::PAGE_COUNT, VT_I4, 1_u32.to_le_bytes().to_vec())]);
+        // Section starts at offset 48; first entry's offset field is at 48 + 8 + 4 = 60.
+        overlapping[60..64].copy_from_slice(&4_u32.to_le_bytes());
+        assert_eq!(
+            parse(&overlapping, ascii),
+            Err(SummaryError::Header("property table"))
+        );
+        // Duplicate codepage property must be rejected before decoding strings.
+        assert_eq!(
+            parse(
+                &stream(&[
+                    (pid::CODEPAGE, VT_I2, 1252_u16.to_le_bytes().to_vec()),
+                    (pid::CODEPAGE, VT_I2, 65001_u16.to_le_bytes().to_vec()),
+                ]),
+                ascii
+            ),
+            Err(SummaryError::Property(pid::CODEPAGE))
         );
         assert!(parse(b"", ascii).is_err());
     }

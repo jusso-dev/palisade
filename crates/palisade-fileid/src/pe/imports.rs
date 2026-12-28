@@ -559,6 +559,7 @@ pub(super) fn parse_exports(
             }
         }
     }
+    let mut listed_notable = NotableExports::default();
     let listed_names = num_names.min(u32::try_from(MAX_EXPORTS).unwrap_or(u32::MAX));
     for i in 0..listed_names {
         let (Some(name), Some(index)) = (
@@ -580,6 +581,15 @@ pub(super) fn parse_exports(
             continue;
         };
         flaw.record(&mut info.truncated, &mut bad, warnings);
+        if !name.cut {
+            match name.text.as_str() {
+                "CPlApplet" => listed_notable.cpl_applet = true,
+                "DllRegisterServer" => listed_notable.dll_register_server = true,
+                "DllGetClassObject" => listed_notable.dll_get_class_object = true,
+                "ServiceMain" => listed_notable.service_main = true,
+                _ => {}
+            }
+        }
         info.exports.push(Export {
             name: Some(name.text),
             ordinal,
@@ -673,10 +683,10 @@ pub(super) fn parse_exports(
         service_main,
     ] = lookups.map(|l| matches!(l, Lookup::Found(_)));
     info.notable = NotableExports {
-        cpl_applet,
-        dll_register_server,
-        dll_get_class_object,
-        service_main,
+        cpl_applet: cpl_applet || listed_notable.cpl_applet,
+        dll_register_server: dll_register_server || listed_notable.dll_register_server,
+        dll_get_class_object: dll_get_class_object || listed_notable.dll_get_class_object,
+        service_main: service_main || listed_notable.service_main,
     };
     Some(info)
 }

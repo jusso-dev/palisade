@@ -912,6 +912,19 @@ fn exports_basic_notable_caps_and_bounded_reads() {
         .dll_register_server
     );
 
+    // Unsorted export name table where binary search misses `ServiceMain` and `CPlApplet`.
+    let unsorted = exports_of(
+        &[
+            (b"ZZZ".to_vec(), 0),
+            (b"ServiceMain".to_vec(), 1),
+            (b"CPlApplet".to_vec(), 2),
+        ],
+        &[0x1000, 0x1010, 0x1020],
+    )
+    .exports
+    .unwrap();
+    assert!(unsorted.notable.service_main && unsorted.notable.cpl_applet);
+
     let e = exports_of(&[(b"Named".to_vec(), 2)], &[0x1000, 0, 0x1020])
         .exports
         .unwrap();

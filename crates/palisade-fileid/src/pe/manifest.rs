@@ -439,7 +439,11 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, ManifestError> {
         (Manifest::default(), Path(Vec::new()), Scopes::default());
     let (mut elements, mut roots, mut seen_anything, mut seen_exec) =
         (0_usize, 0_usize, false, false);
-    let (mut seen_text, mut text_field, mut text) = (Vec::with_capacity(3), None, Text::default());
+    let (mut seen_text, mut text_field, mut text) = (
+        Vec::with_capacity(3),
+        None::<(TextField, usize)>,
+        Text::default(),
+    );
     loop {
         let event = reader.read_event().map_err(|e| xml_err(e.to_string()))?;
         match event {
@@ -462,14 +466,13 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, ManifestError> {
                 bind_prefixes(e, &mut scopes)?;
                 path.0.push(e.local_name().as_ref().as_bytes().to_vec());
                 element(e, &path, &mut out, &mut seen_exec)?;
-                text_field = None;
                 let setting = path.windows_setting().filter(|f| !seen_text.contains(f));
                 if !empty {
-                    text_field = setting;
-                    if let Some(f) = text_field {
+                    if let Some(f) = setting {
+                        text_field = Some((f, path.0.len()));
                         seen_text.push(f);
+                        text.clear();
                     }
-                    text.clear();
                 } else {
                     if let Some(f) = setting {
                         seen_text.push(f);
@@ -492,7 +495,7 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, ManifestError> {
                 if path.0.is_empty() && !raw.chars().all(is_xml_space) {
                     return Err(xml_err("text outside the root element"));
                 }
-                if text_field.is_some() {
+                if text_field.is_some_and(|(_, depth)| path.0.len() == depth) {
                     text.push(&raw);
                 }
             }
@@ -502,7 +505,7 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, ManifestError> {
                 if path.0.is_empty() {
                     return Err(xml_err("CDATA outside the root element"));
                 }
-                if text_field.is_some() {
+                if text_field.is_some_and(|(_, depth)| path.0.len() == depth) {
                     text.push(&raw);
                 }
             }
@@ -525,14 +528,15 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, ManifestError> {
                 if path.0.is_empty() {
                     return Err(xml_err("reference outside the root element"));
                 }
-                if text_field.is_some() {
+                if text_field.is_some_and(|(_, depth)| path.0.len() == depth) {
                     text.push(&resolved);
                 }
             }
             Event::End(_) => {
+                let closed_depth = path.0.len();
                 path.0.pop();
                 scopes.pop();
-                if let Some(field) = text_field.take() {
+                if let Some((field, _)) = text_field.take_if(|(_, depth)| *depth == closed_depth) {
                     let value = text.value();
                     match field {
                         TextField::AutoElevate => out.auto_elevate = value.as_bool(),
@@ -775,7 +779,7 @@ fn installer_heuristic(
 
 #[cfg(test)]
 mod tests {
-    use super::Scopes;
+    use super::{Scopes, parse_manifest};
 
     #[test]
     fn a_prefix_declared_twice_stays_bound_until_both_close() {
@@ -789,5 +793,29 @@ mod tests {
         assert!(!scopes.is_bound(b"x"));
         scopes.pop();
         assert!(!scopes.is_bound(b"x"));
+    }
+
+    #[test]
+    fn mixed_child_elements_do_not_hide_direct_windows_settings_text() {
+        let wrap = |inner: &str| {
+            format!(
+                "<assembly><application><windowsSettings>{inner}</windowsSettings></application></assembly>"
+            )
+        };
+        for xml in [
+            wrap("<autoElevate>true<x/></autoElevate>"),
+            wrap("<autoElevate><x/>true</autoElevate>"),
+            wrap("<autoElevate>t<x>ignored</x>rue</autoElevate>"),
+        ] {
+            let m = parse_manifest(xml.as_bytes()).unwrap();
+            assert_eq!(m.auto_elevate, Some(true), "{xml}");
+        }
+        // Text exclusively inside a nested child element still does not count.
+        let nested_only =
+            parse_manifest(wrap("<autoElevate><x>true</x></autoElevate>").as_bytes()).unwrap();
+        assert_eq!(nested_only.auto_elevate, None);
+
+        let dpi = parse_manifest(wrap("<dpiAware>true<x/></dpiAware>").as_bytes()).unwrap();
+        assert_eq!(dpi.dpi_aware.as_deref(), Some("true"));
     }
 }
