@@ -19,7 +19,7 @@ fn write_ev(w: &mut Writer<&mut Vec<u8>>, ev: Event<'_>) -> Result<(), RuleCollE
 /// Emits a full legacy rule-collection XML document (`Version="1"`).
 pub fn emit_xml(policy: &RuleCollectionPolicy) -> Result<String, RuleCollError> {
     let mut buf = Vec::new();
-    let mut w = Writer::new_with_indent(&mut buf, b' ', 2);
+    let mut w = Writer::new_with_indent(&mut buf, ' ', 2);
 
     let mut root = BytesStart::new(RULECOLL_ROOT_ELEMENT);
     let ver = policy.version.to_string();
@@ -43,7 +43,7 @@ pub fn emit_xml(policy: &RuleCollectionPolicy) -> Result<String, RuleCollError> 
 /// node (#86, #89).
 pub fn emit_fragment(collection: &RuleCollection) -> Result<String, RuleCollError> {
     let mut buf = Vec::new();
-    let mut w = Writer::new_with_indent(&mut buf, b' ', 2);
+    let mut w = Writer::new_with_indent(&mut buf, ' ', 2);
     write_collection(&mut w, collection)?;
     let mut out = String::from_utf8(buf).map_err(|e| RuleCollError::Xml(e.to_string()))?;
     if !out.ends_with('\n') {
