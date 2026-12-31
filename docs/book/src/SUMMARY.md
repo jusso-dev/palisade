@@ -277,6 +277,7 @@
         - [Fleet lab](../../fleet-lab.md)
     - [Core engine performance report](../../performance-report.md)
     - [Continuous integration](../../ci.md)
+    - [Progress log](../../progress-log.md)
     - [Packaging](../../packaging.md)
     - [Releasing](../../releasing.md)
     - [Code signing policy](../../code-signing-policy.md)
