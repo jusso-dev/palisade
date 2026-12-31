@@ -206,6 +206,7 @@ fn a_mandatory_deny_blocks_in_every_mode_and_session() {
         mixed(vec![
             rule(1, hash_a(), allow()),
             rule(3, hash_a(), trust()),
+            rule(6, hash_a(), audit()),
             ovr(rule(4, hash_a(), deny()), "never_enforce"),
         ]),
         (
@@ -213,9 +214,19 @@ fn a_mandatory_deny_blocks_in_every_mode_and_session() {
             "blocklist",
             true,
             false,
-            vec![rule(2, publisher(), deny())],
+            vec![
+                rule(2, hash_a(), json!({"type": "deny", "kill_running": true})),
+                rule(5, folder(), deny()),
+            ],
         ),
     ]);
+    // T-engine-05: preserve the other mandatory hit for exemption screening
+    // as well as the ordinary overridden rules, annotations and deny effects.
+    let expected = decide(&policy);
+    assert_eq!(numbers(expected.mandatory_overridden()), vec![5]);
+    assert_eq!(numbers(expected.overridden()), vec![1, 3, 4, 5]);
+    assert_eq!(numbers(expected.annotations()), vec![6]);
+    assert!(expected.directives().kill_running);
     for mode in [Mode::Monitor, Mode::Audit, Mode::Learning, Mode::Enforce] {
         for session in [
             None,
@@ -232,6 +243,7 @@ fn a_mandatory_deny_blocks_in_every_mode_and_session() {
                         lockdown: false,
                     },
                 );
+                assert_eq!(d, expected, "{mode:?} {session:?} {connectivity:?}");
                 assert_eq!(
                     (d.outcome(), d.reason_code(), d.mode(), winner(&d)),
                     (

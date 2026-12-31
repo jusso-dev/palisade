@@ -803,6 +803,12 @@ impl<'p> Evaluator<'p> {
         let t = subject.object_type;
         let inputs = self.inputs(subject, matched);
         let (full, winner) = self.run(matched, subject, &inputs, trace_id);
+        // T-engine-05, ADR 0004: callers have checked for a disabled device.
+        // Neither mode nor a session can relax a mandatory deny. Keep the full
+        // stage-1 evidence without cloning it for either enforcement layer.
+        if full.reason_code() == ReasonCode::MandatoryDeny {
+            return full;
+        }
         let unhandled = full.unhandled();
         let boot = inputs.six.boot_audit && unhandled;
         if !full.outcome().stops() {
