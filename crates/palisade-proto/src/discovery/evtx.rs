@@ -143,7 +143,16 @@ impl State<'_> {
         let before = correlator.stats();
         let groups = correlator.push(record, now);
         let after = correlator.stats();
-        if after.invalid_signatures > before.invalid_signatures {
+        let discarded = correlator.take_discarded_signatures();
+        if !discarded.is_empty() {
+            for sig in discarded {
+                self.out.reject(
+                    &self.limits,
+                    sig.record_id.unwrap_or(0),
+                    "signature companion count disagreed with decision",
+                );
+            }
+        } else if after.invalid_signatures > before.invalid_signatures {
             self.out.reject(
                 &self.limits,
                 record_id,
@@ -352,6 +361,37 @@ mod tests {
         late[1].filetime = fixture::filetime(1_764_000_010);
         let out = import_all(&fixture::file(&late));
         assert!(out.items.len() == 1 && out.items[0].signer.is_empty());
+
+        // Companion-first mismatch: companions 10 & 11 announce count=2, decision 30
+        // announces count=3 and later completes with valid companions 31, 32, 33.
+        // Only the discarded companions (10, 11) must appear in `rejected`, and
+        // decision 30 must be imported cleanly.
+        let [mut dec30, base_sig] =
+            fixture::audit_pair(30, 1_764_000_000, [0xcd; 32], "C:\\Tools\\app.exe");
+        let set_u32 = |rec: &mut fixture::Record, key: &str, val: u32| {
+            rec.data.iter_mut().find(|(k, _)| k == key).unwrap().1 = Value::U32(val);
+        };
+        set_u32(&mut dec30, "TotalSignatureCount", 3);
+        let make_sig = |id: u64, idx: u32, total: u32| {
+            let mut s = base_sig.clone();
+            s.record_id = id;
+            set_u32(&mut s, "Signature", idx);
+            set_u32(&mut s, "TotalSignatureCount", total);
+            s
+        };
+        let records = [
+            make_sig(10, 0, 2),
+            make_sig(11, 1, 2),
+            dec30,
+            make_sig(31, 0, 3),
+            make_sig(32, 1, 3),
+            make_sig(33, 2, 3),
+        ];
+        let out = import_all(&fixture::file(&records));
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.rejected_total, 2);
+        let rejected_ids: Vec<u64> = out.rejected.iter().map(|r| r.at).collect();
+        assert_eq!(rejected_ids, vec![10, 11]);
     }
 
     #[test]
