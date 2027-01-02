@@ -654,17 +654,16 @@ pub fn lint_policy(doc: &PolicyDocument, config: &LintConfig, ctx: &LintContext)
 
     diagnostics.extend(eval_sup.invalid_diagnostics);
 
-    let sort_key = |d: &Diagnostic| {
-        (
-            std::cmp::Reverse(d.severity),
-            d.id.clone(),
-            d.rule_set_id,
-            d.rule_id,
-            d.message.clone(),
-        )
+    let cmp_diag = |a: &Diagnostic, b: &Diagnostic| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.rule_set_id.cmp(&b.rule_set_id))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| a.message.cmp(&b.message))
     };
-    diagnostics.sort_by_key(sort_key);
-    suppressed.sort_by_key(sort_key);
+    diagnostics.sort_by(cmp_diag);
+    suppressed.sort_by(cmp_diag);
 
     let mut summary = LintSummary {
         suppressed: suppressed.len(),

@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use palisade_core::ObjectType;
 use regex_syntax::hir::{Hir, HirKind};
@@ -23,6 +25,47 @@ use super::{LintCheck, LintEnv, RawDiagnostic};
 /// Maximum peer candidates compared per index bucket so pathological duplicate
 /// buckets cannot degrade to quadratic runtime on 50k-rule bundles.
 const MAX_BUCKET_PEERS: usize = 64;
+
+/// Compact bucket that avoids a heap `Vec` allocation for the overwhelmingly
+/// common single-rule key case in 50k-rule indexes.
+enum IndexBucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl IndexBucket {
+    fn insert(map: &mut HashMap<String, Self>, key: String, idx: usize, cap: Option<usize>) {
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(Self::One(idx));
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => match o.get_mut() {
+                Self::One(first) => {
+                    let first = *first;
+                    if cap.is_none_or(|limit| limit > 1) {
+                        *o.get_mut() = Self::Many(vec![first, idx]);
+                    }
+                }
+                Self::Many(list) => {
+                    if cap.is_none_or(|limit| list.len() < limit) {
+                        list.push(idx);
+                    }
+                }
+            },
+        }
+    }
+
+    fn extend_peers(&self, self_idx: usize, out: &mut Vec<usize>) {
+        match self {
+            Self::One(only) => {
+                if *only != self_idx {
+                    out.push(*only);
+                }
+            }
+            Self::Many(list) => out.extend_from_slice(list),
+        }
+    }
+}
 
 /// Correctness pass implementing `PAL1001`–`PAL1011`.
 pub struct CorrectnessPass;
@@ -44,6 +87,30 @@ struct RuleEntry<'a> {
     set: &'a RuleSet,
     rule: &'a Rule,
     verdict: Option<Verdict>,
+}
+
+fn lowered_trimmed_cow(s: &str) -> Cow<'_, str> {
+    let trimmed = s.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+fn normalized_hash_cow(v: &str) -> Cow<'_, str> {
+    let digits = v
+        .strip_prefix("0x")
+        .or_else(|| v.strip_prefix("0X"))
+        .unwrap_or(v);
+    if !digits.is_empty()
+        && digits
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Cow::Borrowed(digits);
+    }
+    Cow::Owned(normalize_hex(v).unwrap_or_else(|| v.to_ascii_lowercase()))
 }
 
 /// Checks `PAL1005` (unresolved refs), `PAL1006` (empty groups), `PAL1010`
@@ -106,7 +173,9 @@ fn check_structure_and_refs(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
         );
     }
 
-    let mut seen_rule_ids: HashMap<RuleId, (RuleSetId, usize)> = HashMap::new();
+    let total_rules: usize = doc.rule_sets.iter().map(|s| s.rules.len()).sum();
+    let mut seen_rule_ids: HashMap<RuleId, (RuleSetId, usize)> =
+        HashMap::with_capacity(total_rules);
     for (set_idx, set) in doc.rule_sets.iter().enumerate() {
         if set.mode_override.is_some()
             && (set.mandatory
@@ -126,7 +195,7 @@ fn check_structure_and_refs(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
             );
         }
 
-        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut seen_names: HashSet<Cow<'_, str>> = HashSet::with_capacity(set.rules.len());
         for (rule_idx, rule) in set.rules.iter().enumerate() {
             if let Some(&(first_set, _)) = seen_rule_ids.get(&rule.id) {
                 out.push(
@@ -143,7 +212,7 @@ fn check_structure_and_refs(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
                 seen_rule_ids.insert(rule.id, (set.id, rule_idx));
             }
 
-            let lowered_name = rule.name.trim().to_ascii_lowercase();
+            let lowered_name = lowered_trimmed_cow(&rule.name);
             if !seen_names.insert(lowered_name) {
                 out.push(
                     RawDiagnostic::new(
@@ -307,14 +376,14 @@ fn check_single_rule_defects(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
             }
 
             // Walk criteria for PAL1007 and PAL1008.
-            for crit in collect_criteria(&rule.match_) {
+            for_each_criterion(&rule.match_, &mut |crit| {
                 if matches!(crit.field.class(), FieldClass::Version) {
                     check_version_criterion(crit, set.id, rule, set_idx, rule_idx, out);
                 }
                 if matches!(crit.operator, Operator::Regex | Operator::NotRegex) {
                     check_regex_criterion(crit, set.id, rule, set_idx, rule_idx, out);
                 }
-            }
+            });
         }
     }
 }
@@ -415,7 +484,8 @@ fn has_nested_quantifier(hir: &Hir, inside_rep: bool) -> bool {
 /// `PAL1003` shadowing) designed to stay near-linear on 50,000-rule bundles.
 fn check_indexed_conflicts(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
     let doc = env.doc;
-    let mut entries: Vec<RuleEntry<'_>> = Vec::new();
+    let total_rules: usize = doc.rule_sets.iter().map(|s| s.rules.len()).sum();
+    let mut entries: Vec<RuleEntry<'_>> = Vec::with_capacity(total_rules);
 
     for (set_idx, set) in doc.rule_sets.iter().enumerate() {
         for (rule_idx, rule) in set.rules.iter().enumerate() {
@@ -435,15 +505,15 @@ fn check_indexed_conflicts(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
     }
 
     // 1. Exact canonical key index -> O(n) PAL1001 (duplicate) & PAL1002 (contradiction).
-    let mut exact_buckets: HashMap<String, Vec<usize>> = HashMap::with_capacity(entries.len());
+    let mut exact_buckets: HashMap<String, IndexBucket> = HashMap::with_capacity(entries.len());
     // 2. Hash, Path-Trie, and Signer indexes -> fast PAL1003 (subsumption shadowing).
-    let mut hash_index: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut signer_index: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut hash_index: HashMap<String, IndexBucket> = HashMap::with_capacity(entries.len());
+    let mut signer_index: HashMap<String, IndexBucket> = HashMap::new();
     let mut path_trie = PathTrie::default();
 
     for (idx, e) in entries.iter().enumerate() {
         let key = canonical_match_key(e.rule);
-        exact_buckets.entry(key).or_default().push(idx);
+        IndexBucket::insert(&mut exact_buckets, key, idx, None);
 
         if e.verdict.is_some() && !e.rule.catch_all {
             index_rule_for_subsumption(
@@ -459,9 +529,9 @@ fn check_indexed_conflicts(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
     let mut reported_exact_pairs: HashSet<(usize, usize)> = HashSet::new();
 
     for bucket in exact_buckets.values() {
-        if bucket.len() < 2 {
+        let IndexBucket::Many(bucket) = bucket else {
             continue;
-        }
+        };
         // Group indices within each match bucket by `(scope, object_types)` so
         // duplicates and contradictions among later rules are never hidden when
         // `bucket[0]` has a different scope or object-type filter.
@@ -549,8 +619,13 @@ fn check_indexed_conflicts(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
             &path_trie,
             &mut candidates,
         );
-        candidates.sort_unstable();
-        candidates.dedup();
+        if candidates.is_empty() {
+            continue;
+        }
+        if candidates.len() > 1 {
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
 
         for &peer_idx in &candidates {
             if peer_idx == idx || reported_exact_pairs.contains(&(peer_idx, idx)) {
@@ -600,22 +675,19 @@ fn check_indexed_conflicts(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
 fn index_rule_for_subsumption(
     idx: usize,
     rule: &Rule,
-    hash_index: &mut HashMap<String, Vec<usize>>,
-    signer_index: &mut HashMap<String, Vec<usize>>,
+    hash_index: &mut HashMap<String, IndexBucket>,
+    signer_index: &mut HashMap<String, IndexBucket>,
     path_trie: &mut PathTrie,
 ) {
-    for crit in collect_criteria(&rule.match_) {
+    for_each_criterion(&rule.match_, &mut |crit| {
         if !crit.operator.is_positive() {
-            continue;
+            return;
         }
         match crit.field.class() {
             FieldClass::Hash { .. } => {
                 for v in &crit.values {
-                    let norm = normalize_hex(v).unwrap_or_else(|| v.to_ascii_lowercase());
-                    let bucket = hash_index.entry(norm).or_default();
-                    if bucket.len() < MAX_BUCKET_PEERS {
-                        bucket.push(idx);
-                    }
+                    let norm = normalized_hash_cow(v).into_owned();
+                    IndexBucket::insert(hash_index, norm, idx, Some(MAX_BUCKET_PEERS));
                 }
             }
             FieldClass::Path => {
@@ -625,36 +697,35 @@ fn index_rule_for_subsumption(
             }
             _ if crit.field.is_signer() => {
                 for v in &crit.values {
-                    let key = format!("s:{}", v.trim().to_ascii_lowercase());
-                    let bucket = signer_index.entry(key).or_default();
-                    if bucket.len() < MAX_BUCKET_PEERS {
-                        bucket.push(idx);
-                    }
+                    let key = format!("s:{}", lowered_trimmed_cow(v));
+                    IndexBucket::insert(signer_index, key, idx, Some(MAX_BUCKET_PEERS));
                 }
             }
             _ => {}
         }
-    }
+    });
 }
 
 /// Retrieves potential covering peer rules from the hash, signer, and path-trie indexes.
 fn collect_candidates(
-    _idx: usize,
+    self_idx: usize,
     rule: &Rule,
-    hash_index: &HashMap<String, Vec<usize>>,
-    signer_index: &HashMap<String, Vec<usize>>,
+    hash_index: &HashMap<String, IndexBucket>,
+    signer_index: &HashMap<String, IndexBucket>,
     path_trie: &PathTrie,
     out: &mut Vec<usize>,
 ) {
-    for crit in collect_criteria(&rule.match_) {
+    for_each_criterion(&rule.match_, &mut |crit| {
         if !crit.operator.is_positive() {
-            continue;
+            return;
         }
         match crit.field.class() {
             FieldClass::Hash { .. } => {
                 for v in &crit.values {
-                    let norm = normalize_hex(v).unwrap_or_else(|| v.to_ascii_lowercase());
-                    out.extend(hash_index.get(&norm).into_iter().flatten().copied());
+                    let norm = normalized_hash_cow(v);
+                    if let Some(bucket) = hash_index.get(norm.as_ref()) {
+                        bucket.extend_peers(self_idx, out);
+                    }
                 }
             }
             FieldClass::Path => {
@@ -664,13 +735,15 @@ fn collect_candidates(
             }
             _ if crit.field.is_signer() => {
                 for v in &crit.values {
-                    let key = format!("s:{}", v.trim().to_ascii_lowercase());
-                    out.extend(signer_index.get(&key).into_iter().flatten().copied());
+                    let key = format!("s:{}", lowered_trimmed_cow(v));
+                    if let Some(bucket) = signer_index.get(&key) {
+                        bucket.extend_peers(self_idx, out);
+                    }
                 }
             }
             _ => {}
         }
-    }
+    });
 }
 
 /// Segment-based trie for fast O(depth) path prefix and wildcard lookup.
@@ -882,30 +955,49 @@ fn is_match_everything(rule: &Rule) -> bool {
 }
 
 fn contains_library_ref(tree: &Match) -> bool {
-    let mut stack = vec![tree];
-    while let Some(node) = stack.pop() {
-        match node {
-            Match::Ref(_) => return true,
-            Match::All(c) | Match::Any(c) => stack.extend(c),
-            Match::Not(c) => stack.push(c),
-            Match::Criterion(_) => {}
+    match tree {
+        Match::Criterion(_) => false,
+        Match::Ref(_) => true,
+        Match::Not(inner) => contains_library_ref(inner),
+        Match::All(children) | Match::Any(children) => {
+            let mut stack: Vec<&Match> = children.iter().collect();
+            while let Some(node) = stack.pop() {
+                match node {
+                    Match::Ref(_) => return true,
+                    Match::All(c) | Match::Any(c) => stack.extend(c),
+                    Match::Not(c) => stack.push(c),
+                    Match::Criterion(_) => {}
+                }
+            }
+            false
         }
     }
-    false
+}
+
+/// Visits every criterion leaf in a match tree without heap allocation on single-criterion rules.
+pub(crate) fn for_each_criterion<'a>(tree: &'a Match, visit: &mut impl FnMut(&'a Criterion)) {
+    match tree {
+        Match::Criterion(crit) => visit(crit),
+        Match::Ref(_) => {}
+        Match::Not(inner) => for_each_criterion(inner, visit),
+        Match::All(children) | Match::Any(children) => {
+            let mut stack: Vec<&'a Match> = children.iter().rev().collect();
+            while let Some(node) = stack.pop() {
+                match node {
+                    Match::All(c) | Match::Any(c) => stack.extend(c.iter().rev()),
+                    Match::Not(c) => stack.push(c),
+                    Match::Criterion(crit) => visit(crit),
+                    Match::Ref(_) => {}
+                }
+            }
+        }
+    }
 }
 
 /// Collects every criterion leaf in a match tree.
 pub(crate) fn collect_criteria(tree: &Match) -> Vec<&Criterion> {
     let mut out = Vec::new();
-    let mut stack = vec![tree];
-    while let Some(node) = stack.pop() {
-        match node {
-            Match::All(c) | Match::Any(c) => stack.extend(c.iter().rev()),
-            Match::Not(c) => stack.push(c),
-            Match::Criterion(crit) => out.push(crit),
-            Match::Ref(_) => {}
-        }
-    }
+    for_each_criterion(tree, &mut |crit| out.push(crit));
     out
 }
 
@@ -924,9 +1016,25 @@ fn required_positive_criteria(tree: &Match) -> Vec<&Criterion> {
 
 /// Builds a canonical string key for fast O(1) duplicate and contradiction detection.
 fn canonical_match_key(rule: &Rule) -> String {
-    let mut buf = String::new();
+    let mut buf = String::with_capacity(96);
     write_canonical_match(&rule.match_, &mut buf);
     buf
+}
+
+fn write_canonical_value(class: FieldClass, raw: &str, out: &mut String) {
+    match class {
+        FieldClass::Hash { .. } => {
+            let norm = normalized_hash_cow(raw);
+            out.push_str(norm.as_ref());
+        }
+        FieldClass::Path => {
+            out.push_str(&normalize_path_pattern(raw));
+        }
+        _ => {
+            let norm = lowered_trimmed_cow(raw);
+            out.push_str(norm.as_ref());
+        }
+    }
 }
 
 fn write_canonical_match(tree: &Match, out: &mut String) {
@@ -936,13 +1044,18 @@ fn write_canonical_match(tree: &Match, out: &mut String) {
             let mut parts: Vec<String> = children
                 .iter()
                 .map(|c| {
-                    let mut s = String::new();
+                    let mut s = String::with_capacity(64);
                     write_canonical_match(c, &mut s);
                     s
                 })
                 .collect();
             parts.sort();
-            out.push_str(&parts.join(","));
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(part);
+            }
             out.push(')');
         }
         Match::Any(children) => {
@@ -950,13 +1063,18 @@ fn write_canonical_match(tree: &Match, out: &mut String) {
             let mut parts: Vec<String> = children
                 .iter()
                 .map(|c| {
-                    let mut s = String::new();
+                    let mut s = String::with_capacity(64);
                     write_canonical_match(c, &mut s);
                     s
                 })
                 .collect();
             parts.sort();
-            out.push_str(&parts.join(","));
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(part);
+            }
             out.push(')');
         }
         Match::Not(inner) => {
@@ -965,33 +1083,32 @@ fn write_canonical_match(tree: &Match, out: &mut String) {
             out.push(')');
         }
         Match::Ref(r) => {
-            out.push_str("ref(");
-            out.push_str(&r.id.to_string());
-            out.push(')');
+            let _ = write!(out, "ref({})", r.id);
         }
         Match::Criterion(c) => {
-            let mut vals: Vec<String> = c
-                .values
-                .iter()
-                .map(|v| match c.field.class() {
-                    FieldClass::Hash { .. } => {
-                        normalize_hex(v).unwrap_or_else(|| v.to_ascii_lowercase())
+            let _ = write!(out, "f={:?};o={:?};v=", c.field, c.operator);
+            let class = c.field.class();
+            if c.values.len() == 1 {
+                write_canonical_value(class, &c.values[0], out);
+            } else {
+                let mut vals: Vec<String> = c
+                    .values
+                    .iter()
+                    .map(|v| {
+                        let mut s = String::new();
+                        write_canonical_value(class, v, &mut s);
+                        s
+                    })
+                    .collect();
+                vals.sort();
+                for (i, v) in vals.iter().enumerate() {
+                    if i > 0 {
+                        out.push('|');
                     }
-                    FieldClass::Path => normalize_path_pattern(v),
-                    _ => v.trim().to_ascii_lowercase(),
-                })
-                .collect();
-            vals.sort();
-            let mut map: BTreeMap<&str, String> = BTreeMap::new();
-            map.insert("f", format!("{:?}", c.field));
-            map.insert("o", format!("{:?}", c.operator));
-            map.insert("v", vals.join("|"));
-            for (k, v) in map {
-                out.push_str(k);
-                out.push('=');
-                out.push_str(&v);
-                out.push(';');
+                    out.push_str(v);
+                }
             }
+            out.push(';');
         }
     }
 }

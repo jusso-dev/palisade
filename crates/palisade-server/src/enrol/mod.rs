@@ -1236,9 +1236,25 @@ async fn enrol(
                 .as_ref()
                 .map(|value| crate::baseline::signed::normalise_arch(value.as_str()))
                 .filter(|arch| !arch.is_empty() && !arch.chars().any(char::is_control));
+            let domain = payload
+                .facts
+                .domain
+                .as_ref()
+                .map(|value| value.as_str().trim())
+                .filter(|d| !d.is_empty() && !d.chars().any(char::is_control));
+            let hardware_serial = payload
+                .facts
+                .serial
+                .as_ref()
+                .map(|value| value.as_str().trim())
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+            let meta = pg_store::EnrolMetadata {
+                arch: arch.as_deref(),
+                domain,
+                hardware_serial,
+            };
             store_result!(
-                PgEnrolStore::enrol_device(tx, &enrolled, arch.as_deref(), record.permit_replace)
-                    .await
+                PgEnrolStore::enrol_device(tx, &enrolled, meta, record.permit_replace).await
             )
         }
         Admission::Local(store) => {

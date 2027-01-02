@@ -209,7 +209,12 @@ impl FidelityReport {
             rule_ids: Vec::new(),
             lints: Vec::new(),
         });
-        self.recount();
+        match fidelity {
+            Fidelity::Mapped => self.summary.mapped += 1,
+            Fidelity::Approximated => self.summary.approximated += 1,
+            Fidelity::Unsupported => self.summary.unsupported += 1,
+            Fidelity::Informational => self.summary.informational += 1,
+        }
         self.items.len().saturating_sub(1)
     }
 

@@ -1,12 +1,12 @@
 # palisade-console
 
-The web console frontend and the code that embeds its assets.
+The pure-Rust server-rendered web console frontend, HTML builders, i18n catalogues, branding theme engine, and embedded content-hashed static assets (`console.css`, `console.js`).
 
-**Status:** skeleton. The crate compiles but has no functionality yet. Work is tracked in [#136](https://github.com/jusso-dev/palisade/issues/136).
+Mounted on the `palisade-server` Admin listener with strict zero-inline CSP headers and CSRF double-submit protection.
 
 ## Allowed dependencies
 
-`palisade-proto` only. The rules are enforced by `cargo xtask check-deps`.
+`palisade-proto` and `palisade-policy`. The rules are enforced by `cargo xtask check-deps`.
 
 ## Platform support
 

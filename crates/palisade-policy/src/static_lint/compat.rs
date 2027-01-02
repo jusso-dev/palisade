@@ -9,7 +9,7 @@ use crate::dsl;
 use crate::model::{Action, Field, FieldClass, Level, ObjectType, Operator};
 use crate::ops::normalize_hex;
 
-use super::correctness::collect_criteria;
+use super::correctness::{collect_criteria, for_each_criterion};
 use super::security::is_user_writable_path;
 use super::{CompileTarget, LintAutofix, LintCheck, LintEnv, RawDiagnostic};
 
@@ -349,7 +349,7 @@ fn check_large_hash_lists(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
             if !rule.enabled || !matches!(rule.action, Action::Allow {}) {
                 continue;
             }
-            for crit in collect_criteria(&rule.match_) {
+            for_each_criterion(&rule.match_, &mut |crit| {
                 if crit.operator.is_positive()
                     && matches!(crit.field.class(), FieldClass::Hash { .. })
                 {
@@ -362,7 +362,7 @@ fn check_large_hash_lists(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
                         }
                     }
                 }
-            }
+            });
         }
     }
 
@@ -388,9 +388,9 @@ fn check_regex_where_glob_suffices(env: &LintEnv<'_>, out: &mut Vec<RawDiagnosti
             if !rule.enabled {
                 continue;
             }
-            for crit in collect_criteria(&rule.match_) {
+            for_each_criterion(&rule.match_, &mut |crit| {
                 if !matches!(crit.operator, Operator::Regex | Operator::NotRegex) {
-                    continue;
+                    return;
                 }
                 for pat in &crit.values {
                     if regex_syntax::Parser::new().parse(pat).is_ok() && is_simple_glob_regex(pat) {
@@ -406,7 +406,7 @@ fn check_regex_where_glob_suffices(env: &LintEnv<'_>, out: &mut Vec<RawDiagnosti
                         );
                     }
                 }
-            }
+            });
         }
     }
 }

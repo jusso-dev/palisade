@@ -1004,7 +1004,7 @@ impl<'p> Evaluator<'p> {
                 let mut decision =
                     self.decide(winner, trace_id)
                         .with_context(overridden, annotations, Vec::new());
-                if n == 0 {
+                if n == 0 && mandatory.len() > 1 {
                     let mandatory_overridden = mandatory
                         .iter()
                         .filter(|r| r.rule.id != winner.rule.id)

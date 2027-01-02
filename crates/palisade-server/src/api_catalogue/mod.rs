@@ -2191,15 +2191,25 @@ fn validate_smtp(s: &SmtpSettings) -> Result<(), CatalogueError> {
     Ok(())
 }
 
-fn validate_auth(s: &AuthSettings) -> Result<(), CatalogueError> {
-    if s.session_idle_timeout_mins == 0 || s.session_idle_timeout_mins > 1440 {
+pub(crate) fn validate_auth(s: &AuthSettings) -> Result<(), CatalogueError> {
+    if !(5..=480).contains(&s.session_idle_timeout_mins) {
         return Err(CatalogueError::Validation(
-            "auth.session_idle_timeout_mins must be between 1 and 1440".to_owned(),
+            "auth.session_idle_timeout_mins must be between 5 and 480".to_owned(),
         ));
     }
     if s.session_max_lifetime_hours == 0 || s.session_max_lifetime_hours > 720 {
         return Err(CatalogueError::Validation(
             "auth.session_max_lifetime_hours must be between 1 and 720".to_owned(),
+        ));
+    }
+    if u64::from(s.session_max_lifetime_hours) * 60 < u64::from(s.session_idle_timeout_mins) {
+        return Err(CatalogueError::Validation(
+            "auth.session_max_lifetime_hours must be at least session_idle_timeout_mins".to_owned(),
+        ));
+    }
+    if !(30..=3600).contains(&s.step_up_window_secs) {
+        return Err(CatalogueError::Validation(
+            "auth.step_up_window_secs must be between 30 and 3600".to_owned(),
         ));
     }
     if s.lockout_threshold == 0 || s.lockout_threshold > 100 {
@@ -2211,6 +2221,16 @@ fn validate_auth(s: &AuthSettings) -> Result<(), CatalogueError> {
         return Err(CatalogueError::Validation(
             "auth.allowed_methods must not be empty".to_owned(),
         ));
+    }
+    for method in &s.allowed_methods {
+        if !matches!(
+            method.to_ascii_lowercase().as_str(),
+            "local" | "oidc" | "saml" | "ldap"
+        ) {
+            return Err(CatalogueError::Validation(format!(
+                "unsupported auth method `{method}`; expected one of local, oidc, saml, ldap"
+            )));
+        }
     }
     Ok(())
 }

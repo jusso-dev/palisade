@@ -1454,10 +1454,10 @@ mod sod_tests {
             .auth
             .create_user(
                 state.next_id(),
+                tenant.clone(),
                 username.to_owned(),
                 format!("{username}@example.test"),
                 username.to_owned(),
-                tenant.clone(),
                 "Correct-Horse-Battery-99!",
                 false,
                 false,

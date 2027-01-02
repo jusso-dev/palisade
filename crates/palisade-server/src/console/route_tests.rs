@@ -239,6 +239,7 @@ fn dead_buttons(html: &str) -> Vec<String> {
                 "data-close-modal",
                 "data-diff-mode",
                 "data-insert-var",
+                "data-copy",
                 "data-print",
                 "data-reload",
             ]
@@ -954,4 +955,76 @@ async fn exports_need_permission_and_carry_the_filter() {
     assert!(csv.starts_with("time,computer,") && csv.contains("WS-ONE") && !csv.contains("WS-TWO"));
     let (viewer, _) = login_cookie_header(&app, "viewer", PASSWORD).await;
     assert_eq!(get(&app, path, &viewer).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn mfa_enrol_and_settings_controls_enforce_csrf_and_strict_csp() {
+    let state = MgmtState::for_tests();
+    let tid = state.root_tenant_id.to_string();
+    seed_user_with_role(&state, &tid, "admin", PASSWORD, "builtin:super_admin");
+    let app = full_admin_router(state);
+
+    // Unauthenticated GET /mfa/enrol redirects to /login.
+    let (unauth_st, _, unauth_loc) = get(&app, "/mfa/enrol", "").await;
+    assert_eq!(unauth_st, StatusCode::SEE_OTHER);
+    assert_eq!(unauth_loc, "/login?next=/mfa/enrol");
+
+    let (cookie, csrf) = login_cookie_header(&app, "admin", PASSWORD).await;
+
+    // GET /mfa/enrol renders setup form without mutating state and without inline style/script.
+    let (st_get, html_get, _) = get(&app, "/mfa/enrol", &cookie).await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert!(html_get.contains("action=\"/mfa/enrol\""));
+    assert!(!html_get.contains(" style=") && !html_get.contains("<style"));
+
+    // POST /mfa/enrol without CSRF fails closed with 403.
+    let resp_no_csrf = app
+        .clone()
+        .oneshot(
+            Request::post("/mfa/enrol")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(""))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // POST /mfa/enrol with CSRF renders QR SVG, manual Base32 key, recovery codes, and verify form.
+    let resp_ok = app
+        .clone()
+        .oneshot(
+            Request::post("/mfa/enrol")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf_token={csrf}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let body_bytes = to_bytes(resp_ok.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let html_post = String::from_utf8(body_bytes.to_vec()).unwrap();
+    assert!(html_post.contains("<svg"), "expected inline QR SVG");
+    assert!(html_post.contains("One-Time Recovery Codes"));
+    assert!(html_post.contains("/api/v1/auth/mfa/verify"));
+    assert!(!html_post.contains(" style=") && !html_post.contains("<style"));
+
+    // /settings renders Account Security, RBAC role grant, PAT create form, and Retention form.
+    let (st_set, html_set, _) = get(&app, "/settings", &cookie).await;
+    assert_eq!(st_set, StatusCode::OK);
+    for needle in [
+        "/api/v1/auth/password",
+        "/api/v1/rbac/bindings",
+        "/api/v1/tokens",
+        "/api/v1/settings/retention",
+        "action=\"/mfa/enrol\"",
+        "table-wrap",
+    ] {
+        assert!(html_set.contains(needle), "/settings missing {needle}");
+    }
+    assert!(!html_set.contains(" style=") && !html_set.contains("<style"));
 }

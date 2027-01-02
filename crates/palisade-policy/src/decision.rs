@@ -312,7 +312,7 @@ pub struct Decision {
     #[serde(skip)]
     withheld: Option<Box<Directives>>,
     #[serde(skip)]
-    mandatory_overridden: RuleRefs,
+    mandatory_overridden: Option<Box<RuleRefs>>,
 }
 
 impl Decision {
@@ -340,7 +340,7 @@ impl Decision {
             unknown: None,
             trace_id,
             withheld: None,
-            mandatory_overridden: RuleRefs::new(),
+            mandatory_overridden: None,
         }
     }
 
@@ -451,7 +451,9 @@ impl Decision {
     /// [`matched_rule`](Self::matched_rule), sorted by rule ID (#125).
     #[must_use]
     pub(crate) fn mandatory_overridden(&self) -> &[RuleRef] {
-        &self.mandatory_overridden
+        self.mandatory_overridden
+            .as_deref()
+            .map_or(&[], RuleRefs::as_slice)
     }
 
     /// Matching `audit` rules, sorted by rule ID.
@@ -530,8 +532,12 @@ impl Decision {
     }
 
     pub(crate) fn with_mandatory_overridden(mut self, mut mandatory: RuleRefs) -> Self {
-        mandatory.sort_by_key(|r| r.rule_id);
-        self.mandatory_overridden = mandatory;
+        if mandatory.is_empty() {
+            self.mandatory_overridden = None;
+        } else {
+            mandatory.sort_by_key(|r| r.rule_id);
+            self.mandatory_overridden = Some(Box::new(mandatory));
+        }
         self
     }
 

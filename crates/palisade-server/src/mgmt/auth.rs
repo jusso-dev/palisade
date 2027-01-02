@@ -141,6 +141,8 @@ pub enum PasswordPolicyError {
     Breached,
     /// Password matches one of the user's recent passwords.
     Reused,
+    /// Password is missing a character class required by tenant policy.
+    MissingCharacterClass(&'static str),
 }
 
 impl std::fmt::Display for PasswordPolicyError {
@@ -150,13 +152,58 @@ impl std::fmt::Display for PasswordPolicyError {
             Self::TooLong { max } => write!(f, "password must be at most {max} characters long"),
             Self::Breached => f.write_str("password appears in a known breach list"),
             Self::Reused => f.write_str("password was used recently; choose a new one"),
+            Self::MissingCharacterClass(cls) => write!(f, "password must include {cls}"),
+        }
+    }
+}
+
+/// Effective password policy rules enforced on account creation and rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordRequirements {
+    /// Minimum character count (floored at 12; default [`MIN_PASSWORD_LEN`]).
+    pub min_length: usize,
+    /// Require at least one uppercase letter.
+    pub require_uppercase: bool,
+    /// Require at least one lowercase letter.
+    pub require_lowercase: bool,
+    /// Require at least one ASCII decimal digit.
+    pub require_digit: bool,
+    /// Require at least one non-alphanumeric symbol.
+    pub require_symbol: bool,
+    /// Number of prior password hashes retained to reject reuse.
+    pub history_depth: usize,
+}
+
+impl Default for PasswordRequirements {
+    fn default() -> Self {
+        Self {
+            min_length: MIN_PASSWORD_LEN,
+            require_uppercase: false,
+            require_lowercase: false,
+            require_digit: false,
+            require_symbol: false,
+            history_depth: 5,
         }
     }
 }
 
 /// Validates a candidate password against NIST SP 800-63B / #130 / #229 rules.
 pub fn validate_password_policy(password: &str, min_len: usize) -> Result<(), PasswordPolicyError> {
-    let min = min_len.max(MIN_PASSWORD_LEN);
+    validate_password_with_requirements(
+        password,
+        PasswordRequirements {
+            min_length: min_len.max(MIN_PASSWORD_LEN),
+            ..PasswordRequirements::default()
+        },
+    )
+}
+
+/// Validates a candidate password against explicit tenant [`PasswordRequirements`].
+pub fn validate_password_with_requirements(
+    password: &str,
+    reqs: PasswordRequirements,
+) -> Result<(), PasswordPolicyError> {
+    let min = reqs.min_length.max(12);
     let len = password.chars().count();
     if len < min {
         return Err(PasswordPolicyError::TooShort { min });
@@ -169,6 +216,26 @@ pub fn validate_password_policy(password: &str, min_len: usize) -> Result<(), Pa
     let lowered = password.to_ascii_lowercase();
     if BREACHED_PASSWORDS.iter().any(|b| *b == lowered) {
         return Err(PasswordPolicyError::Breached);
+    }
+    if reqs.require_uppercase && !password.chars().any(char::is_uppercase) {
+        return Err(PasswordPolicyError::MissingCharacterClass(
+            "at least one uppercase letter",
+        ));
+    }
+    if reqs.require_lowercase && !password.chars().any(char::is_lowercase) {
+        return Err(PasswordPolicyError::MissingCharacterClass(
+            "at least one lowercase letter",
+        ));
+    }
+    if reqs.require_digit && !password.chars().any(|c| c.is_ascii_digit()) {
+        return Err(PasswordPolicyError::MissingCharacterClass(
+            "at least one digit",
+        ));
+    }
+    if reqs.require_symbol && !password.chars().any(|c| !c.is_alphanumeric()) {
+        return Err(PasswordPolicyError::MissingCharacterClass(
+            "at least one symbol",
+        ));
     }
     Ok(())
 }
@@ -856,6 +923,10 @@ pub enum AuthError {
     DuplicateUser(String),
     /// User or factor not found.
     NotFound(String),
+    /// Account is protected (e.g. break-glass or instance operator) and cannot be modified this way.
+    ProtectedAccount(&'static str),
+    /// Invalid field value supplied for an account operation.
+    Validation(String),
     /// Internal crypto/CSPRNG failure.
     Internal(&'static str),
 }
@@ -880,6 +951,8 @@ impl std::fmt::Display for AuthError {
             Self::PasswordPolicy(e) => write!(f, "{e}"),
             Self::DuplicateUser(u) => write!(f, "user '{u}' already exists"),
             Self::NotFound(m) => f.write_str(m),
+            Self::ProtectedAccount(m) => f.write_str(m),
+            Self::Validation(m) => f.write_str(m),
             Self::Internal(m) => f.write_str(m),
         }
     }
@@ -1167,9 +1240,65 @@ impl AuthStore {
         is_break_glass: bool,
         is_instance_operator: bool,
     ) -> Result<UserSummary, AuthError> {
-        validate_password_policy(password, MIN_PASSWORD_LEN).map_err(AuthError::PasswordPolicy)?;
+        self.create_user_with_requirements(
+            id,
+            tenant_id,
+            username,
+            email,
+            display_name,
+            password,
+            PasswordRequirements::default(),
+            is_break_glass,
+            is_instance_operator,
+        )
+    }
+
+    /// Creates a local user account after enforcing explicit tenant
+    /// [`PasswordRequirements`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_user_with_requirements(
+        &self,
+        id: Uuid7,
+        tenant_id: String,
+        username: String,
+        email: String,
+        display_name: String,
+        password: &str,
+        reqs: PasswordRequirements,
+        is_break_glass: bool,
+        is_instance_operator: bool,
+    ) -> Result<UserSummary, AuthError> {
+        validate_password_with_requirements(password, reqs).map_err(AuthError::PasswordPolicy)?;
+        let username_trimmed = username.trim();
+        let email_trimmed = email.trim();
+        let display_trimmed = display_name.trim();
+        if username_trimmed.is_empty()
+            || username_trimmed.chars().count() > 200
+            || username_trimmed.chars().any(char::is_control)
+        {
+            return Err(AuthError::Validation(
+                "username must be 1..=200 characters without control characters".to_owned(),
+            ));
+        }
+        if display_trimmed.is_empty()
+            || display_trimmed.chars().count() > 200
+            || display_trimmed.chars().any(char::is_control)
+        {
+            return Err(AuthError::Validation(
+                "display_name must be 1..=200 characters without control characters".to_owned(),
+            ));
+        }
+        if email_trimmed.is_empty()
+            || email_trimmed.chars().count() > 254
+            || !email_trimmed.contains('@')
+            || email_trimmed.chars().any(char::is_control)
+        {
+            return Err(AuthError::Validation(
+                "email must be a valid email address".to_owned(),
+            ));
+        }
         let hash = hash_password(password, self.params).map_err(AuthError::Internal)?;
-        let username_norm = username.trim().to_ascii_lowercase();
+        let username_norm = username_trimmed.to_ascii_lowercase();
         let mut guard = self.lock();
         if guard
             .users
@@ -1181,10 +1310,10 @@ impl AuthStore {
         let account = UserAccount {
             id: id.to_string(),
             tenant_id,
-            username: username.trim().to_owned(),
+            username: username_trimmed.to_owned(),
             username_norm,
-            email: email.trim().to_owned(),
-            display_name: display_name.trim().to_owned(),
+            email: email_trimmed.to_owned(),
+            display_name: display_trimmed.to_owned(),
             password_hash: hash.clone(),
             status: AccountStatus::Active,
             is_break_glass,
@@ -2155,6 +2284,469 @@ impl AuthStore {
             }
         }
         disabled
+    }
+
+    /// Async wrapper around [`Self::create_user_with_requirements`] that
+    /// bounds and offloads Argon2id password hashing to Tokio's blocking pool.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_user_with_requirements_async(
+        self: &std::sync::Arc<Self>,
+        id: Uuid7,
+        tenant_id: String,
+        username: String,
+        email: String,
+        display_name: String,
+        password: String,
+        reqs: PasswordRequirements,
+        is_break_glass: bool,
+        is_instance_operator: bool,
+    ) -> Result<UserSummary, AuthError> {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Internal("password hashing pool closed"))?;
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.create_user_with_requirements(
+                id,
+                tenant_id,
+                username,
+                email,
+                display_name,
+                &password,
+                reqs,
+                is_break_glass,
+                is_instance_operator,
+            )
+        })
+        .await
+        .map_err(|_| AuthError::Internal("password hashing worker failed"))?
+    }
+
+    /// Returns whether `user_id` has at least one enabled, verified TOTP factor.
+    #[must_use]
+    pub fn user_has_verified_mfa(&self, user_id: &str) -> bool {
+        self.lock()
+            .mfa_factors
+            .values()
+            .any(|f| f.user_id == user_id && f.enabled && f.verified)
+    }
+
+    /// Updates a tenant user's profile fields and/or account status.
+    /// Disabling or locking revokes active sessions; activating clears user
+    /// lockouts. Returns `(before, after, revoked_session_count)`.
+    pub fn update_user(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        display_name: Option<String>,
+        email: Option<String>,
+        status: Option<AccountStatus>,
+        now_secs: i64,
+    ) -> Result<(UserSummary, UserSummary, usize), AuthError> {
+        let trimmed_display = match display_name {
+            Some(d) => {
+                let t = d.trim();
+                if t.is_empty() || t.chars().count() > 200 || t.chars().any(char::is_control) {
+                    return Err(AuthError::Validation(
+                        "display_name must be 1..=200 characters without control characters"
+                            .to_owned(),
+                    ));
+                }
+                Some(t.to_owned())
+            }
+            None => None,
+        };
+        let trimmed_email = match email {
+            Some(e) => {
+                let t = e.trim();
+                if t.is_empty()
+                    || t.chars().count() > 254
+                    || !t.contains('@')
+                    || t.chars().any(char::is_control)
+                {
+                    return Err(AuthError::Validation(
+                        "email must be a valid email address".to_owned(),
+                    ));
+                }
+                Some(t.to_owned())
+            }
+            None => None,
+        };
+        let mut guard = self.lock();
+        let mfa_enabled = guard
+            .mfa_factors
+            .values()
+            .any(|f| f.user_id == user_id && f.enabled && f.verified);
+        let Some(existing) = guard
+            .users
+            .get(user_id)
+            .filter(|u| u.tenant_id == tenant_id)
+            .cloned()
+        else {
+            return Err(AuthError::NotFound("user not found".to_owned()));
+        };
+        if let Some(next_status) = status
+            && next_status != AccountStatus::Active
+            && (existing.is_break_glass || existing.is_instance_operator)
+        {
+            return Err(AuthError::ProtectedAccount(
+                "break-glass and instance-operator accounts cannot be disabled or locked",
+            ));
+        }
+        let before = summarize_user(&existing, mfa_enabled);
+        let bucket_key = format!("{}:{}", existing.tenant_id, existing.username_norm);
+        let Some(user) = guard.users.get_mut(user_id) else {
+            return Err(AuthError::NotFound("user not found".to_owned()));
+        };
+        if let Some(d) = trimmed_display {
+            user.display_name = d;
+        }
+        if let Some(e) = trimmed_email {
+            user.email = e;
+        }
+        if let Some(st) = status {
+            user.status = st;
+        }
+        user.revision += 1;
+        let after = summarize_user(user, mfa_enabled);
+
+        let mut revoked = 0usize;
+        match status {
+            Some(AccountStatus::Disabled | AccountStatus::Locked) => {
+                for s in guard.sessions.values_mut() {
+                    if s.user_id == user_id && s.revoked_at_secs.is_none() {
+                        s.revoked_at_secs = Some(now_secs);
+                        revoked += 1;
+                    }
+                }
+            }
+            Some(AccountStatus::Active) => {
+                if let Some(b) = guard.user_lockouts.get_mut(&bucket_key) {
+                    b.reset();
+                }
+            }
+            None => {}
+        }
+        Ok((before, after, revoked))
+    }
+
+    /// Deletes a local user account within `tenant_id`, removes its MFA
+    /// factors, clears lockouts, and revokes every active session. Refuses
+    /// protected break-glass and instance-operator accounts.
+    pub fn delete_user_in_tenant(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        now_secs: i64,
+    ) -> Result<(UserSummary, usize), AuthError> {
+        let mut guard = self.lock();
+        let mfa_enabled = guard
+            .mfa_factors
+            .values()
+            .any(|f| f.user_id == user_id && f.enabled && f.verified);
+        let Some(existing) = guard
+            .users
+            .get(user_id)
+            .filter(|u| u.tenant_id == tenant_id)
+            .cloned()
+        else {
+            return Err(AuthError::NotFound("user not found".to_owned()));
+        };
+        if existing.is_break_glass || existing.is_instance_operator {
+            return Err(AuthError::ProtectedAccount(
+                "break-glass and instance-operator accounts cannot be deleted",
+            ));
+        }
+        let summary = summarize_user(&existing, mfa_enabled);
+        let bucket_key = format!("{}:{}", existing.tenant_id, existing.username_norm);
+        guard.users.remove(user_id);
+        guard.mfa_factors.retain(|_, f| f.user_id != user_id);
+        guard.user_lockouts.remove(&bucket_key);
+        let mut revoked = 0usize;
+        for s in guard.sessions.values_mut() {
+            if s.user_id == user_id && s.revoked_at_secs.is_none() {
+                s.revoked_at_secs = Some(now_secs);
+                revoked += 1;
+            }
+        }
+        Ok((summary, revoked))
+    }
+
+    /// Removes all enrolled MFA factors for `user_id` within `tenant_id` and
+    /// revokes active sessions so the user re-authenticates cleanly.
+    pub fn reset_mfa(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        now_secs: i64,
+    ) -> Result<(UserSummary, usize, usize), AuthError> {
+        let mut guard = self.lock();
+        let Some(user) = guard
+            .users
+            .get(user_id)
+            .filter(|u| u.tenant_id == tenant_id)
+            .cloned()
+        else {
+            return Err(AuthError::NotFound("user not found".to_owned()));
+        };
+        let before_factors = guard.mfa_factors.len();
+        guard.mfa_factors.retain(|_, f| f.user_id != user_id);
+        let removed_factors = before_factors.saturating_sub(guard.mfa_factors.len());
+        let mut revoked_sessions = 0usize;
+        for s in guard.sessions.values_mut() {
+            if s.user_id == user_id && s.revoked_at_secs.is_none() {
+                s.revoked_at_secs = Some(now_secs);
+                revoked_sessions += 1;
+            }
+        }
+        if let Some(u) = guard.users.get_mut(user_id) {
+            u.revision += 1;
+            return Ok((summarize_user(u, false), removed_factors, revoked_sessions));
+        }
+        Ok((
+            summarize_user(&user, false),
+            removed_factors,
+            revoked_sessions,
+        ))
+    }
+
+    /// Self-service password rotation: verifies `current_password` (enforcing
+    /// login lockout on failure), validates `new_password` against `reqs` and
+    /// recent password history, updates the Argon2id hash, clears
+    /// `force_password_change`, and revokes every session except
+    /// `keep_session_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn change_password(
+        &self,
+        user_id: &str,
+        current_password: &str,
+        new_password: &str,
+        reqs: PasswordRequirements,
+        keep_session_id: Option<&str>,
+        client_ip: &str,
+        now_secs: i64,
+    ) -> Result<usize, AuthError> {
+        validate_password_with_requirements(new_password, reqs)
+            .map_err(AuthError::PasswordPolicy)?;
+        let (password_hash, history, bucket_key) = {
+            let guard = self.lock();
+            let user = guard
+                .users
+                .get(user_id)
+                .ok_or_else(|| AuthError::NotFound("user not found".to_owned()))?;
+            let bucket_key = format!("{}:{}", user.tenant_id, user.username_norm);
+            if let Some(retry_after_secs) =
+                active_lockout_remaining(&guard, &bucket_key, client_ip, now_secs)
+            {
+                return Err(AuthError::LockedOut { retry_after_secs });
+            }
+            (
+                user.password_hash.clone(),
+                user.password_history.clone(),
+                bucket_key,
+            )
+        };
+
+        if !verify_password(current_password, &password_hash) {
+            return Err(self.record_login_failure(&bucket_key, client_ip, now_secs));
+        }
+
+        if verify_password(new_password, &password_hash) {
+            return Err(AuthError::PasswordPolicy(PasswordPolicyError::Reused));
+        }
+        let check_depth = reqs.history_depth;
+        if check_depth > 0 {
+            let recent = history.iter().rev().take(check_depth);
+            for old_hash in recent {
+                if old_hash != &password_hash && verify_password(new_password, old_hash) {
+                    return Err(AuthError::PasswordPolicy(PasswordPolicyError::Reused));
+                }
+            }
+        }
+
+        let new_hash = hash_password(new_password, self.params).map_err(AuthError::Internal)?;
+        let mut guard = self.lock();
+        if let Some(retry_after_secs) =
+            active_lockout_remaining(&guard, &bucket_key, client_ip, now_secs)
+        {
+            return Err(AuthError::LockedOut { retry_after_secs });
+        }
+        let user = guard
+            .users
+            .get_mut(user_id)
+            .ok_or_else(|| AuthError::NotFound("user not found".to_owned()))?;
+        user.password_hash = new_hash.clone();
+        user.force_password_change = false;
+        user.password_history.push(new_hash);
+        let max_keep = reqs.history_depth.max(1);
+        if user.password_history.len() > max_keep {
+            let drop_n = user.password_history.len() - max_keep;
+            user.password_history.drain(..drop_n);
+        }
+        user.revision += 1;
+        if let Some(b) = guard.user_lockouts.get_mut(&bucket_key) {
+            b.reset();
+        }
+        let mut revoked_others = 0usize;
+        for s in guard.sessions.values_mut() {
+            if s.user_id == user_id
+                && s.revoked_at_secs.is_none()
+                && keep_session_id != Some(s.id.as_str())
+            {
+                s.revoked_at_secs = Some(now_secs);
+                revoked_others += 1;
+            }
+        }
+        Ok(revoked_others)
+    }
+
+    /// Async wrapper around [`Self::change_password`] offloading Argon2id work
+    /// to Tokio's blocking pool under the hash concurrency semaphore.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn change_password_async(
+        self: &std::sync::Arc<Self>,
+        user_id: String,
+        current_password: String,
+        new_password: String,
+        reqs: PasswordRequirements,
+        keep_session_id: Option<String>,
+        client_ip: String,
+        now_secs: i64,
+    ) -> Result<usize, AuthError> {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Internal("password hashing pool closed"))?;
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.change_password(
+                &user_id,
+                &current_password,
+                &new_password,
+                reqs,
+                keep_session_id.as_deref(),
+                &client_ip,
+                now_secs,
+            )
+        })
+        .await
+        .map_err(|_| AuthError::Internal("password hashing worker failed"))?
+    }
+
+    /// Administrative password reset for a tenant user: validates
+    /// `new_password` against `reqs` and history, updates the Argon2id hash,
+    /// sets `force_password_change`, resets lockout, and revokes all active
+    /// sessions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admin_reset_password(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        new_password: &str,
+        reqs: PasswordRequirements,
+        force_password_change: bool,
+        now_secs: i64,
+    ) -> Result<(UserSummary, usize), AuthError> {
+        validate_password_with_requirements(new_password, reqs)
+            .map_err(AuthError::PasswordPolicy)?;
+        let (history, bucket_key) = {
+            let guard = self.lock();
+            let user = guard
+                .users
+                .get(user_id)
+                .filter(|u| u.tenant_id == tenant_id)
+                .ok_or_else(|| AuthError::NotFound("user not found".to_owned()))?;
+            if user.is_instance_operator {
+                return Err(AuthError::ProtectedAccount(
+                    "instance-operator passwords cannot be reset from a tenant API",
+                ));
+            }
+            (
+                user.password_history.clone(),
+                format!("{}:{}", user.tenant_id, user.username_norm),
+            )
+        };
+        let check_depth = reqs.history_depth;
+        if check_depth > 0 {
+            for old_hash in history.iter().rev().take(check_depth) {
+                if verify_password(new_password, old_hash) {
+                    return Err(AuthError::PasswordPolicy(PasswordPolicyError::Reused));
+                }
+            }
+        }
+        let new_hash = hash_password(new_password, self.params).map_err(AuthError::Internal)?;
+        let mut guard = self.lock();
+        let mfa_enabled = guard
+            .mfa_factors
+            .values()
+            .any(|f| f.user_id == user_id && f.enabled && f.verified);
+        let user = guard
+            .users
+            .get_mut(user_id)
+            .filter(|u| u.tenant_id == tenant_id)
+            .ok_or_else(|| AuthError::NotFound("user not found".to_owned()))?;
+        user.password_hash = new_hash.clone();
+        user.force_password_change = force_password_change;
+        user.password_history.push(new_hash);
+        let max_keep = reqs.history_depth.max(1);
+        if user.password_history.len() > max_keep {
+            let drop_n = user.password_history.len() - max_keep;
+            user.password_history.drain(..drop_n);
+        }
+        user.revision += 1;
+        let summary = summarize_user(user, mfa_enabled);
+        if let Some(b) = guard.user_lockouts.get_mut(&bucket_key) {
+            b.reset();
+        }
+        let mut revoked = 0usize;
+        for s in guard.sessions.values_mut() {
+            if s.user_id == user_id && s.revoked_at_secs.is_none() {
+                s.revoked_at_secs = Some(now_secs);
+                revoked += 1;
+            }
+        }
+        Ok((summary, revoked))
+    }
+
+    /// Async wrapper around [`Self::admin_reset_password`] offloading Argon2id
+    /// work to Tokio's blocking pool under the hash concurrency semaphore.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admin_reset_password_async(
+        self: &std::sync::Arc<Self>,
+        tenant_id: String,
+        user_id: String,
+        new_password: String,
+        reqs: PasswordRequirements,
+        force_password_change: bool,
+        now_secs: i64,
+    ) -> Result<(UserSummary, usize), AuthError> {
+        let permit = self
+            .hash_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Internal("password hashing pool closed"))?;
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.admin_reset_password(
+                &tenant_id,
+                &user_id,
+                &new_password,
+                reqs,
+                force_password_change,
+                now_secs,
+            )
+        })
+        .await
+        .map_err(|_| AuthError::Internal("password hashing worker failed"))?
     }
 }
 

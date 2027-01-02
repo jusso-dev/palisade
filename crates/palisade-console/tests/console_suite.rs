@@ -949,14 +949,22 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 sso_only: false,
                 session_idle_minutes: 30,
                 event_retention_days: 180,
+                audit_retention_days: 2555,
                 legal_hold_active: false,
+                current_user_id: "user-admin".to_owned(),
+                current_user_mfa_enabled: true,
                 users: vec![UserRoleRow {
+                    id: "user-admin".to_owned(),
                     username: "admin@example.com".to_owned(),
                     roles: vec!["Super Admin".to_owned()],
                     scope: "Acme Australia".to_owned(),
                     mfa_status: "TOTP Enrolled".to_owned(),
                     state: "active".to_owned(),
+                    is_break_glass: true,
+                    mfa_enrolled: true,
                 }],
+                available_roles: Vec::new(),
+                bindings: Vec::new(),
                 sessions_and_tokens: vec![SessionTokenRow {
                     id_prefix: "sess_9f2a".to_owned(),
                     id: "sess_9f2a77".to_owned(),
@@ -965,6 +973,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                     binding: "IP /24".to_owned(),
                     expires_at: "2026-12-06 22:00".to_owned(),
                 }],
+                personal_tokens: Vec::new(),
                 branding: BrandingConfig::default(),
                 health_checks: vec![HealthCheckRow {
                     component: "Postgres".to_owned(),
@@ -979,6 +988,8 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 .as_str()
                 .contains("WCAG AA Contrast &amp; Branding Valid")
         );
+        assert!(settings_html.as_str().contains("/api/v1/auth/password"));
+        assert!(settings_html.as_str().contains("/mfa/enrol"));
 
         // Role-specific nav & mutation checks
         let nav = visible_nav_groups(&ctx);
@@ -1860,7 +1871,7 @@ fn w7_2_all_dynamic_ids_encoded_pql_escaped_and_js_guarded() {
         );
     }
 
-    // 5. settings.rs (tenant_id and session id)
+    // 5. settings.rs (tenant_id, session id, user id, binding id, pat id)
     let settings_html = render_settings_page(
         &ctx,
         &SettingsView {
@@ -1870,8 +1881,27 @@ fn w7_2_all_dynamic_ids_encoded_pql_escaped_and_js_guarded() {
             sso_only: false,
             session_idle_minutes: 30,
             event_retention_days: 365,
+            audit_retention_days: 2555,
             legal_hold_active: false,
-            users: Vec::new(),
+            current_user_id: "self-id".to_owned(),
+            current_user_mfa_enabled: false,
+            users: vec![UserRoleRow {
+                id: evil_id.to_owned(),
+                username: "other".to_owned(),
+                roles: vec!["Viewer".to_owned()],
+                scope: "Acme".to_owned(),
+                mfa_status: "TOTP Enrolled".to_owned(),
+                state: "active".to_owned(),
+                is_break_glass: false,
+                mfa_enrolled: true,
+            }],
+            available_roles: Vec::new(),
+            bindings: vec![palisade_console::pages::settings::RoleBindingRow {
+                id: evil_id.to_owned(),
+                principal: "other".to_owned(),
+                role_name: "Viewer".to_owned(),
+                scope: "Tenant".to_owned(),
+            }],
             sessions_and_tokens: vec![SessionTokenRow {
                 id_prefix: "sess".to_owned(),
                 id: evil_id.to_owned(),
@@ -1879,6 +1909,14 @@ fn w7_2_all_dynamic_ids_encoded_pql_escaped_and_js_guarded() {
                 principal: "admin".to_owned(),
                 binding: "10.0.0.1".to_owned(),
                 expires_at: "later".to_owned(),
+            }],
+            personal_tokens: vec![palisade_console::pages::settings::PersonalTokenRow {
+                id: evil_id.to_owned(),
+                name: "cli".to_owned(),
+                redacted: "pal_pat_...1234".to_owned(),
+                scopes: vec!["*:read".to_owned()],
+                expires_at: "later".to_owned(),
+                revoked: false,
             }],
             branding: BrandingConfig::default(),
             health_checks: Vec::new(),
@@ -1892,6 +1930,19 @@ fn w7_2_all_dynamic_ids_encoded_pql_escaped_and_js_guarded() {
     assert!(settings_html.as_str().contains(&format!(
         "data-api-path=\"/api/v1/auth/sessions/{encoded_evil}\""
     )));
+    assert!(
+        settings_html
+            .as_str()
+            .contains(&format!("data-api-path=\"/api/v1/users/{encoded_evil}\""))
+    );
+    assert!(settings_html.as_str().contains(&format!(
+        "data-api-path=\"/api/v1/rbac/bindings/{encoded_evil}\""
+    )));
+    assert!(
+        settings_html
+            .as_str()
+            .contains(&format!("data-api-path=\"/api/v1/tokens/{encoded_evil}\""))
+    );
 
     // 6. osquery.rs:309
     let osq_html = render_osquery_page(

@@ -220,10 +220,56 @@ pub fn detect_delimiter(text: &str) -> char {
         .unwrap_or(',')
 }
 
-/// A record: `(row number, header -> value)`.
-type Record = (usize, Vec<(String, String)>);
+fn resolve_column(header: &str, map: &ColumnMap) -> Option<Column> {
+    let trimmed = header.trim();
+    map.columns
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+        .map(|(_, c)| *c)
+        .or_else(|| Column::from_header(header))
+}
 
-fn records(text: &str, format: SourceFormat) -> Result<Vec<Record>, ImportError> {
+fn apply_column(row: &mut Row, col: Option<Column>, raw: String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(col) = col else {
+        return;
+    };
+    if col == Column::Ignore {
+        return;
+    }
+    let v = if trimmed.len() == raw.len() {
+        raw
+    } else {
+        trimmed.to_owned()
+    };
+    match col {
+        Column::Hash => row.hashes.push((v, false)),
+        Column::AuthenticodeSha256 => row.hashes.push((v, true)),
+        Column::Path => row.path = Some(v),
+        Column::Publisher => row.publisher = Some(v),
+        Column::Product => row.product = Some(v),
+        Column::Filename => row.filename = Some(v),
+        Column::Version => row.version = Some(v),
+        Column::MaxVersion => row.max_version = Some(v),
+        Column::Action => row.action = Some(v),
+        Column::Name => row.name = Some(v),
+        Column::Comment => row.comment = Some(v),
+        Column::Owner => row.owner = Some(v),
+        Column::Ticket => row.ticket = Some(v),
+        Column::ReviewBy => row.review_by = Some(v),
+        Column::Expires => row.expires = Some(v),
+        Column::Ignore => {}
+    }
+}
+
+fn parse_rows(
+    text: &str,
+    format: SourceFormat,
+    map: &ColumnMap,
+) -> Result<Vec<(usize, Row)>, ImportError> {
     let text = text.trim_start_matches('\u{feff}');
     match format {
         SourceFormat::Csv => {
@@ -233,17 +279,16 @@ fn records(text: &str, format: SourceFormat) -> Result<Vec<Record>, ImportError>
             let header = it
                 .next()
                 .ok_or_else(|| ImportError::Parse("empty CSV".to_owned()))?;
-            Ok(it
-                .enumerate()
-                .map(|(i, r)| {
-                    let pairs = header
-                        .iter()
-                        .cloned()
-                        .zip(r.into_iter().chain(std::iter::repeat(String::new())))
-                        .collect();
-                    (i + 2, pairs)
-                })
-                .collect())
+            let cols: Vec<Option<Column>> = header.iter().map(|h| resolve_column(h, map)).collect();
+            let mut out = Vec::with_capacity(it.len());
+            for (i, r) in it.enumerate() {
+                let mut row = Row::default();
+                for (&col, cell) in cols.iter().zip(r) {
+                    apply_column(&mut row, col, cell);
+                }
+                out.push((i + 2, row));
+            }
+            Ok(out)
         }
         SourceFormat::Json => {
             let v: serde_json::Value =
@@ -253,7 +298,7 @@ fn records(text: &str, format: SourceFormat) -> Result<Vec<Record>, ImportError>
                 .ok_or_else(|| ImportError::Parse("expected a JSON array of objects".to_owned()))?;
             arr.iter()
                 .enumerate()
-                .map(|(i, v)| json_record(i + 1, v))
+                .map(|(i, v)| json_row(i + 1, v, map))
                 .collect()
         }
         SourceFormat::Ndjson => text
@@ -267,26 +312,31 @@ fn records(text: &str, format: SourceFormat) -> Result<Vec<Record>, ImportError>
                         reason: e.to_string(),
                     }])
                 })?;
-                json_record(i + 1, &v)
+                json_row(i + 1, &v, map)
             })
             .collect(),
-        SourceFormat::HashList => Ok(text
-            .lines()
-            .enumerate()
-            .filter_map(|(i, l)| {
-                let l = l.trim();
-                if l.is_empty() || l.starts_with('#') {
-                    return None;
-                }
-                let mut parts = l.splitn(2, char::is_whitespace);
-                let hash = parts.next().unwrap_or("").to_owned();
-                let mut rec = vec![("hash".to_owned(), hash)];
-                if let Some(rest) = parts.next() {
-                    rec.push(("comment".to_owned(), rest.trim().to_owned()));
-                }
-                Some((i + 1, rec))
-            })
-            .collect()),
+        SourceFormat::HashList => {
+            let hash_col = resolve_column("hash", map);
+            let comment_col = resolve_column("comment", map);
+            Ok(text
+                .lines()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let l = l.trim();
+                    if l.is_empty() || l.starts_with('#') {
+                        return None;
+                    }
+                    let mut parts = l.splitn(2, char::is_whitespace);
+                    let hash = parts.next().unwrap_or("").to_owned();
+                    let mut row = Row::default();
+                    apply_column(&mut row, hash_col, hash);
+                    if let Some(rest) = parts.next() {
+                        apply_column(&mut row, comment_col, rest.trim().to_owned());
+                    }
+                    Some((i + 1, row))
+                })
+                .collect())
+        }
         other => Err(ImportError::Format(format!(
             "`{}` is not a list format",
             other.as_str()
@@ -294,26 +344,27 @@ fn records(text: &str, format: SourceFormat) -> Result<Vec<Record>, ImportError>
     }
 }
 
-fn json_record(row: usize, v: &serde_json::Value) -> Result<Record, ImportError> {
+fn json_row(
+    row_no: usize,
+    v: &serde_json::Value,
+    map: &ColumnMap,
+) -> Result<(usize, Row), ImportError> {
     let obj = v.as_object().ok_or_else(|| {
         ImportError::Rows(vec![RowError {
-            row,
+            row: row_no,
             reason: "not a JSON object".to_owned(),
         }])
     })?;
-    Ok((
-        row,
-        obj.iter()
-            .map(|(k, v)| {
-                let s = match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Null => String::new(),
-                    other => other.to_string(),
-                };
-                (k.clone(), s)
-            })
-            .collect(),
-    ))
+    let mut row = Row::default();
+    for (k, v) in obj {
+        let s = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        apply_column(&mut row, resolve_column(k, map), s);
+    }
+    Ok((row_no, row))
 }
 
 /// The field of a hash, by its length in hex digits.
@@ -380,50 +431,23 @@ struct Row {
     expires: Option<String>,
 }
 
-fn row_fields(rec: &[(String, String)], map: &ColumnMap) -> Row {
-    let mut row = Row::default();
-    for (h, v) in rec {
-        let v = v.trim();
-        if v.is_empty() {
-            continue;
-        }
-        let col = map
-            .columns
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(h.trim()))
-            .map(|(_, c)| *c)
-            .or_else(|| Column::from_header(h));
-        let v = v.to_owned();
-        match col {
-            Some(Column::Hash) => row.hashes.push((v, false)),
-            Some(Column::AuthenticodeSha256) => row.hashes.push((v, true)),
-            Some(Column::Path) => row.path = Some(v),
-            Some(Column::Publisher) => row.publisher = Some(v),
-            Some(Column::Product) => row.product = Some(v),
-            Some(Column::Filename) => row.filename = Some(v),
-            Some(Column::Version) => row.version = Some(v),
-            Some(Column::MaxVersion) => row.max_version = Some(v),
-            Some(Column::Action) => row.action = Some(v),
-            Some(Column::Name) => row.name = Some(v),
-            Some(Column::Comment) => row.comment = Some(v),
-            Some(Column::Owner) => row.owner = Some(v),
-            Some(Column::Ticket) => row.ticket = Some(v),
-            Some(Column::ReviewBy) => row.review_by = Some(v),
-            Some(Column::Expires) => row.expires = Some(v),
-            Some(Column::Ignore) | None => {}
-        }
-    }
-    row
-}
-
 fn crit(field: Field, op: Operator, values: Vec<String>) -> Match {
     Match::Criterion(Criterion::new(field, op, values))
+}
+
+fn normalize_row_hash(raw: String) -> String {
+    let trimmed = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"));
+    match trimmed {
+        Some(rest) => rest.to_ascii_lowercase(),
+        None if raw.bytes().all(|b| !b.is_ascii_uppercase()) => raw,
+        None => raw.to_ascii_lowercase(),
+    }
 }
 
 /// Builds the rule of one row.
 fn row_rule(
     row_no: usize,
-    row: Row,
+    mut row: Row,
     kind: RuleSetKind,
 ) -> Result<(DraftRule, Vec<String>, bool), String> {
     let deny_set = kind == RuleSetKind::Blocklist;
@@ -448,28 +472,50 @@ fn row_rule(
     let mut parts = Vec::new();
     let mut summary = Vec::new();
     let mut weak = false;
-    let mut by_field: BTreeMap<Field, Vec<String>> = BTreeMap::new();
-    for (h, authenticode) in &row.hashes {
-        let hex = h
-            .strip_prefix("0x")
-            .or_else(|| h.strip_prefix("0X"))
-            .unwrap_or(h)
-            .to_ascii_lowercase();
-        let field = hash_field(&hex, *authenticode)?;
-        weak |= field.is_weak_hash();
-        by_field.entry(field).or_default().push(hex);
-    }
-    let mut hash_nodes: Vec<Match> = by_field
-        .into_iter()
-        .map(|(f, v)| {
-            summary.push(format!("{} hash", serde_name(f)));
-            crit(f, Operator::Equals, v)
-        })
-        .collect();
-    match hash_nodes.len() {
+    let first_hash_prefix = if row.name.is_none()
+        && row.filename.is_none()
+        && row.path.is_none()
+        && row.product.is_none()
+        && row.publisher.is_none()
+    {
+        row.hashes
+            .first()
+            .map(|(h, _)| h.chars().take(16).collect::<String>())
+    } else {
+        None
+    };
+    match row.hashes.len() {
         0 => {}
-        1 => parts.extend(hash_nodes.pop()),
-        _ => parts.push(Match::Any(hash_nodes)),
+        1 => {
+            if let Some((h, authenticode)) = row.hashes.pop() {
+                let hex = normalize_row_hash(h);
+                let field = hash_field(&hex, authenticode)?;
+                weak |= field.is_weak_hash();
+                summary.push(format!("{} hash", field.as_str()));
+                parts.push(crit(field, Operator::Equals, vec![hex]));
+            }
+        }
+        _ => {
+            let mut by_field: BTreeMap<Field, Vec<String>> = BTreeMap::new();
+            for (h, authenticode) in row.hashes.drain(..) {
+                let hex = normalize_row_hash(h);
+                let field = hash_field(&hex, authenticode)?;
+                weak |= field.is_weak_hash();
+                by_field.entry(field).or_default().push(hex);
+            }
+            let mut hash_nodes: Vec<Match> = by_field
+                .into_iter()
+                .map(|(f, v)| {
+                    summary.push(format!("{} hash", f.as_str()));
+                    crit(f, Operator::Equals, v)
+                })
+                .collect();
+            match hash_nodes.len() {
+                0 => {}
+                1 => parts.extend(hash_nodes.pop()),
+                _ => parts.push(Match::Any(hash_nodes)),
+            }
+        }
     }
     if let Some(p) = &row.path {
         check_path(p)?;
@@ -538,16 +584,11 @@ fn row_rule(
     };
     let name = row
         .name
-        .clone()
-        .or_else(|| row.filename.clone())
-        .or_else(|| row.path.clone())
-        .or_else(|| row.product.clone())
-        .or_else(|| row.publisher.clone())
-        .or_else(|| {
-            row.hashes
-                .first()
-                .map(|(h, _)| h.chars().take(16).collect())
-        })
+        .or(row.filename)
+        .or(row.path)
+        .or(row.product)
+        .or(row.publisher)
+        .or(first_hash_prefix)
         .unwrap_or_else(|| format!("Row {row_no}"));
     let mut rule = DraftRule::new(
         format!("row:{row_no}"),
@@ -577,13 +618,6 @@ fn row_rule(
     Ok((rule, summary, weak))
 }
 
-fn serde_name(f: Field) -> String {
-    serde_json::to_value(f)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
 /// Imports a generic list.
 ///
 /// # Errors
@@ -603,11 +637,11 @@ pub fn import(
     };
     let text =
         std::str::from_utf8(bytes).map_err(|e| ImportError::Parse(format!("not UTF-8: {e}")))?;
-    let recs = records(text, format)?;
-    if recs.len() > MAX_ROWS {
+    let rows = parse_rows(text, format, &list.map)?;
+    if rows.len() > MAX_ROWS {
         return Err(ImportError::Parse(format!(
             "{} rows; at most {MAX_ROWS} fit in one policy",
-            recs.len()
+            rows.len()
         )));
     }
     let target = list.target.clone().unwrap_or_else(|| ListTarget {
@@ -633,8 +667,7 @@ pub fn import(
     b.set_mode(Mode::Audit);
     let mut errors = Vec::new();
     let mut ok = 0usize;
-    for (row_no, rec) in recs {
-        let row = row_fields(&rec, &list.map);
+    for (row_no, row) in rows {
         match row_rule(row_no, row, target.kind) {
             Ok((mut rule, summary, weak)) => {
                 let detail = summary.join(" + ");

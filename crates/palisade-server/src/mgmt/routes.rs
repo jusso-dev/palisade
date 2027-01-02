@@ -13,7 +13,7 @@ use axum::extract::{Path, RawQuery, Request as AxumRequest, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use palisade_proto::events::Uuid7;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -30,9 +30,9 @@ use super::audit::{
     ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
 };
 use super::auth::{
-    AuthError, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, DEFAULT_STEP_UP_WINDOW_SECS, Principal,
-    SESSION_COOKIE_NAME, SessionIpBinding, TotpAlgorithm, clear_cookie,
-    extract_cookie_from_headers, format_csrf_cookie, format_session_cookie,
+    AccountStatus, AuthError, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, DEFAULT_STEP_UP_WINDOW_SECS,
+    PasswordRequirements, Principal, SESSION_COOKIE_NAME, SessionIpBinding, TotpAlgorithm,
+    clear_cookie, extract_cookie_from_headers, format_csrf_cookie, format_session_cookie,
 };
 use super::deploy::{DeployError, DeployItem, PendingQueueItem, RingMetrics, RolloutStrategy};
 use super::groups::{
@@ -146,6 +146,12 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         access: RouteAccess::AuthenticatedSelf,
     },
     RouteSpec {
+        method: "POST",
+        path: "/api/v1/auth/password",
+        summary: "Rotate the current user's password and revoke other active sessions",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
         method: "GET",
         path: "/api/v1/auth/sessions",
         summary: "List active sessions for the current user",
@@ -181,6 +187,30 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         path: "/api/v1/users",
         summary: "Create a local user account",
         access: perm("user.invite"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/users/{id}",
+        summary: "Update a user's profile or enable, disable, or lock the account",
+        access: perm("user.update"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/users/{id}",
+        summary: "Delete a local user account and revoke its credentials",
+        access: perm_step_up("user.delete"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/users/{id}/reset-password",
+        summary: "Administratively reset a user's password and revoke active sessions",
+        access: perm_step_up("user.update"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/users/{id}/mfa/reset",
+        summary: "Reset a user's enrolled MFA factors and revoke active sessions",
+        access: perm_step_up("user.reset_mfa"),
     },
     // RBAC
     RouteSpec {
@@ -396,6 +426,12 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         path: "/api/v1/computers/{id}",
         summary: "Get one computer with its device status",
         access: perm("computer.view_details"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/computers/{id}",
+        summary: "Update a computer's directory metadata (OU and tags)",
+        access: perm("computer.update"),
     },
     RouteSpec {
         method: "POST",
@@ -2967,11 +3003,21 @@ pub fn router(state: MgmtState) -> Router {
         .route("/api/v1/auth/logout", post(auth_logout))
         .route("/api/v1/auth/logout-all", post(auth_logout_all))
         .route("/api/v1/auth/step-up", post(auth_step_up))
+        .route("/api/v1/auth/password", post(auth_change_password))
         .route("/api/v1/auth/sessions", get(auth_list_sessions))
         .route("/api/v1/auth/sessions/{id}", delete(auth_revoke_session))
         .route("/api/v1/auth/mfa/enrol", post(auth_mfa_enrol))
         .route("/api/v1/auth/mfa/verify", post(auth_mfa_verify))
         .route("/api/v1/users", get(users_list).post(users_create))
+        .route(
+            "/api/v1/users/{id}",
+            patch(users_patch).delete(users_delete),
+        )
+        .route(
+            "/api/v1/users/{id}/reset-password",
+            post(users_reset_password),
+        )
+        .route("/api/v1/users/{id}/mfa/reset", post(users_reset_mfa))
         // RBAC
         .route("/api/v1/rbac/permissions", get(rbac_permissions))
         .route(
@@ -3725,6 +3771,15 @@ fn authorize_target_tenant(
     Ok((target, used_impersonation))
 }
 
+fn effective_step_up_window_secs(state: &MgmtState, tenant_id: &str) -> i64 {
+    let bundle = state.api_catalogue.get_settings_bundle(tenant_id);
+    if bundle.updated_at.contains_key("auth") {
+        i64::from(bundle.auth.step_up_window_secs)
+    } else {
+        DEFAULT_STEP_UP_WINDOW_SECS
+    }
+}
+
 async fn authorize_tenant_request(
     state: &MgmtState,
     headers: &HeaderMap,
@@ -3758,9 +3813,10 @@ async fn authorize_tenant_request(
 
     if step_up
         && ctx.principal.is_cookie_auth
-        && !ctx
-            .principal
-            .has_recent_step_up(ctx.now_secs, DEFAULT_STEP_UP_WINDOW_SECS)
+        && !ctx.principal.has_recent_step_up(
+            ctx.now_secs,
+            effective_step_up_window_secs(state, &target.id),
+        )
     {
         return Err(Box::new(problem_resp(
             StatusCode::FORBIDDEN,
@@ -3889,7 +3945,10 @@ async fn authorize_request_inner(
             }
             if step_up
                 && principal.is_cookie_auth
-                && !principal.has_recent_step_up(ctx.now_secs, DEFAULT_STEP_UP_WINDOW_SECS)
+                && !principal.has_recent_step_up(
+                    ctx.now_secs,
+                    effective_step_up_window_secs(state, &principal.acting_tenant),
+                )
             {
                 return Err(Box::new(problem_resp(
                     StatusCode::FORBIDDEN,
@@ -4290,7 +4349,8 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
         ) => ("201", "Created"),
         (
             "DELETE",
-            "/api/v1/rbac/roles/{id}"
+            "/api/v1/users/{id}"
+            | "/api/v1/rbac/roles/{id}"
             | "/api/v1/rbac/bindings/{id}"
             | "/api/v1/groups/{group}"
             | "/api/v1/policies/{id}/lock"
@@ -4808,6 +4868,128 @@ async fn auth_step_up(State(state): State<MgmtState>, headers: HeaderMap, body: 
     }
 }
 
+/// Resolves the effective password policy for `tenant_id`. If the tenant has
+/// explicitly saved `/api/v1/settings/password_policy`, every configured rule
+/// is enforced; otherwise the default NIST SP 800-63B baseline applies.
+pub(crate) fn effective_password_requirements(
+    state: &MgmtState,
+    tenant_id: &str,
+) -> PasswordRequirements {
+    let bundle = state.api_catalogue.get_settings_bundle(tenant_id);
+    if bundle.updated_at.contains_key("password_policy") {
+        let p = &bundle.password_policy;
+        PasswordRequirements {
+            min_length: usize::try_from(p.min_length).unwrap_or(14),
+            require_uppercase: p.require_uppercase,
+            require_lowercase: p.require_lowercase,
+            require_digit: p.require_digit,
+            require_symbol: p.require_symbol,
+            history_depth: usize::try_from(p.history_depth).unwrap_or(5),
+        }
+    } else {
+        PasswordRequirements::default()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+async fn auth_change_password(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        RouteAccess::AuthenticatedSelf,
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    if principal.token_id.is_some() || principal.actor_kind != ActorKind::User {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Forbidden",
+            "passwords must be changed from an interactive console session",
+        );
+    }
+    let req: ChangePasswordRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let now_secs = state.now_secs();
+    if let Err(retry_after_secs) = state.rate_limiter.check_and_record(
+        &principal.source_ip,
+        "auth_change_password",
+        10,
+        now_secs,
+    ) {
+        return locked_out_response(retry_after_secs);
+    }
+    let reqs = effective_password_requirements(&state, &principal.home_tenant);
+    match state
+        .auth
+        .change_password_async(
+            principal.id.clone(),
+            req.current_password,
+            req.new_password,
+            reqs,
+            principal.session_id.clone(),
+            principal.source_ip.clone(),
+            now_secs,
+        )
+        .await
+    {
+        Ok(revoked_other_sessions) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "auth.password.changed",
+                AuditCategory::Auth,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "user",
+                &principal.id,
+                &principal.username,
+                None,
+                Some(json!({ "revoked_other_sessions": revoked_other_sessions })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(json!({
+                "changed": true,
+                "revoked_other_sessions": revoked_other_sessions,
+            }))
+            .into_response()
+        }
+        Err(AuthError::LockedOut { retry_after_secs }) => locked_out_response(retry_after_secs),
+        Err(AuthError::InvalidCredentials) => problem_resp(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "Unauthenticated",
+            "current password is incorrect",
+        ),
+        Err(e) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            e.to_string(),
+        ),
+    }
+}
+
 async fn auth_list_sessions(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
     let principal = match authorize_request(
         &state,
@@ -5016,6 +5198,23 @@ async fn auth_mfa_verify(
         .verify_totp_enrolment(&principal.id, &req.factor_id, &req.code, now_u64)
     {
         Ok(()) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "auth.mfa.verified",
+                AuditCategory::Auth,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "mfa_factor",
+                &req.factor_id,
+                &principal.username,
+                None,
+                Some(json!({ "verified": true })),
+                None,
+                None,
+            )
+            .await;
             axum::Json(json!({ "verified": true, "factor_id": req.factor_id })).into_response()
         }
         Err(e) => problem_resp(
@@ -5060,17 +5259,19 @@ async fn users_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
         Ok(id) => id,
         Err(r) => return *r,
     };
+    let reqs = effective_password_requirements(&state, &principal.acting_tenant);
     // Break-glass and instance-operator flags cannot be provisioned via the
     // ordinary user-invite endpoint (break-glass accounts are CLI-bootstrapped).
     match state
         .auth
-        .create_user_async(
+        .create_user_with_requirements_async(
             user_id,
             principal.acting_tenant.clone(),
             req.username,
             req.email,
             req.display_name,
             req.password,
+            reqs,
             false,
             false,
         )
@@ -5102,6 +5303,409 @@ async fn users_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
             "Conflict",
             format!("user '{u}' already exists"),
         ),
+        Err(e) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            e.to_string(),
+        ),
+    }
+}
+
+fn is_last_active_tenant_admin(
+    state: &MgmtState,
+    tenant_id: &str,
+    target_user_id: &str,
+    now_secs: i64,
+) -> bool {
+    let ancestors = state.tenants.ancestors_of(tenant_id);
+    if !state
+        .rbac
+        .effective_tenant_permissions(target_user_id, tenant_id, &ancestors, now_secs)
+        .contains("role_binding.manage")
+    {
+        return false;
+    }
+    !state.auth.list_users(tenant_id).into_iter().any(|u| {
+        u.id != target_user_id
+            && u.status == AccountStatus::Active
+            && state
+                .rbac
+                .effective_tenant_permissions(&u.id, tenant_id, &ancestors, now_secs)
+                .contains("role_binding.manage")
+    })
+}
+
+fn revoke_all_user_pats(state: &MgmtState, user_id: &str, now_secs: i64) -> usize {
+    let mut revoked = 0usize;
+    for pat in state.api_auth.list_pats(user_id) {
+        if pat.revoked_at.is_none()
+            && state
+                .api_auth
+                .revoke_pat(user_id, &pat.id, now_secs)
+                .is_ok()
+        {
+            revoked += 1;
+        }
+    }
+    revoked
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchUserRequest {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    status: Option<AccountStatus>,
+}
+
+async fn users_patch(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::PATCH,
+        perm("user.update"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: PatchUserRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if req.display_name.is_none() && req.email.is_none() && req.status.is_none() {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "at least one of display_name, email, or status must be provided",
+        );
+    }
+    let disabling = matches!(
+        req.status,
+        Some(AccountStatus::Disabled | AccountStatus::Locked)
+    );
+    if disabling && !principal.permissions.contains("user.disable") {
+        return forbidden_missing_perm("user.disable");
+    }
+    let now_secs = state.now_secs();
+    if disabling {
+        let caller_person = state.api_auth.person_behind(&principal.id);
+        if id == principal.id || id == caller_person {
+            return problem_resp(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Conflict",
+                "you cannot disable or lock your own account",
+            );
+        }
+        if is_last_active_tenant_admin(&state, &principal.acting_tenant, &id, now_secs) {
+            return problem_resp(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Conflict",
+                "cannot disable the last active tenant administrator",
+            );
+        }
+    }
+    match state.auth.update_user(
+        &principal.acting_tenant,
+        &id,
+        req.display_name,
+        req.email,
+        req.status,
+        now_secs,
+    ) {
+        Ok((before, after, revoked_sessions)) => {
+            let revoked_pats = if disabling {
+                revoke_all_user_pats(&state, &id, now_secs)
+            } else {
+                0
+            };
+            let action = match req.status {
+                Some(AccountStatus::Disabled) => "user.disable",
+                Some(AccountStatus::Locked) => "user.lock",
+                Some(AccountStatus::Active) if before.status != AccountStatus::Active => {
+                    "user.enable"
+                }
+                _ => "user.update",
+            };
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                action,
+                AuditCategory::User,
+                AuditOutcome::Success,
+                if disabling {
+                    AuditSeverity::Warning
+                } else {
+                    AuditSeverity::Notice
+                },
+                "user",
+                &after.id,
+                &after.username,
+                serde_json::to_value(&before).ok(),
+                Some(json!({
+                    "user": after,
+                    "revoked_sessions": revoked_sessions,
+                    "revoked_pats": revoked_pats,
+                })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(after).into_response()
+        }
+        Err(AuthError::NotFound(msg)) => {
+            problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", msg)
+        }
+        Err(AuthError::ProtectedAccount(msg)) => {
+            problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", msg)
+        }
+        Err(e) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn users_delete(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm_step_up("user.delete"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let caller_person = state.api_auth.person_behind(&principal.id);
+    if id == principal.id || id == caller_person {
+        return problem_resp(
+            StatusCode::CONFLICT,
+            "conflict",
+            "Conflict",
+            "you cannot delete your own account",
+        );
+    }
+    let now_secs = state.now_secs();
+    if is_last_active_tenant_admin(&state, &principal.acting_tenant, &id, now_secs) {
+        return problem_resp(
+            StatusCode::CONFLICT,
+            "conflict",
+            "Conflict",
+            "cannot delete the last active tenant administrator",
+        );
+    }
+    match state
+        .auth
+        .delete_user_in_tenant(&principal.acting_tenant, &id, now_secs)
+    {
+        Ok((deleted, revoked_sessions)) => {
+            let revoked_pats = revoke_all_user_pats(&state, &id, now_secs);
+            let revoked_bindings = state
+                .rbac
+                .revoke_bindings_for_principal_in_tenant(&principal.acting_tenant, &id);
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "user.delete",
+                AuditCategory::User,
+                AuditOutcome::Success,
+                AuditSeverity::Warning,
+                "user",
+                &deleted.id,
+                &deleted.username,
+                serde_json::to_value(&deleted).ok(),
+                Some(json!({
+                    "revoked_sessions": revoked_sessions,
+                    "revoked_pats": revoked_pats,
+                    "revoked_bindings": revoked_bindings,
+                })),
+                None,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(AuthError::NotFound(msg)) => {
+            problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", msg)
+        }
+        Err(AuthError::ProtectedAccount(msg)) => {
+            problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", msg)
+        }
+        Err(e) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            e.to_string(),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminResetPasswordRequest {
+    new_password: String,
+    #[serde(default)]
+    force_password_change: bool,
+}
+
+async fn users_reset_password(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm_step_up("user.update"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: AdminResetPasswordRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let now_secs = state.now_secs();
+    let reqs = effective_password_requirements(&state, &principal.acting_tenant);
+    match state
+        .auth
+        .admin_reset_password_async(
+            principal.acting_tenant.clone(),
+            id,
+            req.new_password,
+            reqs,
+            req.force_password_change,
+            now_secs,
+        )
+        .await
+    {
+        Ok((summary, revoked_sessions)) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "user.password_reset",
+                AuditCategory::User,
+                AuditOutcome::Success,
+                AuditSeverity::Warning,
+                "user",
+                &summary.id,
+                &summary.username,
+                None,
+                Some(json!({
+                    "revoked_sessions": revoked_sessions,
+                    "force_password_change": req.force_password_change,
+                })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(json!({
+                "reset": true,
+                "user": summary,
+                "revoked_sessions": revoked_sessions,
+            }))
+            .into_response()
+        }
+        Err(AuthError::NotFound(msg)) => {
+            problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", msg)
+        }
+        Err(AuthError::ProtectedAccount(msg)) => {
+            problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", msg)
+        }
+        Err(e) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn users_reset_mfa(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm_step_up("user.reset_mfa"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let now_secs = state.now_secs();
+    match state
+        .auth
+        .reset_mfa(&principal.acting_tenant, &id, now_secs)
+    {
+        Ok((summary, removed_factors, revoked_sessions)) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "user.mfa.reset",
+                AuditCategory::User,
+                AuditOutcome::Success,
+                AuditSeverity::Warning,
+                "user",
+                &summary.id,
+                &summary.username,
+                None,
+                Some(json!({
+                    "removed_factors": removed_factors,
+                    "revoked_sessions": revoked_sessions,
+                })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(json!({
+                "reset": true,
+                "user": summary,
+                "removed_factors": removed_factors,
+                "revoked_sessions": revoked_sessions,
+            }))
+            .into_response()
+        }
+        Err(AuthError::NotFound(msg)) => {
+            problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", msg)
+        }
         Err(e) => problem_resp(
             StatusCode::BAD_REQUEST,
             "validation",
@@ -12673,5 +13277,357 @@ mod tests {
         )
         .await;
         assert_eq!(st_cap, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn user_and_password_lifecycle_enforces_security_invariants() {
+        let state = MgmtState::for_tests();
+        let root_id = state.root_tenant_id.to_string();
+        let admin_id = state.next_id();
+        state
+            .auth
+            .create_user(
+                admin_id,
+                root_id.clone(),
+                "admin-life".to_owned(),
+                "admin-life@palisade.test".to_owned(),
+                "Admin Life".to_owned(),
+                "InitialAdminPassphrase!2026",
+                true,
+                false,
+            )
+            .unwrap();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: admin_id.to_string(),
+                    role_id: "builtin:super_admin".to_owned(),
+                    scope: RoleScope {
+                        tenant_id: root_id.clone(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: Vec::new(),
+                        policy_ids: Vec::new(),
+                        rule_group_ids: Vec::new(),
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+        use crate::mgmt::auth::TotpAlgorithm;
+        let app = test_app(state.clone());
+
+        // Login as admin (two sessions so we verify password rotation revokes the other).
+        let login_body = |u: &str, p: &str| {
+            json!({ "tenant_id": root_id, "username": u, "password": p }).to_string()
+        };
+        let (cookie_1, csrf_1) =
+            login_session(&app, &root_id, "admin-life", "InitialAdminPassphrase!2026").await;
+        let (cookie_2, _) =
+            login_session(&app, &root_id, "admin-life", "InitialAdminPassphrase!2026").await;
+
+        // Wrong current password rejected with 401.
+        let (st_bad_pw, _, _) = send(
+            &app,
+            Request::post("/api/v1/auth/password")
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "current_password": "WrongPassword!2026",
+                        "new_password": "RotatedAdminPassphrase!2026"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad_pw, StatusCode::UNAUTHORIZED);
+
+        // Self-service password rotation succeeds and revokes session 2 while keeping session 1.
+        let (st_rot, _, rot_body) = send(
+            &app,
+            Request::post("/api/v1/auth/password")
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "current_password": "InitialAdminPassphrase!2026",
+                        "new_password": "RotatedAdminPassphrase!2026"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rot, StatusCode::OK, "{rot_body}");
+        assert_eq!(rot_body["revoked_other_sessions"], 1);
+
+        // Session 2 is now invalid; session 1 remains valid.
+        let (st_s2, _, _) = send(
+            &app,
+            Request::get("/api/v1/auth/sessions")
+                .header(header::COOKIE, &cookie_2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_s2, StatusCode::UNAUTHORIZED);
+
+        // Password history rejects reusing the previous password.
+        let (st_reuse, _, _) = send(
+            &app,
+            Request::post("/api/v1/auth/password")
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "current_password": "RotatedAdminPassphrase!2026",
+                        "new_password": "InitialAdminPassphrase!2026"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_reuse, StatusCode::BAD_REQUEST);
+
+        // Enforce custom tenant password policy (require_symbol = true).
+        let (st_pp, _, pp_body) = send(
+            &app,
+            Request::put("/api/v1/settings/password_policy")
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "min_length": 15,
+                        "require_uppercase": true,
+                        "require_lowercase": true,
+                        "require_digit": true,
+                        "require_symbol": true,
+                        "history_depth": 5,
+                        "max_age_days": 0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_pp, StatusCode::OK, "{pp_body}");
+
+        // Creating a user without a symbol is now rejected.
+        let (st_no_sym, _, _) = send(
+            &app,
+            Request::post("/api/v1/users")
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "bob-life",
+                        "email": "bob-life@palisade.test",
+                        "display_name": "Bob Life",
+                        "password": "NoSymbolPass12345"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_no_sym, StatusCode::BAD_REQUEST);
+
+        // Creating bob with a compliant password succeeds.
+        let (st_bob, _, bob) = send(
+            &app,
+            Request::post("/api/v1/users")
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "bob-life",
+                        "email": "bob-life@palisade.test",
+                        "display_name": "Bob Life",
+                        "password": "ValidSymbolPass!2026"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bob, StatusCode::CREATED, "{bob}");
+        let bob_id = bob["id"].as_str().unwrap().to_owned();
+
+        // Grant bob a role + enrol TOTP + issue a PAT.
+        let (st_bind, _, _) = send(
+            &app,
+            Request::post("/api/v1/rbac/bindings")
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "principal_id": bob_id, "role_id": "builtin:read_only" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bind, StatusCode::CREATED);
+        let mfa = state
+            .auth
+            .enrol_totp(
+                state.next_id(),
+                &bob_id,
+                "Palisade",
+                "Phone".to_owned(),
+                TotpAlgorithm::Sha1,
+            )
+            .unwrap();
+        let now_u64 = u64::try_from(state.now_secs().max(0)).unwrap();
+        let secret = crate::mgmt::auth::base32_decode(&mfa.secret_base32).unwrap();
+        let code = format!(
+            "{:06}",
+            crate::mgmt::auth::totp_code(&secret, now_u64, 30, 6, TotpAlgorithm::Sha1)
+        );
+        state
+            .auth
+            .verify_totp_enrolment(&bob_id, &mfa.factor_id, &code, now_u64)
+            .unwrap();
+        assert!(state.auth.user_has_verified_mfa(&bob_id));
+        let (bob_pat, _) = state
+            .api_auth
+            .create_pat(
+                &bob_id,
+                &root_id,
+                crate::api_auth::NewPersonalToken {
+                    name: "bob-cli".to_owned(),
+                    scopes: vec!["*:read".to_owned()],
+                    expires_in_days: Some(30),
+                    inactivity_expiry_days: None,
+                    allowed_cidrs: Vec::new(),
+                },
+                state.now_secs(),
+            )
+            .unwrap();
+
+        // Admin cannot disable or delete self (409 Conflict).
+        let (st_self_dis, _, _) = send(
+            &app,
+            Request::patch(format!("/api/v1/users/{admin_id}"))
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status": "disabled" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_self_dis, StatusCode::CONFLICT);
+
+        // Disable bob -> revokes bob's PAT and sets status=disabled.
+        let (st_dis, _, dis_body) = send(
+            &app,
+            Request::patch(format!("/api/v1/users/{bob_id}"))
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "display_name": "Robert Life", "status": "disabled" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_dis, StatusCode::OK, "{dis_body}");
+        assert_eq!(dis_body["status"], "disabled");
+        assert_eq!(dis_body["display_name"], "Robert Life");
+        assert!(
+            state
+                .api_auth
+                .list_pats(&bob_id)
+                .iter()
+                .find(|p| p.id == bob_pat.id)
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+
+        // Admin MFA reset clears bob's verified TOTP factors.
+        let (st_mfa_rst, _, mfa_rst) = send(
+            &app,
+            Request::post(format!("/api/v1/users/{bob_id}/mfa/reset"))
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_mfa_rst, StatusCode::OK, "{mfa_rst}");
+        assert_eq!(mfa_rst["removed_factors"], 1);
+        assert!(!state.auth.user_has_verified_mfa(&bob_id));
+
+        // Admin password reset sets new password and re-enabling lets bob log in with it.
+        let (st_pw_rst, _, pw_rst) = send(
+            &app,
+            Request::post(format!("/api/v1/users/{bob_id}/reset-password"))
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "new_password": "ResetBobPassphrase!2027",
+                        "force_password_change": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_pw_rst, StatusCode::OK, "{pw_rst}");
+
+        let (st_en, _, _) = send(
+            &app,
+            Request::patch(format!("/api/v1/users/{bob_id}"))
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status": "active" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_en, StatusCode::OK);
+
+        let (st_bob_login, _, _) = send(
+            &app,
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(login_body(
+                    "bob-life",
+                    "ResetBobPassphrase!2027",
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bob_login, StatusCode::OK);
+
+        // Delete bob -> 204, user removed, RBAC bindings cleaned up.
+        let (st_del, _, _) = send(
+            &app,
+            Request::delete(format!("/api/v1/users/{bob_id}"))
+                .header(header::COOKIE, &cookie_1)
+                .header(CSRF_HEADER_NAME, &csrf_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::NO_CONTENT);
+        assert!(state.auth.get_user(&bob_id).is_none());
+        assert!(state.rbac.bindings_for_principal(&bob_id).is_empty());
     }
 }

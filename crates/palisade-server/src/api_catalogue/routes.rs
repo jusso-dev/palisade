@@ -19,11 +19,11 @@ use serde_json::{Value, json};
 use super::confirm::{SensitiveEndpointKind, emit_sensitive_audit, require_destructive_confirm};
 use super::inventory::{build_coverage_report, render_coverage_markdown};
 use super::{
-    CatalogueError, CategoryRecord, DEFAULT_INVENTORY_LIMIT, HashListEntry, HashListKind,
-    ImportFidelityReport, ImportFormat, ImportMode, ImportRecord, ImportStatus, MAX_HASH_BATCH,
-    MAX_IMPORT_CATEGORIES, MAX_INVENTORY_LIMIT, SETTINGS_SECTIONS, ScheduledTaskKind,
-    ScheduledTaskStatus, TrustState, normalize_sha256, scrub_proxy_url, sha256_hex_bytes,
-    validate_category_fields,
+    CatalogueError, CategoryRecord, CertificateRecord, DEFAULT_INVENTORY_LIMIT, HashListEntry,
+    HashListKind, ImportFidelityReport, ImportFormat, ImportMode, ImportRecord, ImportStatus,
+    InventoryFileRecord, MAX_HASH_BATCH, MAX_IMPORT_CATEGORIES, MAX_INVENTORY_LIMIT,
+    PublisherRecord, SETTINGS_SECTIONS, ScheduledTaskKind, ScheduledTaskStatus, TrustState,
+    normalize_sha256, scrub_proxy_url, sha256_hex_bytes, validate_category_fields,
 };
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
@@ -366,6 +366,124 @@ async fn post_hashes_batch(
 // GET /api/v1/inventory/search
 // ============================================================================
 
+fn fleet_file_name(path: Option<&str>, fact_name: Option<&str>) -> String {
+    path.and_then(|p| p.rsplit(['\\', '/']).next())
+        .filter(|s| !s.is_empty())
+        .or(fact_name.filter(|s| !s.is_empty()))
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+async fn load_fleet_files_best_effort(
+    state: &MgmtState,
+    tenant_id: &str,
+    exact_hash: Option<&str>,
+) -> Vec<crate::mgmt::fleet::files::FleetFile> {
+    match state.fleet_files(tenant_id, exact_hash).await {
+        Ok(files) => files,
+        Err(e) => {
+            tracing::warn!(error = %e, tenant = tenant_id, "fleet file query unavailable for catalogue overlay");
+            Vec::new()
+        }
+    }
+}
+
+async fn fleet_observed_certificates(state: &MgmtState, tenant_id: &str) -> Vec<CertificateRecord> {
+    let files = load_fleet_files_best_effort(state, tenant_id, None).await;
+    let mut by_thumb: BTreeMap<String, CertificateRecord> = BTreeMap::new();
+    for f in files {
+        let Some(raw_tbs) = f.facts.signer_tbs.as_deref() else {
+            continue;
+        };
+        let thumb = raw_tbs.trim().to_ascii_lowercase();
+        if thumb.is_empty() {
+            continue;
+        }
+        let subject = f
+            .facts
+            .publisher
+            .clone()
+            .unwrap_or_else(|| "Observed code signer".to_owned());
+        by_thumb
+            .entry(thumb.clone())
+            .and_modify(|rec| {
+                if f.first_seen > rec.updated_at {
+                    rec.updated_at.clone_from(&f.first_seen);
+                }
+            })
+            .or_insert_with(|| CertificateRecord {
+                id: format!("fleet-cert-{thumb}"),
+                tenant_id: tenant_id.to_owned(),
+                thumbprint: thumb,
+                subject,
+                issuer: "Observed fleet code-signing chain".to_owned(),
+                not_before: f.first_seen.clone(),
+                not_after: String::new(),
+                trust_state: TrustState::Neutral,
+                reason: None,
+                updated_by: None,
+                updated_at: f.first_seen,
+                revision: 1,
+            });
+    }
+    by_thumb.into_values().collect()
+}
+
+async fn fleet_observed_publishers(state: &MgmtState, tenant_id: &str) -> Vec<PublisherRecord> {
+    let files = load_fleet_files_best_effort(state, tenant_id, None).await;
+    let mut by_name: BTreeMap<String, (PublisherRecord, BTreeSet<String>)> = BTreeMap::new();
+    for f in files {
+        let Some(raw_pub) = f.facts.publisher.as_deref() else {
+            continue;
+        };
+        let name = raw_pub.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        let product_key = f
+            .facts
+            .signer_product
+            .as_deref()
+            .or(f.facts.product_name.as_deref())
+            .unwrap_or(&f.sha256)
+            .to_ascii_lowercase();
+        let thumb = f
+            .facts
+            .signer_tbs
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let entry = by_name.entry(key.clone()).or_insert_with(|| {
+            let digest = sha256_hex_bytes(key.as_bytes());
+            (
+                PublisherRecord {
+                    id: format!("fleet-pub-{}", &digest[..24]),
+                    tenant_id: tenant_id.to_owned(),
+                    name: name.to_owned(),
+                    thumbprint: thumb.clone(),
+                    product_count: 0,
+                    trust_state: TrustState::Neutral,
+                    reason: None,
+                    updated_by: None,
+                    updated_at: f.first_seen.clone(),
+                    revision: 1,
+                },
+                BTreeSet::new(),
+            )
+        });
+        entry.1.insert(product_key);
+        entry.0.product_count = u64::try_from(entry.1.len()).unwrap_or(u64::MAX);
+        if entry.0.thumbprint.is_empty() && !thumb.is_empty() {
+            entry.0.thumbprint = thumb;
+        }
+        if f.first_seen > entry.0.updated_at {
+            entry.0.updated_at = f.first_seen;
+        }
+    }
+    by_name.into_values().map(|(rec, _)| rec).collect()
+}
+
 async fn get_inventory_search(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -403,17 +521,146 @@ async fn get_inventory_search(
         .or_else(|| q.get("sha256"))
         .map(String::as_str);
 
-    let (items, total) = state.api_catalogue.search_inventory(
+    let exact_hash = hash_param.filter(|h| normalize_sha256(h).is_ok());
+    let fleet_files =
+        load_fleet_files_best_effort(&state, &principal.acting_tenant, exact_hash).await;
+    if fleet_files.is_empty() {
+        let (items, total) = state.api_catalogue.search_inventory(
+            &principal.acting_tenant,
+            q.get("q").map(String::as_str),
+            q.get("name").map(String::as_str),
+            hash_param,
+            q.get("path").map(String::as_str),
+            q.get("publisher").map(String::as_str),
+            trust_state,
+            offset,
+            limit,
+        );
+        return ok(json!({
+            "items": to_json(&items),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }));
+    }
+
+    let hash_trust: BTreeMap<String, TrustState> = state
+        .api_catalogue
+        .list_hashes(&principal.acting_tenant)
+        .into_iter()
+        .map(|h| {
+            let ts = match h.list {
+                HashListKind::Allow => TrustState::Trusted,
+                HashListKind::Block => TrustState::Blocked,
+            };
+            (h.sha256, ts)
+        })
+        .collect();
+
+    let mut merged: BTreeMap<String, InventoryFileRecord> = BTreeMap::new();
+    for f in fleet_files {
+        let trust = hash_trust
+            .get(&f.sha256)
+            .copied()
+            .unwrap_or(TrustState::Neutral);
+        let file_name = fleet_file_name(f.path.as_deref(), f.facts.file_name.as_deref());
+        merged.insert(
+            f.sha256.clone(),
+            InventoryFileRecord {
+                id: format!("fleet-{}", f.sha256),
+                tenant_id: principal.acting_tenant.clone(),
+                file_name,
+                path: f.path.unwrap_or_default(),
+                sha256: f.sha256,
+                publisher: f.facts.publisher,
+                computer_count: f.computers,
+                first_seen: f.first_seen.clone(),
+                last_seen: f.first_seen,
+                trust_state: trust,
+            },
+        );
+    }
+
+    let (catalogue_items, _) = state.api_catalogue.search_inventory(
         &principal.acting_tenant,
-        q.get("q").map(String::as_str),
-        q.get("name").map(String::as_str),
-        hash_param,
-        q.get("path").map(String::as_str),
-        q.get("publisher").map(String::as_str),
-        trust_state,
-        offset,
-        limit,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        usize::MAX,
     );
+    for mut rec in catalogue_items {
+        if let Some(prev) = merged.get(&rec.sha256) {
+            rec.computer_count = rec.computer_count.max(prev.computer_count);
+            if rec.publisher.is_none() {
+                rec.publisher.clone_from(&prev.publisher);
+            }
+            if rec.path.is_empty() {
+                rec.path.clone_from(&prev.path);
+            }
+        }
+        merged.insert(rec.sha256.clone(), rec);
+    }
+
+    let q_lc = q.get("q").map(|s| s.to_ascii_lowercase());
+    let name_lc = q.get("name").map(|s| s.to_ascii_lowercase());
+    let hash_lc = hash_param.map(str::to_ascii_lowercase);
+    let path_lc = q.get("path").map(|s| s.to_ascii_lowercase());
+    let pub_lc = q.get("publisher").map(|s| s.to_ascii_lowercase());
+
+    let mut matched: Vec<InventoryFileRecord> = merged
+        .into_values()
+        .filter(|rec| {
+            if let Some(ts) = trust_state
+                && rec.trust_state != ts
+            {
+                return false;
+            }
+            if let Some(ref needle) = q_lc {
+                let hit = rec.file_name.to_ascii_lowercase().contains(needle)
+                    || rec.path.to_ascii_lowercase().contains(needle)
+                    || rec.sha256.to_ascii_lowercase().contains(needle)
+                    || rec
+                        .publisher
+                        .as_deref()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(needle));
+                if !hit {
+                    return false;
+                }
+            }
+            if let Some(ref needle) = name_lc
+                && !rec.file_name.to_ascii_lowercase().contains(needle)
+            {
+                return false;
+            }
+            if let Some(ref needle) = hash_lc
+                && !rec.sha256.to_ascii_lowercase().contains(needle)
+            {
+                return false;
+            }
+            if let Some(ref needle) = path_lc
+                && !rec.path.to_ascii_lowercase().contains(needle)
+            {
+                return false;
+            }
+            if let Some(ref needle) = pub_lc
+                && !rec
+                    .publisher
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(needle))
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    matched.sort_by(|a, b| a.file_name.cmp(&b.file_name).then_with(|| a.id.cmp(&b.id)));
+    let total = matched.len();
+    let items: Vec<InventoryFileRecord> = matched.into_iter().skip(offset).take(limit).collect();
 
     ok(json!({
         "items": to_json(&items),
@@ -459,11 +706,46 @@ async fn get_certificates(
             }
         },
     };
-    let items = state.api_catalogue.list_certificates(
-        &principal.acting_tenant,
-        trust_state,
-        q.get("q").map(String::as_str),
-    );
+    let fleet_certs = fleet_observed_certificates(&state, &principal.acting_tenant).await;
+    if fleet_certs.is_empty() {
+        let items = state.api_catalogue.list_certificates(
+            &principal.acting_tenant,
+            trust_state,
+            q.get("q").map(String::as_str),
+        );
+        return ok(json!({ "items": to_json(&items), "total": items.len() }));
+    }
+
+    let mut merged: BTreeMap<String, CertificateRecord> = fleet_certs
+        .into_iter()
+        .map(|c| (c.thumbprint.to_ascii_lowercase(), c))
+        .collect();
+    for c in state
+        .api_catalogue
+        .list_certificates(&principal.acting_tenant, None, None)
+    {
+        merged.insert(c.thumbprint.to_ascii_lowercase(), c);
+    }
+    let q_lc = q.get("q").map(|s| s.to_ascii_lowercase());
+    let items: Vec<CertificateRecord> = merged
+        .into_values()
+        .filter(|c| {
+            if let Some(ts) = trust_state
+                && c.trust_state != ts
+            {
+                return false;
+            }
+            if let Some(ref needle) = q_lc {
+                let hit = c.subject.to_ascii_lowercase().contains(needle)
+                    || c.issuer.to_ascii_lowercase().contains(needle)
+                    || c.thumbprint.to_ascii_lowercase().contains(needle);
+                if !hit {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
     ok(json!({ "items": to_json(&items), "total": items.len() }))
 }
 
@@ -482,7 +764,7 @@ async fn patch_certificate(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
-    let (before, preview_after) = match state.api_catalogue.preview_patch_certificate(
+    let (before, preview_after, from_fleet) = match state.api_catalogue.preview_patch_certificate(
         &principal.acting_tenant,
         &id,
         req.trust_state,
@@ -490,7 +772,25 @@ async fn patch_certificate(
         &principal.id,
         &now,
     ) {
-        Ok(pair) => pair,
+        Ok((b, a)) => (b, a, false),
+        Err(CatalogueError::NotFound(_)) => {
+            let fleet_certs = fleet_observed_certificates(&state, &principal.acting_tenant).await;
+            let Some(found) = fleet_certs
+                .into_iter()
+                .find(|c| c.id == id || c.thumbprint.eq_ignore_ascii_case(&id))
+            else {
+                return map_error(CatalogueError::NotFound(format!(
+                    "certificate `{id}` not found"
+                )));
+            };
+            let mut after = found.clone();
+            after.trust_state = req.trust_state;
+            after.reason = req.reason.clone();
+            after.updated_by = Some(principal.id.clone());
+            after.updated_at = now.clone();
+            after.revision += 1;
+            (found, after, true)
+        }
         Err(e) => return map_error(e),
     };
     let severity = if preview_after.trust_state == TrustState::Blocked {
@@ -506,7 +806,7 @@ async fn patch_certificate(
         severity,
         "certificate.trust_state_updated",
         "certificate",
-        &id,
+        &preview_after.id,
         Some(to_json(&before)),
         Some(to_json(&preview_after)),
     )
@@ -514,16 +814,23 @@ async fn patch_certificate(
     {
         return *r;
     }
-    let (_, after) = match state.api_catalogue.patch_certificate(
-        &principal.acting_tenant,
-        &id,
-        req.trust_state,
-        req.reason,
-        &principal.id,
-        &now,
-    ) {
-        Ok(pair) => pair,
-        Err(e) => return map_error(e),
+    let after = if from_fleet {
+        state
+            .api_catalogue
+            .upsert_certificate(preview_after.clone());
+        preview_after
+    } else {
+        match state.api_catalogue.patch_certificate(
+            &principal.acting_tenant,
+            &id,
+            req.trust_state,
+            req.reason,
+            &principal.id,
+            &now,
+        ) {
+            Ok((_, a)) => a,
+            Err(e) => return map_error(e),
+        }
     };
     ok(to_json(&after))
 }
@@ -552,11 +859,52 @@ async fn get_publishers(
             }
         },
     };
-    let items = state.api_catalogue.list_publishers(
-        &principal.acting_tenant,
-        trust_state,
-        q.get("q").map(String::as_str),
-    );
+    let fleet_pubs = fleet_observed_publishers(&state, &principal.acting_tenant).await;
+    if fleet_pubs.is_empty() {
+        let items = state.api_catalogue.list_publishers(
+            &principal.acting_tenant,
+            trust_state,
+            q.get("q").map(String::as_str),
+        );
+        return ok(json!({ "items": to_json(&items), "total": items.len() }));
+    }
+
+    let mut merged: BTreeMap<String, PublisherRecord> = fleet_pubs
+        .into_iter()
+        .map(|p| (p.name.to_ascii_lowercase(), p))
+        .collect();
+    for mut p in state
+        .api_catalogue
+        .list_publishers(&principal.acting_tenant, None, None)
+    {
+        let key = p.name.to_ascii_lowercase();
+        if let Some(fleet) = merged.get(&key) {
+            p.product_count = p.product_count.max(fleet.product_count);
+            if p.thumbprint.is_empty() {
+                p.thumbprint.clone_from(&fleet.thumbprint);
+            }
+        }
+        merged.insert(key, p);
+    }
+    let q_lc = q.get("q").map(|s| s.to_ascii_lowercase());
+    let items: Vec<PublisherRecord> = merged
+        .into_values()
+        .filter(|p| {
+            if let Some(ts) = trust_state
+                && p.trust_state != ts
+            {
+                return false;
+            }
+            if let Some(ref needle) = q_lc {
+                let hit = p.name.to_ascii_lowercase().contains(needle)
+                    || p.thumbprint.to_ascii_lowercase().contains(needle);
+                if !hit {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
     ok(json!({ "items": to_json(&items), "total": items.len() }))
 }
 
@@ -575,7 +923,7 @@ async fn patch_publisher(
         Err(r) => return *r,
     };
     let now = state.now_rfc3339();
-    let (before, preview_after) = match state.api_catalogue.preview_patch_publisher(
+    let (before, preview_after, from_fleet) = match state.api_catalogue.preview_patch_publisher(
         &principal.acting_tenant,
         &id,
         req.trust_state,
@@ -583,7 +931,25 @@ async fn patch_publisher(
         &principal.id,
         &now,
     ) {
-        Ok(pair) => pair,
+        Ok((b, a)) => (b, a, false),
+        Err(CatalogueError::NotFound(_)) => {
+            let fleet_pubs = fleet_observed_publishers(&state, &principal.acting_tenant).await;
+            let Some(found) = fleet_pubs
+                .into_iter()
+                .find(|p| p.id == id || p.name.eq_ignore_ascii_case(&id))
+            else {
+                return map_error(CatalogueError::NotFound(format!(
+                    "publisher `{id}` not found"
+                )));
+            };
+            let mut after = found.clone();
+            after.trust_state = req.trust_state;
+            after.reason = req.reason.clone();
+            after.updated_by = Some(principal.id.clone());
+            after.updated_at = now.clone();
+            after.revision += 1;
+            (found, after, true)
+        }
         Err(e) => return map_error(e),
     };
     let severity = if preview_after.trust_state == TrustState::Blocked {
@@ -599,7 +965,7 @@ async fn patch_publisher(
         severity,
         "publisher.trust_state_updated",
         "publisher",
-        &id,
+        &preview_after.id,
         Some(to_json(&before)),
         Some(to_json(&preview_after)),
     )
@@ -607,16 +973,21 @@ async fn patch_publisher(
     {
         return *r;
     }
-    let (_, after) = match state.api_catalogue.patch_publisher(
-        &principal.acting_tenant,
-        &id,
-        req.trust_state,
-        req.reason,
-        &principal.id,
-        &now,
-    ) {
-        Ok(pair) => pair,
-        Err(e) => return map_error(e),
+    let after = if from_fleet {
+        state.api_catalogue.upsert_publisher(preview_after.clone());
+        preview_after
+    } else {
+        match state.api_catalogue.patch_publisher(
+            &principal.acting_tenant,
+            &id,
+            req.trust_state,
+            req.reason,
+            &principal.id,
+            &now,
+        ) {
+            Ok((_, a)) => a,
+            Err(e) => return map_error(e),
+        }
     };
     ok(to_json(&after))
 }
@@ -1105,6 +1476,27 @@ async fn get_settings_section(
     if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
         bundle.retention.events_days = tenant.settings.retention_days_events;
         bundle.retention.audit_days = tenant.settings.retention_days_audit;
+        bundle.auth.mfa_required = tenant.settings.mfa_required;
+        bundle.auth.session_idle_timeout_mins =
+            u32::try_from(tenant.settings.idle_timeout_mins).unwrap_or(30);
+        bundle.auth.session_max_lifetime_hours =
+            u32::try_from((tenant.settings.absolute_timeout_mins / 60).max(1)).unwrap_or(12);
+        if tenant.settings.sso_only {
+            bundle
+                .auth
+                .allowed_methods
+                .retain(|m| !m.eq_ignore_ascii_case("local"));
+            if bundle.auth.allowed_methods.is_empty() {
+                bundle.auth.allowed_methods.push("oidc".to_owned());
+            }
+        } else if !bundle
+            .auth
+            .allowed_methods
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("local"))
+        {
+            bundle.auth.allowed_methods.insert(0, "local".to_owned());
+        }
     }
     let settings = match section.as_str() {
         "smtp" => to_json(&bundle.smtp),
@@ -1169,10 +1561,10 @@ async fn put_settings_section(
         Ok(res) => res,
         Err(e) => return map_error(e),
     };
-    // Prepare tenant-backed retention settings update before auditing so that
-    // audit runs fail-closed BEFORE any mutation and any subsequent failure
-    // rolls back `tenants.update_tenant`.
-    let tenant_retention_plan = if section == "retention" {
+    // Prepare tenant-backed retention/auth settings updates before auditing so
+    // that audit runs fail-closed BEFORE any mutation and any subsequent
+    // failure rolls back `tenants.update_tenant`.
+    let tenant_sync_plan = if section == "retention" {
         let parsed: super::RetentionSettings = match serde_json::from_value(payload.clone()) {
             Ok(v) => v,
             Err(e) => {
@@ -1194,6 +1586,37 @@ async fn put_settings_section(
             let mut next_settings = prev_settings.clone();
             next_settings.retention_days_events = parsed.events_days;
             next_settings.retention_days_audit = parsed.audit_days;
+            (tenant.id, prev_settings, next_settings)
+        })
+    } else if section == "auth" {
+        let parsed: super::AuthSettings = match serde_json::from_value(payload.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("invalid auth settings: {e}"),
+                );
+            }
+        };
+        if let Err(e) = super::validate_auth(&parsed) {
+            return map_error(e);
+        }
+        state.tenants.get(&principal.acting_tenant).map(|tenant| {
+            let prev_settings = tenant.settings;
+            before["mfa_required"] = json!(prev_settings.mfa_required);
+            before["session_idle_timeout_mins"] = json!(prev_settings.idle_timeout_mins);
+            before["session_max_lifetime_hours"] =
+                json!((prev_settings.absolute_timeout_mins / 60).max(1));
+            let mut next_settings = prev_settings.clone();
+            next_settings.mfa_required = parsed.mfa_required;
+            next_settings.idle_timeout_mins = i64::from(parsed.session_idle_timeout_mins);
+            next_settings.absolute_timeout_mins = i64::from(parsed.session_max_lifetime_hours) * 60;
+            next_settings.sso_only = !parsed
+                .allowed_methods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("local"));
             (tenant.id, prev_settings, next_settings)
         })
     } else {
@@ -1220,7 +1643,7 @@ async fn put_settings_section(
     }
 
     let applied_tenant_prev =
-        if let Some((tenant_id, prev_settings, next_settings)) = tenant_retention_plan {
+        if let Some((tenant_id, prev_settings, next_settings)) = tenant_sync_plan {
             if let Err(e) = state
                 .tenants
                 .update_tenant(&tenant_id, None, Some(next_settings), None)
@@ -1432,31 +1855,180 @@ async fn post_imports(
         }
     }
 
-    // Format-specific payload inspection for fidelity reporting.
+    // Format-specific payload inspection and real interop parsing (#186).
     let mut payload_items = 0usize;
+    let mut payload_extracted_hashes = 0usize;
     if let Some(ref payload) = req.payload {
         if let Some(arr) = payload.as_array() {
             payload_items = arr.len();
         } else if let Some(raw_str) = payload.as_str() {
-            payload_items = raw_str.lines().filter(|l| !l.trim().is_empty()).count();
-            if matches!(
-                req.format,
-                ImportFormat::OsNativeXml | ImportFormat::OsLegacyXml
-            ) {
-                if raw_str.contains("FilePathCondition") || raw_str.contains("PathRule") {
-                    lossy += 1;
-                    unmapped_constructs.push("os_wildcard_path_condition".to_owned());
-                    warnings.push(
-                        "OS wildcard path rule narrowed to canonical Palisade path matcher"
-                            .to_owned(),
-                    );
+            let mut handled_by_interop = false;
+            let detected = palisade_policy::interop::detect_format(raw_str.as_bytes());
+            let import_opts = palisade_policy::interop::ImportOptions::default();
+
+            let interop_result = match req.format {
+                ImportFormat::OsNativeXml
+                    if matches!(
+                        detected,
+                        Some(palisade_policy::interop::SourceFormat::CiXml)
+                    ) =>
+                {
+                    handled_by_interop = true;
+                    Some(palisade_policy::interop::ci_xml::import(
+                        raw_str.as_bytes(),
+                        &import_opts,
+                    ))
                 }
-                if raw_str.contains("EKU") {
-                    lossy += 1;
-                    unmapped_constructs.push("extended_key_usage_filter".to_owned());
-                    warnings.push(
-                        "extended key usage filter requires manual review after import".to_owned(),
+                ImportFormat::OsLegacyXml
+                    if matches!(
+                        detected,
+                        Some(palisade_policy::interop::SourceFormat::LegacyXml)
+                    ) =>
+                {
+                    handled_by_interop = true;
+                    Some(palisade_policy::interop::legacy_xml::import(
+                        raw_str.as_bytes(),
+                        &import_opts,
+                    ))
+                }
+                ImportFormat::CsvHashes => {
+                    handled_by_interop = true;
+                    let list_opts = palisade_policy::interop::list::ListOptions {
+                        skip_invalid: true,
+                        ..palisade_policy::interop::list::ListOptions::default()
+                    };
+                    let primary = palisade_policy::interop::list::import(
+                        raw_str.as_bytes(),
+                        &list_opts,
+                        &import_opts,
                     );
+                    let res = match primary {
+                        Ok(outcome) => Ok(outcome),
+                        Err(palisade_policy::interop::ImportError::Rows(_)) => {
+                            let block_opts = palisade_policy::interop::list::ListOptions {
+                                skip_invalid: true,
+                                target: Some(palisade_policy::interop::list::ListTarget {
+                                    rule_set: "Imported hash blocklist".to_owned(),
+                                    kind: palisade_policy::model::RuleSetKind::Blocklist,
+                                }),
+                                ..palisade_policy::interop::list::ListOptions::default()
+                            };
+                            palisade_policy::interop::list::import(
+                                raw_str.as_bytes(),
+                                &block_opts,
+                                &import_opts,
+                            )
+                        }
+                        Err(e) => Err(e),
+                    };
+                    Some(res)
+                }
+                _ => None,
+            };
+
+            if let Some(res) = interop_result {
+                match res {
+                    Ok(outcome) => {
+                        let summary = &outcome.report.summary;
+                        let rule_count: usize = outcome
+                            .document
+                            .rule_sets
+                            .iter()
+                            .map(|rs| rs.rules.len())
+                            .sum();
+                        let reported_total =
+                            summary.mapped + summary.approximated + summary.unsupported;
+                        payload_items = reported_total.max(rule_count);
+                        lossy += summary.approximated + summary.unsupported;
+                        skipped += summary.unsupported;
+                        for item in &outcome.report.items {
+                            match item.fidelity {
+                                palisade_policy::interop::Fidelity::Approximated
+                                | palisade_policy::interop::Fidelity::Unsupported => {
+                                    unmapped_constructs.push(item.construct.clone());
+                                    warnings.push(format!("{}: {}", item.source, item.detail));
+                                }
+                                palisade_policy::interop::Fidelity::Mapped
+                                | palisade_policy::interop::Fidelity::Informational => {}
+                            }
+                        }
+                        for w in &outcome.warnings {
+                            warnings.push(format!("{}: {}", w.code, w.message));
+                        }
+                        if req.format == ImportFormat::CsvHashes {
+                            let mut existing_shas: BTreeSet<String> =
+                                valid_hashes.iter().map(|h| h.sha256.clone()).collect();
+                            for rs in &outcome.document.rule_sets {
+                                for rule in &rs.rules {
+                                    let list = match (&rule.action, rs.kind) {
+                                        (palisade_policy::model::Action::Deny(_), _)
+                                        | (_, palisade_policy::model::RuleSetKind::Blocklist) => {
+                                            HashListKind::Block
+                                        }
+                                        _ => HashListKind::Allow,
+                                    };
+                                    let mut stack = vec![&rule.match_];
+                                    while let Some(node) = stack.pop() {
+                                        if let palisade_policy::model::Match::Criterion(c) = node
+                                            && c.field == palisade_policy::model::Field::HashSha256
+                                        {
+                                            for val in &c.values {
+                                                if let Ok(norm) = normalize_sha256(val)
+                                                    && existing_shas.insert(norm.clone())
+                                                {
+                                                    valid_hashes.push(HashListEntry {
+                                                        sha256: norm,
+                                                        tenant_id: principal.acting_tenant.clone(),
+                                                        list,
+                                                        note: rule
+                                                            .description
+                                                            .clone()
+                                                            .or_else(|| Some(rule.name.clone())),
+                                                        updated_by: principal.id.clone(),
+                                                        updated_at: now.clone(),
+                                                    });
+                                                    payload_extracted_hashes += 1;
+                                                }
+                                            }
+                                        }
+                                        for child in node.children() {
+                                            stack.push(child);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        payload_items = raw_str.lines().filter(|l| !l.trim().is_empty()).count();
+                        skipped += payload_items.max(1);
+                        warnings.push(format!("interop parser rejected payload: {err}"));
+                    }
+                }
+            }
+
+            if !handled_by_interop {
+                payload_items = raw_str.lines().filter(|l| !l.trim().is_empty()).count();
+                if matches!(
+                    req.format,
+                    ImportFormat::OsNativeXml | ImportFormat::OsLegacyXml
+                ) {
+                    if raw_str.contains("FilePathCondition") || raw_str.contains("PathRule") {
+                        lossy += 1;
+                        unmapped_constructs.push("os_wildcard_path_condition".to_owned());
+                        warnings.push(
+                            "OS wildcard path rule narrowed to canonical Palisade path matcher"
+                                .to_owned(),
+                        );
+                    }
+                    if raw_str.contains("EKU") {
+                        lossy += 1;
+                        unmapped_constructs.push("extended_key_usage_filter".to_owned());
+                        warnings.push(
+                            "extended key usage filter requires manual review after import"
+                                .to_owned(),
+                        );
+                    }
                 }
             }
         } else if payload.is_object() {
@@ -1464,9 +2036,26 @@ async fn post_imports(
         }
     }
 
+    if valid_hashes.len() > MAX_HASH_BATCH {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            format!("imported hashes exceed maximum batch size of {MAX_HASH_BATCH}"),
+        );
+    }
+    let has_hash_input = !req.hashes.is_empty() || payload_extracted_hashes > 0;
+    if req.mode != ImportMode::DryRun
+        && has_hash_input
+        && !principal.permissions.contains("rule.manage_hash")
+    {
+        return forbidden_missing_perm("rule.manage_hash");
+    }
+
+    let payload_only_items = payload_items.saturating_sub(payload_extracted_hashes);
     let total_items = req.hashes.len() + req.categories.len() + payload_items;
     let imported_items =
-        valid_hashes.len() + valid_categories.len() + payload_items.saturating_sub(lossy);
+        valid_hashes.len() + valid_categories.len() + payload_only_items.saturating_sub(lossy);
 
     let fidelity_score_pct = if total_items == 0 {
         100.0
@@ -1573,7 +2162,7 @@ async fn post_imports(
             }
         }
         ImportMode::Replace => {
-            if !req.hashes.is_empty() {
+            if has_hash_input {
                 state
                     .api_catalogue
                     .replace_hashes(&principal.acting_tenant, valid_hashes);
