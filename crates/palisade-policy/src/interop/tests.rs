@@ -2422,3 +2422,30 @@ fn legacy_edge_cases_are_mapped_or_reported() {
     );
     assert_eq!(out.carry_over.policies[0].opaque_elements.len(), 1);
 }
+
+#[test]
+fn fidelity_report_push_matches_recount_for_every_status() {
+    let mut report = FidelityReport::new(SourceFormat::HashList);
+    for (idx, fidelity) in [
+        Fidelity::Mapped,
+        Fidelity::Approximated,
+        Fidelity::Unsupported,
+        Fidelity::Informational,
+        Fidelity::Mapped,
+        Fidelity::Approximated,
+        Fidelity::Mapped,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pushed_idx = report.push("hash", format!("row-{idx}"), fidelity, "checked");
+        assert_eq!(pushed_idx, idx);
+        let incremental = report.summary;
+        report.recount();
+        assert_eq!(incremental, report.summary);
+    }
+    assert_eq!(report.summary.mapped, 3);
+    assert_eq!(report.summary.approximated, 2);
+    assert_eq!(report.summary.unsupported, 1);
+    assert_eq!(report.summary.informational, 1);
+}

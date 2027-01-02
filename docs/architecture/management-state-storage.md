@@ -129,7 +129,8 @@ own. `every_lock_in_a_store_is_classified` names them all with the reason.
   change 4.8 ms at the median. Large tenants are not measured.
 - **Large tenants.** Finding what changed serialises every object of a touched kind, unless its store
   uses `TouchMap`. The cost of one change grows with the number of those objects, not with the size of
-  the installation. Closed approvals and old sessions are not pruned yet.
+  the installation. Expired sessions are pruned opportunistically (`prune_expired_sessions`) and closed
+  approvals past retention are pruned by `ApprovalStore::prune_expired`.
 - **Memory.** Every server holds all objects, up to 50,000 alerts per tenant among them, and loads
   them again after a change that failed. Reports over the elevation log read the events they cover
   into memory.

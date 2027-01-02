@@ -1342,11 +1342,17 @@ impl CompiledCriterion {
                 if remaining == 0 {
                     return;
                 }
+                let canon_bytes = canon.as_bytes();
+                let last_byte = canon_bytes.last().copied();
                 let mut bits = remaining;
                 while bits != 0 {
                     let idx = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    if want[idx] == canon {
+                    let w = want[idx].as_bytes();
+                    if w.len() == canon_bytes.len()
+                        && w.last().copied() == last_byte
+                        && w == canon_bytes
+                    {
                         *mask |= 1u64 << idx;
                     }
                 }

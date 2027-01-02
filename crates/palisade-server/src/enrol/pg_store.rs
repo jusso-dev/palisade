@@ -237,6 +237,14 @@ struct PublishedRow {
     envelope: Vec<u8>,
 }
 
+/// Optional agent-reported metadata persisted on initial enrolment.
+#[derive(Debug, Default, Clone, Copy)]
+pub(in crate::enrol) struct EnrolMetadata<'a> {
+    pub(in crate::enrol) arch: Option<&'a str>,
+    pub(in crate::enrol) domain: Option<&'a str>,
+    pub(in crate::enrol) hardware_serial: Option<&'a str>,
+}
+
 impl PgEnrolStore {
     /// Recheck the authenticated certificate and hold membership stable until ingest commits.
     async fn lock_device_group(
@@ -472,14 +480,14 @@ impl PgEnrolStore {
     /// [`DbError`] on database or constraint failure.
     pub async fn add_device(&self, device: &DeviceRecord) -> Result<(), DbError> {
         let mut tx = self.db.tenant_tx(&scope(device.tenant)).await?;
-        Self::add_in(&mut tx, device, None).await?;
+        Self::add_in(&mut tx, device, EnrolMetadata::default()).await?;
         tx.commit().await
     }
 
     pub(super) async fn add_in(
         tx: &mut TenantTx,
         device: &DeviceRecord,
-        arch: Option<&str>,
+        meta: EnrolMetadata<'_>,
     ) -> Result<(), DbError> {
         let t = uuid(device.tenant.0);
         let d = uuid(device.device.0);
@@ -490,7 +498,7 @@ impl PgEnrolStore {
                 (tenant_id, id, group_id, key_sha256, cert_serial, key_protection,
                  hostname, enrolled_at, last_seen, revoked, vdi_clone, template_id,
                  quarantined, duplicate_suspected, smbios_uuid, macs, last_ip,
-                 cert_expires_at, stale_at, replaced_by, arch)
+                 cert_expires_at, stale_at, replaced_by, arch, domain, hardware_serial)
              VALUES ($1, $2, $3, $4, $5, $6, $7,
                  'epoch'::timestamptz + $8 * interval '1 microsecond',
                  CASE WHEN $9::bigint IS NULL THEN NULL
@@ -502,7 +510,7 @@ impl PgEnrolStore {
                       ELSE 'epoch'::timestamptz + $18 * interval '1 microsecond' END,
                  CASE WHEN $19::bigint IS NULL THEN NULL
                       ELSE 'epoch'::timestamptz + $19 * interval '1 microsecond' END,
-                 $20, $21)",
+                 $20, $21, $22, $23)",
         )
         .bind(t)
         .bind(d)
@@ -524,7 +532,9 @@ impl PgEnrolStore {
         .bind(device.cert_expires_at.map(Timestamp::unix_micros))
         .bind(device.stale_at.map(Timestamp::unix_micros))
         .bind(device.replaced_by.map(|id| uuid(id.0)))
-        .bind(arch)
+        .bind(meta.arch)
+        .bind(meta.domain)
+        .bind(meta.hardware_serial)
         .execute(tx.conn())
         .await?;
 

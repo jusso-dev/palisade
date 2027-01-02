@@ -18,6 +18,26 @@ pub struct GovernancePass;
 
 impl LintCheck for GovernancePass {
     fn check(&self, env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
+        let check_3001 = env.config.effective_severity("PAL3001").is_some();
+        let check_3002 = env.config.effective_severity("PAL3002").is_some();
+        let check_3003 = env.config.effective_severity("PAL3003").is_some();
+        let check_3004 = env.config.effective_severity("PAL3004").is_some();
+        let check_3005 = env.config.effective_severity("PAL3005").is_some();
+        let check_3006 = env.config.effective_severity("PAL3006").is_some();
+        let check_3007 = env.config.effective_severity("PAL3007").is_some();
+        let check_3008 = env.config.effective_severity("PAL3008").is_some();
+        if !(check_3001
+            || check_3002
+            || check_3003
+            || check_3004
+            || check_3005
+            || check_3006
+            || check_3007
+            || check_3008)
+        {
+            return;
+        }
+
         let now = env.ctx.now;
         let today = now.date();
         let stale_days = env
@@ -33,7 +53,8 @@ impl LintCheck for GovernancePass {
                 }
 
                 // PAL3008: stale rule (applies to any rule with server hit telemetry).
-                if let Some(fleet) = env.fleet()
+                if check_3008
+                    && let Some(fleet) = env.fleet()
                     && let Some(hit) = fleet.rule_hits.get(&rule.id)
                 {
                     let is_stale = match hit.last_hit_at {
@@ -56,13 +77,24 @@ impl LintCheck for GovernancePass {
                     }
                 }
 
+                if !(check_3001
+                    || check_3002
+                    || check_3003
+                    || check_3004
+                    || check_3005
+                    || check_3006
+                    || check_3007)
+                {
+                    continue;
+                }
+
                 let exception = rule.metadata.exception || is_exception(rule);
                 if !requires_governance_metadata(rule, exception) {
                     continue;
                 }
 
                 // PAL3001: missing owner.
-                if is_blank(rule.metadata.owner.as_deref()) {
+                if check_3001 && is_blank(rule.metadata.owner.as_deref()) {
                     out.push(
                         RawDiagnostic::new(
                             "PAL3001",
@@ -73,7 +105,7 @@ impl LintCheck for GovernancePass {
                 }
 
                 // PAL3002: missing justification.
-                if is_blank(rule.metadata.justification.as_deref()) {
+                if check_3002 && is_blank(rule.metadata.justification.as_deref()) {
                     out.push(
                         RawDiagnostic::new(
                             "PAL3002",
@@ -84,7 +116,7 @@ impl LintCheck for GovernancePass {
                 }
 
                 // PAL3003: missing ticket reference.
-                if is_blank(rule.metadata.ticket_ref.as_deref()) {
+                if check_3003 && is_blank(rule.metadata.ticket_ref.as_deref()) {
                     out.push(
                         RawDiagnostic::new(
                             "PAL3003",
@@ -97,16 +129,18 @@ impl LintCheck for GovernancePass {
                 // PAL3004 / PAL3005 / PAL3006: review date checks.
                 match rule.metadata.review_by {
                     None => {
-                        out.push(
-                            RawDiagnostic::new(
-                                "PAL3004",
-                                format!("rule `{}` is missing `metadata.review_by`", rule.name),
-                            )
-                            .on_rule(set.id, rule.id, set_idx, rule_idx),
-                        );
+                        if check_3004 {
+                            out.push(
+                                RawDiagnostic::new(
+                                    "PAL3004",
+                                    format!("rule `{}` is missing `metadata.review_by`", rule.name),
+                                )
+                                .on_rule(set.id, rule.id, set_idx, rule_idx),
+                            );
+                        }
                     }
                     Some(review_date) => {
-                        if review_date < today {
+                        if check_3005 && review_date < today {
                             out.push(
                                 RawDiagnostic::new(
                                     "PAL3005",
@@ -118,28 +152,30 @@ impl LintCheck for GovernancePass {
                                 .on_rule(set.id, rule.id, set_idx, rule_idx),
                             );
                         }
-                        let anchor = rule
-                            .metadata
-                            .approved_at
-                            .or(rule.metadata.created_at)
-                            .map_or(today, |ts| ts.date());
-                        if review_date.0.saturating_sub(anchor.0) > REVIEW_PERIOD_DAYS {
-                            out.push(
-                                RawDiagnostic::new(
-                                    "PAL3006",
-                                    format!(
-                                        "rule `{}` review date {review_date} is more than 1 year after {anchor}",
-                                        rule.name
-                                    ),
-                                )
-                                .on_rule(set.id, rule.id, set_idx, rule_idx),
-                            );
+                        if check_3006 {
+                            let anchor = rule
+                                .metadata
+                                .approved_at
+                                .or(rule.metadata.created_at)
+                                .map_or(today, |ts| ts.date());
+                            if review_date.0.saturating_sub(anchor.0) > REVIEW_PERIOD_DAYS {
+                                out.push(
+                                    RawDiagnostic::new(
+                                        "PAL3006",
+                                        format!(
+                                            "rule `{}` review date {review_date} is more than 1 year after {anchor}",
+                                            rule.name
+                                        ),
+                                    )
+                                    .on_rule(set.id, rule.id, set_idx, rule_idx),
+                                );
+                            }
                         }
                     }
                 }
 
                 // PAL3007: exception completeness (scope, compensating controls, risk, approver, expiry <= 1y).
-                if exception {
+                if check_3007 && exception {
                     let mut missing = Vec::new();
                     if rule.scope.as_deref().is_none_or(|s| !s.has_dimension()) {
                         missing.push("scope");

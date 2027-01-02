@@ -16,6 +16,7 @@ After=network-online.target postgresql.service
 User=palisade
 Group=palisade
 ExecStart=/usr/local/bin/palisade-server serve --config /etc/palisade/server.toml
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 # Longer than shutdown.grace_secs, which lets requests finish.

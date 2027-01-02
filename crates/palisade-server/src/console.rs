@@ -38,7 +38,9 @@ use palisade_console::pages::computers::{
 use palisade_console::pages::dashboard::{DashboardView, RankedCount, render_dashboard_page};
 use palisade_console::pages::events::{EventsSearchView, ExecutionEventRow, render_events_page};
 use palisade_console::pages::files::render_files_list_page;
-use palisade_console::pages::login::{LoginView, SsoProviderButton, render_login_page};
+use palisade_console::pages::login::{
+    LoginView, SsoProviderButton, TotpEnrolmentView, render_login_page, render_totp_enrolment_page,
+};
 use palisade_console::pages::osquery::{
     LiveQueryRow, NodeResultView, OsqueryNodeRow, OsqueryView, QueryResultView, SavedQueryRow,
     TargetOption, render_osquery_page,
@@ -48,7 +50,8 @@ use palisade_console::pages::policies::{
     render_policies_list_page,
 };
 use palisade_console::pages::settings::{
-    HealthCheckRow, SessionTokenRow, SettingsView, UserRoleRow, render_settings_page,
+    HealthCheckRow, PersonalTokenRow, RoleBindingRow, RoleOption, SessionTokenRow, SettingsView,
+    UserRoleRow, render_settings_page,
 };
 use palisade_console::shell::{
     Breadcrumb, ConsoleContext, ConsoleTheme, TenantNode, render_app_shell, render_badge,
@@ -72,8 +75,8 @@ use crate::mgmt::audit::{
 };
 use crate::mgmt::auth::{
     AccountStatus, AuthError, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, Principal, SESSION_COOKIE_NAME,
-    clear_cookie, ct_eq, extract_cookie_from_headers, format_csrf_cookie, format_session_cookie,
-    ip_matches_binding, random_token_256,
+    TotpAlgorithm, clear_cookie, ct_eq, extract_cookie_from_headers, format_csrf_cookie,
+    format_session_cookie, ip_matches_binding, random_token_256,
 };
 use crate::mgmt::deploy::DeploymentState;
 use crate::mgmt::groups::{EnforcementMode, ManagedComputer};
@@ -83,7 +86,7 @@ use crate::mgmt::m2_controls::{
 };
 use crate::mgmt::policy_lifecycle::{DraftStatus, ManagedPolicy};
 use crate::mgmt::pql::PqlDomain;
-use crate::mgmt::rbac::PermSet;
+use crate::mgmt::rbac::{PermSet, ScopeKind};
 use crate::mgmt::routes::{
     RouteAccess, audit_action, authorize_request, client_ip_from_headers, next_id_or_500,
     parse_query_map, problem_resp, request_id_from_headers, resolve_client_ip_middleware,
@@ -107,6 +110,10 @@ pub fn router(state: MgmtState) -> Router {
         .route("/", get(console_root))
         .route("/login", get(console_login_get).post(console_login_post))
         .route("/logout", post(console_logout_post))
+        .route(
+            "/mfa/enrol",
+            get(console_mfa_enrol_get).post(console_mfa_enrol_post),
+        )
         .route("/dashboard", get(console_dashboard))
         .route("/tenant", post(pages::console_tenant_post))
         .route(
@@ -963,6 +970,190 @@ async fn console_logout_post(
         }
     }
     res
+}
+
+async fn console_mfa_enrol_get(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let Some(principal) = try_authenticate_console(&state, &headers) else {
+        return Redirect::to("/login?next=/mfa/enrol").into_response();
+    };
+    let q = parse_query_map(raw_q.as_deref());
+    let ctx = build_console_context(
+        &state,
+        &principal,
+        &headers,
+        "/mfa/enrol",
+        vec![
+            Breadcrumb::link("Settings", "/settings"),
+            Breadcrumb::current("Enrol MFA"),
+        ],
+        q,
+    );
+    let enrolled = state.auth.user_has_verified_mfa(&principal.id);
+    let card = el("section")
+        .class("card")
+        .elem(
+            el("div")
+                .class("card-header")
+                .elem(
+                    el("h1")
+                        .class("card-title")
+                        .text("Set up TOTP Multi-Factor Authentication"),
+                )
+                .child(if enrolled {
+                    render_badge("Authenticator active", "ok")
+                } else {
+                    render_badge("Authenticator not set up", "warn")
+                }),
+        )
+        .elem(el("p").text(
+            "Generate a new TOTP secret, QR code, and 10 single-use recovery codes. \
+             Your authenticator becomes active once you verify a live 6-digit code.",
+        ))
+        .elem(
+            el("form")
+                .class("inline-form")
+                .attr("method", "post")
+                .attr("action", "/mfa/enrol")
+                .elem(
+                    el("input")
+                        .attr("type", "hidden")
+                        .attr("name", "csrf_token")
+                        .attr("value", &ctx.csrf_token),
+                )
+                .elem(
+                    el("button")
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .text("Generate QR Code & Recovery Codes"),
+                )
+                .text(" ")
+                .elem(
+                    el("a")
+                        .class("btn")
+                        .attr("href", "/settings")
+                        .text("Back to Settings"),
+                ),
+        )
+        .build();
+    html_response(StatusCode::OK, render_app_shell(&ctx, "Enrol MFA", card))
+}
+
+async fn console_mfa_enrol_post(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let raw_sess = extract_cookie_from_headers(&headers, SESSION_COOKIE_NAME).unwrap_or("");
+    let client_ip = client_ip_from_headers(&headers);
+    let user_agent = user_agent_from_headers(&headers);
+    let now_secs = state.now_secs();
+
+    let Some(principal) = try_authenticate_console(&state, &headers) else {
+        return Redirect::to("/login?next=/mfa/enrol").into_response();
+    };
+    let form = parse_form_fields(&body);
+    let csrf_cookie = extract_cookie_from_headers(&headers, CSRF_COOKIE_NAME);
+    let csrf_submitted = headers
+        .get(CSRF_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| form.get("csrf_token").map(String::as_str));
+
+    let home_settings = state
+        .tenants
+        .get(&principal.home_tenant)
+        .map(|t| t.settings)
+        .unwrap_or_default();
+    let Ok((_, sess)) = state.auth.authenticate_session(
+        raw_sess,
+        &client_ip,
+        &user_agent,
+        home_settings.session_bind_ip,
+        false,
+        home_settings.idle_timeout_mins * 60,
+        now_secs,
+    ) else {
+        return Redirect::to("/login?next=/mfa/enrol").into_response();
+    };
+    if state
+        .auth
+        .verify_csrf(&sess, csrf_cookie, csrf_submitted)
+        .is_err()
+    {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "csrf-invalid",
+            "Forbidden",
+            "missing or invalid CSRF token on MFA enrolment",
+        );
+    }
+
+    let factor_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
+    let label = form
+        .get("label")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && s.chars().count() <= 100 && !s.chars().any(char::is_control))
+        .unwrap_or("Authenticator")
+        .to_owned();
+    let resp = match state.auth.enrol_totp(
+        factor_id,
+        &principal.id,
+        "Palisade",
+        label,
+        TotpAlgorithm::Sha1,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "MFA enrolment failed",
+                e.to_string(),
+            );
+        }
+    };
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "auth.mfa.enrolled",
+        AuditCategory::Auth,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "mfa_factor",
+        &resp.factor_id,
+        &principal.username,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let ctx = build_console_context(
+        &state,
+        &principal,
+        &headers,
+        "/mfa/enrol",
+        vec![
+            Breadcrumb::link("Settings", "/settings"),
+            Breadcrumb::current("Enrol MFA"),
+        ],
+        BTreeMap::new(),
+    );
+    let view = TotpEnrolmentView {
+        factor_id: resp.factor_id,
+        account_name: ctx.username.clone(),
+        otpauth_uri: resp.otpauth_uri,
+        secret_base32: resp.secret_base32,
+        recovery_codes: resp.recovery_codes,
+    };
+    html_response(StatusCode::OK, render_totp_enrolment_page(&ctx, &view))
 }
 
 // ============================================================================
@@ -2234,7 +2425,6 @@ async fn console_settings(
             .list_users(tid)
             .into_iter()
             .map(|u| UserRoleRow {
-                username: u.username,
                 roles: vec![role_names(&state, &u.id)],
                 scope: ctx.active_tenant_name.clone(),
                 mfa_status: if u.mfa_enabled {
@@ -2243,6 +2433,55 @@ async fn console_settings(
                     "Not enrolled".to_owned()
                 },
                 state: format!("{:?}", u.status).to_ascii_lowercase(),
+                id: u.id,
+                username: u.username,
+                is_break_glass: u.is_break_glass,
+                mfa_enrolled: u.mfa_enabled,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let available_roles: Vec<RoleOption> = if principal.permissions.contains("role_binding.manage")
+    {
+        let ancestors = state.tenants.ancestors_of(tid);
+        state
+            .rbac
+            .list_roles_in_scope(tid, &ancestors)
+            .into_iter()
+            .map(|r| RoleOption {
+                id: r.id,
+                name: r.name,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let bindings: Vec<RoleBindingRow> = if principal.permissions.contains("role_binding.view") {
+        state
+            .rbac
+            .list_bindings(tid)
+            .into_iter()
+            .map(|b| {
+                let principal_label = state
+                    .auth
+                    .get_user(&b.principal_id)
+                    .map_or_else(|| b.principal_id.clone(), |u| u.username);
+                let role_name = state
+                    .rbac
+                    .get_role(&b.role_id)
+                    .map_or_else(|| b.role_id.clone(), |r| r.name);
+                let scope = match b.scope.scope_kind {
+                    ScopeKind::TenantOnly => "Tenant".to_owned(),
+                    ScopeKind::TenantAndDescendants => "Tenant + Descendants".to_owned(),
+                    ScopeKind::DescendantsOnly => "Descendants Only".to_owned(),
+                };
+                RoleBindingRow {
+                    id: b.id,
+                    principal: principal_label,
+                    role_name,
+                    scope,
+                }
             })
             .collect()
     } else {
@@ -2261,6 +2500,23 @@ async fn console_settings(
             expires_at: unix_rfc3339(s.absolute_expires_secs),
         })
         .collect();
+    let personal_tokens: Vec<PersonalTokenRow> = if principal.token_id.is_none() {
+        state
+            .api_auth
+            .list_pats(&principal.id)
+            .into_iter()
+            .map(|p| PersonalTokenRow {
+                id: p.id,
+                name: p.name,
+                redacted: p.redacted,
+                scopes: p.scopes,
+                expires_at: unix_rfc3339(p.expires_at),
+                revoked: p.revoked_at.is_some(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let audit_chain = pages::chain_status(&state, tid).await;
     let muted = state
         .muted_health
@@ -2296,9 +2552,15 @@ async fn console_settings(
         sso_only: settings.sso_only,
         session_idle_minutes: u32::try_from(settings.idle_timeout_mins).unwrap_or(30),
         event_retention_days: settings.retention_days_events,
+        audit_retention_days: settings.retention_days_audit,
         legal_hold_active,
+        current_user_id: principal.id.clone(),
+        current_user_mfa_enabled: state.auth.user_has_verified_mfa(&principal.id),
         users,
+        available_roles,
+        bindings,
         sessions_and_tokens,
+        personal_tokens,
         branding: state.m2_controls.get_branding(tid),
         health_checks,
     };

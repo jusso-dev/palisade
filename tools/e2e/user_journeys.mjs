@@ -33,7 +33,8 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
+import { pathToFileURL } from "node:url";
 
 function parseArgs(argv) {
   const opts = {
@@ -177,20 +178,90 @@ class CdpClient {
   }
 }
 
-async function launchBrowser(opts) {
-  const chromeBin = findChromeBinary();
-  const userDataDir = mkdtempSync(join(tmpdir(), "palisade-e2e-chrome-"));
-  const args = [
+const TRANSIENT_RM_ERROR_CODES = new Set(["ENOTEMPTY", "EBUSY", "EPERM"]);
+
+export function buildBrowserArgs(opts, userDataDir) {
+  return [
     "--headless=new",
     "--disable-gpu",
     "--no-first-run",
     "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-background-networking",
     "--ignore-certificate-errors",
     `--window-size=${opts.viewportWidth},${opts.viewportHeight}`,
     `--user-data-dir=${userDataDir}`,
     "--remote-debugging-port=0",
     "about:blank",
   ];
+}
+
+export async function removeProfileDirWithRetry(
+  dir,
+  {
+    removeFn = (target) => rmSync(target, { recursive: true, force: true }),
+    maxAttempts = 12,
+    initialDelayMs = 50,
+    maxDelayMs = 300,
+    sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  } = {},
+) {
+  let delayMs = initialDelayMs;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      removeFn(dir);
+      return;
+    } catch (err) {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      if (!TRANSIENT_RM_ERROR_CODES.has(code) || attempt === maxAttempts) {
+        throw err;
+      }
+      await sleepFn(delayMs);
+      delayMs = Math.min(delayMs * 2, maxDelayMs);
+    }
+  }
+}
+
+export async function waitForExitOrKill(
+  proc,
+  exitPromise,
+  {
+    gracefulWaitMs = 2_000,
+    termWaitMs = 2_000,
+    killWaitMs = 2_000,
+    isExited = () => proc.exitCode !== null || proc.signalCode !== null,
+    sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  } = {},
+) {
+  const wait = (ms) => Promise.race([exitPromise, sleepFn(ms)]);
+  if (!isExited() && gracefulWaitMs > 0) {
+    await wait(gracefulWaitMs);
+  }
+  if (!isExited()) {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // Process may have exited between the check and signal delivery.
+    }
+    await wait(termWaitMs);
+  }
+  if (!isExited()) {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // Process may have exited between the check and signal delivery.
+    }
+    await wait(killWaitMs);
+  }
+}
+
+export async function launchBrowser(opts) {
+  const chromeBin = findChromeBinary();
+  const userDataDir = mkdtempSync(join(tmpdir(), "palisade-e2e-chrome-"));
+  const args = buildBrowserArgs(opts, userDataDir);
   const proc = spawn(chromeBin, args, { stdio: ["ignore", "pipe", "pipe"] });
   let exited = false;
   const exitPromise = new Promise((resolve) => {
@@ -200,19 +271,32 @@ async function launchBrowser(opts) {
     });
   });
 
+  let cdp = null;
+
   async function terminateChrome() {
-    if (!exited) {
-      proc.kill("SIGTERM");
-      await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 500))]);
+    if (cdp && !exited) {
+      try {
+        await Promise.race([
+          cdp.send("Browser.close"),
+          new Promise((r) => setTimeout(r, 1_500)),
+        ]);
+      } catch {
+        // Fall through to process signalling if CDP is already closed.
+      }
     }
-    if (!exited) {
-      proc.kill("SIGKILL");
-      await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 500))]);
+    if (cdp) {
+      cdp.close();
+      cdp = null;
     }
-    rmSync(userDataDir, { recursive: true, force: true });
+    await waitForExitOrKill(proc, exitPromise, {
+      gracefulWaitMs: 2_000,
+      termWaitMs: 2_000,
+      killWaitMs: 2_000,
+      isExited: () => exited,
+    });
+    await removeProfileDirWithRetry(userDataDir);
   }
 
-  let cdp = null;
   try {
     let stderrBuf = "";
     const wsEndpoint = await new Promise((resolve, reject) => {
@@ -245,7 +329,7 @@ async function launchBrowser(opts) {
     await cdp.connect();
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
-  await cdp.send("Log.enable");
+    await cdp.send("Log.enable");
     await cdp.send("Network.enable");
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: opts.viewportWidth,
@@ -254,15 +338,14 @@ async function launchBrowser(opts) {
       mobile: false,
     });
   } catch (err) {
-    if (cdp) cdp.close();
     await terminateChrome();
     throw err;
   }
 
   return {
     cdp,
+    userDataDir,
     async close() {
-      cdp.close();
       await terminateChrome();
     },
   };
@@ -1078,7 +1161,13 @@ async function run() {
   process.exit(failed === 0 ? 0 : 1);
 }
 
-run().catch((err) => {
-  console.error(`[palisade-journeys] Fatal error: ${err.message || err}`);
-  process.exit(1);
-});
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(resolvePath(process.argv[1])).href;
+
+if (isDirectRun) {
+  run().catch((err) => {
+    console.error(`[palisade-journeys] Fatal error: ${err.message || err}`);
+    process.exit(1);
+  });
+}

@@ -6,9 +6,10 @@
 //! an issuing CA, a trust set signed by the root that pins the root as the
 //! server CA, and a server TLS certificate for the given names from the
 //! same issuing CA. It is for development (`palisade-server dev-pki`) and
-//! tests only. A production server loads its issuing CA from the offline
-//! ceremony (#15, #224) and never holds the root key; that loader is still
-//! owed.
+//! tests only. A production server loads its issuing CA, root certificate,
+//! signed trust set, and optional policy/unlock signing keys from offline
+//! ceremony artifacts via [`Authority::load`] (#15, #224) and never holds the
+//! root private key.
 
 use std::fmt;
 use std::path::{Path, PathBuf};

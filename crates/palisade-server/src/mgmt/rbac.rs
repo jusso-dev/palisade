@@ -2537,6 +2537,21 @@ impl RbacStore {
         self.lock().bindings.remove(binding_id).is_some()
     }
 
+    /// Revokes every role binding for `principal_id` anchored in `tenant_id`.
+    /// Returns the number of bindings removed.
+    pub fn revoke_bindings_for_principal_in_tenant(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+    ) -> usize {
+        let mut guard = self.lock();
+        let before = guard.bindings.len();
+        guard
+            .bindings
+            .retain(|_, b| !(b.principal_id == principal_id && b.scope.tenant_id == tenant_id));
+        before.saturating_sub(guard.bindings.len())
+    }
+
     /// Atomically replaces every binding of `principal_id` in `tenant_id`
     /// whose source is `source` (directory-managed: [`BindingSource::Idp`] or
     /// [`BindingSource::Scim`]) with `bindings` (#204). Manual bindings are

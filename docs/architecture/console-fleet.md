@@ -71,7 +71,7 @@ When the next bundle of the group they enrolled into has a higher version, they 
 
 An enrolled agent refuses to stop, upgrade or uninstall without a token. The computer's page makes one
 (`POST /api/v1/computers/{id}/unlock-token`, permission `computer.uninstall_token`, with a reason that is
-audited). The server signs it with the policy key. It names one computer and what it allows, works once,
+audited). The server signs it with the unlock-token key (`enrol.unlock_key_file`). It names one computer and what it allows, works once,
 and expires after 4 hours. The agent checks it without the server.
 
 Windows itself also has to accept the new installer, and a computer that enforces refuses files that no rule

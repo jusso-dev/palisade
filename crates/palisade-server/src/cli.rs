@@ -612,8 +612,9 @@ fn prepare_all(config: &Config, host: &[net::HostAddr]) -> Result<server::Prepar
         config.database.is_some(),
     ));
     if let Some(enrol) = &config.enrol {
-        extra_errors.extend(crate::enrol::production::preflight(
+        extra_errors.extend(crate::enrol::production::preflight_with_database(
             enrol,
+            config.database.is_some(),
             palisade_proto::pki::SystemClock.now(),
         ));
     }
@@ -1120,9 +1121,6 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     if let Some(db) = database.clone() {
         server = server.with_database_pool(db);
     }
-    if let Some(stack) = &enrol_stack {
-        server = stack.mount(server);
-    }
     let mgmt_tokens: std::sync::Arc<dyn crate::token::TokenStore> = enrol_stack
         .as_ref()
         .map(|s| std::sync::Arc::clone(&s.tokens) as std::sync::Arc<dyn crate::token::TokenStore>)
@@ -1223,6 +1221,9 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
         },
         None => None,
     };
+    if let Some(stack) = &enrol_stack {
+        server = stack.mount_with_mgmt(server, mgmt_state.clone());
+    }
     server = server.with_routes(
         ListenerKind::Admin,
         crate::console::full_admin_router(mgmt_state.clone()),

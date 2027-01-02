@@ -1294,3 +1294,172 @@ async fn scim_v2_users_and_groups_list_and_filter() {
     // Verify HTTP method constants are used cleanly.
     assert_eq!(Method::GET.as_str(), "GET");
 }
+
+#[tokio::test]
+async fn auth_settings_csv_interop_and_computer_metadata_patch() {
+    let state = MgmtState::for_tests();
+    let root = state.root_tenant_id.to_string();
+    let default_group = state
+        .groups
+        .list_groups(&root)
+        .into_iter()
+        .next()
+        .expect("default group")
+        .id;
+    let comp_id = state.next_id().to_string();
+    state
+        .groups
+        .upsert_computer(crate::mgmt::groups::ManagedComputer {
+            id: comp_id.clone(),
+            tenant_id: root.clone(),
+            primary_group_id: default_group,
+            additional_group_ids: Vec::new(),
+            hostname: "WKSTN-META".to_owned(),
+            domain: "corp.example".to_owned(),
+            ou: String::new(),
+            machine_type: "workstation".to_owned(),
+            os_build: 26100,
+            os_edition: "Windows 11".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            ip_address: "10.0.0.5".to_owned(),
+            tags: Vec::new(),
+            assignment_locked: false,
+            assignment_reason: "manual".to_owned(),
+            desired_revisions: std::collections::BTreeMap::new(),
+            applied_revisions: std::collections::BTreeMap::new(),
+            mode: crate::mgmt::groups::EnforcementMode::Audit,
+            disabled: false,
+            hardware_uuid: None,
+            hardware_serial: Some("SN-999".to_owned()),
+            device: None,
+        });
+
+    let tok = issue_token(
+        &state,
+        &root,
+        &[
+            "instance.settings_view",
+            "instance.settings_manage",
+            "policy.import",
+            "rule.manage_hash",
+            "file.view",
+            "computer.view_details",
+            "computer.update",
+        ],
+    );
+    let tok_import_only = issue_token(&state, &root, &["policy.import"]);
+    let app = test_app(state.clone());
+
+    // 1. PUT /api/v1/settings/auth syncs live TenantSettings fields.
+    let (st, _, body) = send_json(
+        &app,
+        json_req(
+            "PUT",
+            "/api/v1/settings/auth",
+            &tok,
+            json!({
+                "mfa_required": true,
+                "session_idle_timeout_mins": 45,
+                "session_max_lifetime_hours": 8,
+                "allowed_methods": ["oidc"],
+                "step_up_window_secs": 180,
+                "lockout_threshold": 5
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let tenant = state.tenants.get(&root).expect("root tenant");
+    assert!(tenant.settings.mfa_required);
+    assert!(tenant.settings.sso_only);
+    assert_eq!(tenant.settings.idle_timeout_mins, 45);
+    assert_eq!(tenant.settings.absolute_timeout_mins, 480);
+
+    // Invalid auth idle timeout (< 5) -> 400.
+    let (st_bad, _, _) = send_json(
+        &app,
+        json_req(
+            "PUT",
+            "/api/v1/settings/auth",
+            &tok,
+            json!({
+                "mfa_required": true,
+                "session_idle_timeout_mins": 1,
+                "session_max_lifetime_hours": 8,
+                "allowed_methods": ["local"],
+                "step_up_window_secs": 180,
+                "lockout_threshold": 5
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+    // 2. Real CSV interop import extracts SHA-256 hashes and enforces rule.manage_hash.
+    let csv_hash = sha('9');
+    let csv_payload = format!("sha256,action,comment\n{csv_hash},deny,blocked malware\n");
+    let (st_forbid, _, _) = send_json(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/imports",
+            &tok_import_only,
+            json!({
+                "format": "csv_hashes",
+                "mode": "merge",
+                "source_name": "ioc.csv",
+                "payload": csv_payload
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st_forbid, StatusCode::FORBIDDEN);
+
+    let (st_imp, _, imp_body) = send_json(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/imports",
+            &tok,
+            json!({
+                "format": "csv_hashes",
+                "mode": "merge",
+                "source_name": "ioc.csv",
+                "payload": csv_payload
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st_imp, StatusCode::CREATED, "{imp_body}");
+    assert_eq!(imp_body["fidelity"]["imported_items"], 1);
+    let (st_q, _, q_body) = send_json(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/hashes/query",
+            &tok,
+            json!({ "hashes": [csv_hash] }),
+        ),
+    )
+    .await;
+    assert_eq!(st_q, StatusCode::OK, "{q_body}");
+    assert_eq!(q_body["summary"]["blocked"], 1);
+
+    // 3. PATCH /api/v1/computers/{id} updates OU and deduplicated tags.
+    let (st_patch, _, patched) = send_json(
+        &app,
+        json_req(
+            "PATCH",
+            &format!("/api/v1/computers/{comp_id}"),
+            &tok,
+            json!({
+                "ou": "OU=Finance,DC=corp,DC=example",
+                "tags": ["finance", "pilot", "finance"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK, "{patched}");
+    assert_eq!(patched["ou"], "OU=Finance,DC=corp,DC=example");
+    assert_eq!(patched["tags"], json!(["finance", "pilot"]));
+}

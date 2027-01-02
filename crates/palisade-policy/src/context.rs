@@ -780,6 +780,7 @@ pub fn normalize_principal(s: &str) -> Option<String> {
 
 /// Fast zero-copy check: returns `true` iff `s` is already in canonical SID or
 /// canonical lowercase object-ID form, avoiding buffer writes on the hot path.
+#[inline]
 pub(crate) fn is_canonical_principal(s: &str) -> bool {
     let b = s.as_bytes();
     if b.starts_with(b"S-1-") {
@@ -795,45 +796,70 @@ pub(crate) fn is_canonical_principal(s: &str) -> bool {
         })
 }
 
-fn is_canonical_u32_decimal(part: &[u8]) -> bool {
-    match part.len() {
-        0 => false,
-        1 => part[0].is_ascii_digit(),
-        2..=9 => part[0] != b'0' && part.iter().all(u8::is_ascii_digit),
-        10 => {
-            part[0] != b'0'
-                && part.iter().all(u8::is_ascii_digit)
-                && part <= b"4294967295".as_slice()
-        }
-        _ => false,
+#[inline]
+fn scan_canonical_u32(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    if !first.is_ascii_digit() {
+        return None;
     }
+    let mut pos = start + 1;
+    if pos < bytes.len() && bytes[pos] != b'-' {
+        if first == b'0' {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] != b'-' {
+            if !bytes[pos].is_ascii_digit() {
+                return None;
+            }
+            pos += 1;
+        }
+        let len = pos - start;
+        if len > 10 || (len == 10 && &bytes[start..pos] > b"4294967295".as_slice()) {
+            return None;
+        }
+    }
+    Some(pos)
 }
 
+#[inline]
 fn is_canonical_sid_tail(tail: &[u8]) -> bool {
-    let mut parts = tail.split(|&c| c == b'-');
-    let Some(auth) = parts.next() else {
-        return false;
-    };
-    let auth_ok = if let Some(hex) = auth.strip_prefix(b"0x") {
-        hex.len() == 12
-            && hex
-                .iter()
-                .all(|&c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
-            && hex[..4] != *b"0000"
-    } else {
-        is_canonical_u32_decimal(auth)
-    };
-    if !auth_ok {
-        return false;
-    }
-    let mut count = 0usize;
-    for part in parts {
-        count += 1;
-        if count > 15 || !is_canonical_u32_decimal(part) {
+    let mut pos = if tail.starts_with(b"0x") {
+        if tail.len() <= 14 || tail[14] != b'-' {
             return false;
         }
+        let hex = &tail[2..14];
+        if hex[..4] == *b"0000"
+            || !hex
+                .iter()
+                .all(|&c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+        {
+            return false;
+        }
+        15
+    } else {
+        let Some(end) = scan_canonical_u32(tail, 0) else {
+            return false;
+        };
+        if end >= tail.len() || tail[end] != b'-' {
+            return false;
+        }
+        end + 1
+    };
+
+    let mut count = 0usize;
+    loop {
+        count += 1;
+        if count > 15 {
+            return false;
+        }
+        let Some(end) = scan_canonical_u32(tail, pos) else {
+            return false;
+        };
+        if end == tail.len() {
+            return true;
+        }
+        pos = end + 1;
     }
-    count > 0
 }
 
 /// Writes the canonical form of the principal `s` to `out`, after clearing

@@ -29,7 +29,7 @@ impl PgEnrolStore {
     pub(in crate::enrol) async fn enrol_device(
         tx: &mut TenantTx,
         record: &DeviceRecord,
-        arch: Option<&str>,
+        meta: EnrolMetadata<'_>,
         replace: bool,
     ) -> Result<u64, DbError> {
         let tenant = uuid(record.tenant.0);
@@ -43,7 +43,7 @@ impl PgEnrolStore {
             .execute(tx.conn())
             .await?;
         }
-        Self::add_in(tx, record, arch).await?;
+        Self::add_in(tx, record, meta).await?;
         if replace {
             let result = sqlx::query(
                 "WITH retired AS (
@@ -67,6 +67,30 @@ impl PgEnrolStore {
             return Ok(result.rows_affected());
         }
         Ok(0)
+    }
+
+    /// Updates operator-managed directory metadata (`ou` and/or `tags`) on an
+    /// active enrolled device inside `tx`.
+    pub(crate) async fn update_directory_metadata(
+        tx: &mut TenantTx,
+        tenant: TenantId,
+        device: HostId,
+        ou: Option<&str>,
+        tags: Option<&[String]>,
+    ) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "UPDATE palisade.device
+             SET ou = COALESCE($3, ou),
+                 tags = COALESCE($4, tags)
+             WHERE tenant_id = $1 AND id = $2 AND NOT revoked",
+        )
+        .bind(uuid(tenant.0))
+        .bind(uuid(device.0))
+        .bind(ou)
+        .bind(tags)
+        .execute(tx.conn())
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     pub(in crate::enrol) async fn issuer(

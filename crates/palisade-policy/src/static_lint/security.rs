@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use crate::analysis::identity::{Guaranteed, weakest_identity};
 use crate::model::{
-    Action, ActionKind, Criterion, Field, FieldClass, Level, LogLevel, Mode, Operator,
+    Action, ActionKind, Criterion, Field, FieldClass, Level, LogLevel, Match, Mode, Operator,
     PromptOption, Rule, RuleSetId, TbsPosition, TrustMode,
 };
 use crate::scope::{PrincipalRef, WellKnown};
@@ -322,7 +322,18 @@ fn check_rule_security(
         return;
     }
 
-    let criteria = collect_criteria(&rule.match_);
+    let owned_criteria;
+    let single_criterion;
+    let criteria: &[&Criterion] = match &rule.match_ {
+        Match::Criterion(c) => {
+            single_criterion = [c];
+            &single_criterion
+        }
+        _ => {
+            owned_criteria = collect_criteria(&rule.match_);
+            &owned_criteria
+        }
+    };
     let fleet_writable = env
         .fleet()
         .map(|f| f.writable_paths.as_slice())
@@ -330,7 +341,7 @@ fn check_rule_security(
 
     // PAL2001: user-writable path allow rule (built-in list + fleet ACL snapshot).
     check_user_writable_paths(
-        &criteria,
+        criteria,
         fleet_writable,
         set_id,
         set_idx,
@@ -340,7 +351,7 @@ fn check_rule_security(
     );
 
     // PAL2002: overly-broad wildcard or root-CA-only signer rule.
-    check_overly_broad_wildcards(&criteria, set_id, set_idx, rule, rule_idx, out);
+    check_overly_broad_wildcards(criteria, set_id, set_idx, rule, rule_idx, out);
 
     // PAL2003: filename/mutable-metadata-only rule.
     let weakest = weakest_identity(&rule.match_);
@@ -372,15 +383,15 @@ fn check_rule_security(
     }
 
     // PAL2004: publisher-without-product.
-    check_publisher_without_product(&criteria, set_id, set_idx, rule, rule_idx, out);
+    check_publisher_without_product(criteria, set_id, set_idx, rule, rule_idx, out);
 
     // PAL2005: signer expired or revoked (fleet catalogue).
-    check_signer_catalogue(env, &criteria, set_id, set_idx, rule, rule_idx, out);
+    check_signer_catalogue(env, criteria, set_id, set_idx, rule, rule_idx, out);
 
     // PAL2007: allow LOLBin.
     check_allow_lolbin(
         env,
-        &criteria,
+        criteria,
         lolbins,
         (set_id, set_idx, rule_idx),
         rule,
@@ -388,7 +399,7 @@ fn check_rule_security(
     );
 
     // PAL2008: unrestricted interpreter allow without args control.
-    check_unrestricted_interpreter(&criteria, set_id, set_idx, rule, rule_idx, out);
+    check_unrestricted_interpreter(criteria, set_id, set_idx, rule, rule_idx, out);
 }
 
 /// Known OS-protected Windows root folders where non-admin write access is

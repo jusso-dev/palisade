@@ -819,7 +819,18 @@ impl Persistence {
         self.catch_up(state, &mut saved, &mut tx, version).await?;
         tx.commit().await
     }
+}
 
+/// Refreshes in-memory management stores from Postgres when persistence is
+/// attached and another server has committed newer state.
+pub(crate) async fn refresh_if_attached(state: &MgmtState) -> Result<(), DbError> {
+    if let Some(persistence) = state.persistence.as_ref() {
+        persistence.refresh(state).await?;
+    }
+    Ok(())
+}
+
+impl Persistence {
     fn context<'a>(tenant: Uuid, kind: &'a str, row: &'a str) -> Result<RowContext<'a>, DbError> {
         let id = Uuid7::from_bytes(*tenant.as_bytes())
             .ok_or_else(|| DbError(format!("tenant {tenant} is not a UUIDv7")))?;

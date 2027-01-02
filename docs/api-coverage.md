@@ -8,7 +8,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 
 | Metric | Value |
 | --- | ---: |
-| Live REST endpoints | 469 |
+| Live REST endpoints | 475 |
 | Covered resource families | 12 / 12 |
 | Mapped console actions | 46 / 46 (100.0%) |
 | RBAC permission catalogue validation | 100% valid |
@@ -19,7 +19,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 | # | Family | Slug | Live Endpoints | Mapped Console Actions |
 | ---: | --- | --- | ---: | ---: |
 | 1 | Tenants | `tenants` | 9 | 1 |
-| 2 | Computers | `computers` | 31 | 3 |
+| 2 | Computers | `computers` | 32 | 3 |
 | 3 | Groups | `groups` | 9 | 2 |
 | 4 | Policies, Deployments & Promotions | `policies-deployments-promotions` | 50 | 4 |
 | 5 | Rules, Rule Groups & Categories | `rules-rule-groups-categories` | 21 | 3 |
@@ -28,7 +28,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 | 8 | Events, Audit & Policy Changes | `events-audit-policy-changes` | 48 | 5 |
 | 9 | Approvals, Exceptions, Overrides & Maintenance | `approvals-exceptions-overrides-maintenance` | 91 | 5 |
 | 10 | Self-Service, Messages & Branding | `self-service-messages-branding` | 30 | 3 |
-| 11 | Users, Roles, Clients, Webhooks & SCIM | `users-roles-clients-webhooks-scim` | 82 | 7 |
+| 11 | Users, Roles, Clients, Webhooks & SCIM | `users-roles-clients-webhooks-scim` | 87 | 7 |
 | 12 | Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports & Jobs | `tasks-settings-health-imports-exports-jobs` | 35 | 6 |
 
 ## Console Page Action to OpenAPI `operationId` Mapping
@@ -115,13 +115,14 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/tenants/{id}/clone-from-template` | `post_tenants_by_id_clone_from_template` | `tenant.create` | - | Clone groups and settings from a template tenant |
 | `PUT` | `/api/v1/tenants/{id}/support-access` | `put_tenants_by_id_support_access` | `tenant.support_access_manage` (step-up) | - | Configure hosting operator support access dial |
 
-### 2. Computers (31 endpoints)
+### 2. Computers (32 endpoints)
 
 | Method | Path | OpenAPI `operationId` | Permission / Access | Confirm | Summary |
 | --- | --- | --- | --- | --- | --- |
 | `GET` | `/api/v1/computers` | `get_computers` | `computer.view` | - | List computers, optionally filtered with a PQL query |
 | `POST` | `/api/v1/computers/move` | `post_computers_move` | `computer.move_group` | - | Move computers to another group |
 | `GET` | `/api/v1/computers/{id}` | `get_computers_by_id` | `computer.view_details` | - | Get one computer with its device status |
+| `PATCH` | `/api/v1/computers/{id}` | `patch_computers_by_id` | `computer.update` | - | Update a computer's directory metadata (OU and tags) |
 | `POST` | `/api/v1/computers/{id}/check-in` | `post_computers_by_id_check_in` | `computer.force_checkin` | - | Ask a computer to check in now |
 | `POST` | `/api/v1/computers/{id}/quarantine` | `post_computers_by_id_quarantine` | `computer.set_mode` | - | Put a computer into quarantine, or release it |
 | `POST` | `/api/v1/computers/{id}/retire` | `post_computers_by_id_retire` | `computer.archive` | - | Retire a computer: its certificate is revoked for good |
@@ -503,7 +504,7 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/self-service/uninstall` | `post_self_service_uninstall` | `catalogue.install` | - | Report a catalogue uninstall and release the seat |
 | `POST` | `/api/v1/self-service/entitlements` | `post_self_service_entitlements` | `catalogue.install` | - | Offline catalogue entitlements for a device |
 
-### 11. Users, Roles, Clients, Webhooks & SCIM (82 endpoints)
+### 11. Users, Roles, Clients, Webhooks & SCIM (87 endpoints)
 
 | Method | Path | OpenAPI `operationId` | Permission / Access | Confirm | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -511,12 +512,17 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/auth/logout` | `post_auth_logout` | `authenticated_self` | - | Terminate the current session |
 | `POST` | `/api/v1/auth/logout-all` | `post_auth_logout_all` | `authenticated_self` | - | Revoke all active sessions for the current user |
 | `POST` | `/api/v1/auth/step-up` | `post_auth_step_up` | `authenticated_self` | - | Re-authenticate to refresh step-up auth_time |
+| `POST` | `/api/v1/auth/password` | `post_auth_password` | `authenticated_self` | - | Rotate the current user's password and revoke other active sessions |
 | `GET` | `/api/v1/auth/sessions` | `get_auth_sessions` | `authenticated_self` | - | List active sessions for the current user |
 | `DELETE` | `/api/v1/auth/sessions/{id}` | `delete_auth_sessions_by_id` | `authenticated_self` | - | Revoke one active session |
 | `POST` | `/api/v1/auth/mfa/enrol` | `post_auth_mfa_enrol` | `authenticated_self` | - | Start TOTP MFA enrolment (QR + 10 recovery codes) |
 | `POST` | `/api/v1/auth/mfa/verify` | `post_auth_mfa_verify` | `authenticated_self` | - | Verify a live TOTP code to activate MFA |
 | `GET` | `/api/v1/users` | `get_users` | `user.view` | - | List user accounts in tenant |
 | `POST` | `/api/v1/users` | `post_users` | `user.invite` | - | Create a local user account |
+| `PATCH` | `/api/v1/users/{id}` | `patch_users_by_id` | `user.update` | - | Update a user's profile or enable, disable, or lock the account |
+| `DELETE` | `/api/v1/users/{id}` | `delete_users_by_id` | `user.delete` (step-up) | - | Delete a local user account and revoke its credentials |
+| `POST` | `/api/v1/users/{id}/reset-password` | `post_users_by_id_reset_password` | `user.update` (step-up) | - | Administratively reset a user's password and revoke active sessions |
+| `POST` | `/api/v1/users/{id}/mfa/reset` | `post_users_by_id_mfa_reset` | `user.reset_mfa` (step-up) | - | Reset a user's enrolled MFA factors and revoke active sessions |
 | `GET` | `/api/v1/rbac/permissions` | `get_rbac_permissions` | `role.view` | - | List the published granular permission catalogue |
 | `GET` | `/api/v1/rbac/roles` | `get_rbac_roles` | `role.view` | - | List built-in and custom roles |
 | `POST` | `/api/v1/rbac/roles` | `post_rbac_roles` | `role.manage` | - | Create a custom or shared role |

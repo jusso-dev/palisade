@@ -46,7 +46,10 @@ pub fn router() -> Router<MgmtState> {
         .route("/api/v1/enrolment-codes/{hash}", delete(codes_revoke))
         .route("/api/v1/computers", get(computers_list))
         .route("/api/v1/computers/move", post(computers_move))
-        .route("/api/v1/computers/{id}", get(computers_get))
+        .route(
+            "/api/v1/computers/{id}",
+            get(computers_get).patch(computers_patch),
+        )
         .route("/api/v1/computers/{id}/check-in", post(computers_checkin))
         .route(
             "/api/v1/computers/{id}/quarantine",
@@ -567,6 +570,143 @@ async fn computers_get(
         Some(c) => Json(c).into_response(),
         None => not_found("computer"),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchComputerMetadata {
+    #[serde(default)]
+    ou: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+async fn computers_patch(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_object_request(
+        &state,
+        &headers,
+        &Method::PATCH,
+        perm("computer.update"),
+        |tenant| {
+            let group = state
+                .groups
+                .get_computer(tenant, &id)
+                .map(|c| c.primary_group_id);
+            ResourceRef {
+                tenant_id: tenant.to_owned(),
+                group_id: group,
+                ..ResourceRef::default()
+            }
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: PatchComputerMetadata = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if req.ou.is_none() && req.tags.is_none() {
+        return invalid("provide at least one of `ou` or `tags`");
+    }
+    let clean_ou = match req.ou {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() > 512 || trimmed.chars().any(char::is_control) {
+                return invalid("ou must be at most 512 non-control characters");
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let clean_tags = match req.tags {
+        Some(raw_tags) => {
+            if raw_tags.len() > 64 {
+                return invalid("tags may contain at most 64 entries");
+            }
+            let mut deduped = Vec::with_capacity(raw_tags.len());
+            let mut seen = BTreeSet::new();
+            for raw in raw_tags {
+                let trimmed = raw.trim();
+                let len = trimmed.chars().count();
+                if len == 0 || len > 64 || trimmed.chars().any(char::is_control) {
+                    return invalid("each tag must be 1 to 64 non-control characters");
+                }
+                if seen.insert(trimmed.to_owned()) {
+                    deduped.push(trimmed.to_owned());
+                }
+            }
+            Some(deduped)
+        }
+        None => None,
+    };
+    let Some(existing) = state.groups.get_computer(&principal.acting_tenant, &id) else {
+        return not_found("computer");
+    };
+    let mut updated = existing.clone();
+    if let Some(ref ou) = clean_ou {
+        updated.ou.clone_from(ou);
+    }
+    if let Some(ref tags) = clean_tags {
+        updated.tags.clone_from(tags);
+    }
+
+    if let Err(r) = audit_action_required(
+        &state,
+        &principal,
+        &headers,
+        "computer.update",
+        AuditCategory::Group,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "computer",
+        &existing.id,
+        &existing.hostname,
+        Some(json!({ "ou": existing.ou, "tags": existing.tags })),
+        Some(json!({ "ou": updated.ou, "tags": updated.tags })),
+        None,
+        None,
+    )
+    .await
+    {
+        return *r;
+    }
+
+    if existing.device.is_some() && state.fleet.get().is_some() {
+        let tenant = match tenant_of(&principal) {
+            Ok(t) => t,
+            Err(r) => return *r,
+        };
+        let Ok(dev_id) = existing.id.parse::<Uuid7>() else {
+            return invalid("the computer's ID is not a UUIDv7");
+        };
+        let persisted = async {
+            let mut change = change_tx().await?;
+            PgEnrolStore::update_directory_metadata(
+                change.tx()?,
+                tenant,
+                HostId(dev_id),
+                clean_ou.as_deref(),
+                clean_tags.as_deref(),
+            )
+            .await
+        }
+        .await;
+        match persisted {
+            Ok(true) => {}
+            Ok(false) => return not_found("computer"),
+            Err(e) => return unavailable(&e),
+        }
+    }
+    state.groups.upsert_computer(updated.clone());
+    Json(updated).into_response()
 }
 
 /// Puts devices into `group`. Their policy follows in the same change.

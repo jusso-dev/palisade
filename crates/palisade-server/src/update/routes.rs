@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use palisade_proto::events::{HostId, TenantId, Timestamp, Uuid7};
@@ -29,6 +29,12 @@ use super::{
     UpdateStoreError,
 };
 use crate::problem::Problem;
+use crate::token::{TokenStore, VerifyRejection};
+
+/// Operator token scope required to read agent update rollouts and device history.
+pub const SCOPE_UPDATES_READ: &str = "updates:read";
+/// Operator token scope required to create, evaluate, pause, resume, or halt rollouts.
+pub const SCOPE_UPDATES_WRITE: &str = "updates:write";
 
 /// Shared state for agent update artefact routes (`/v1/update/*`).
 #[derive(Clone, Debug)]
@@ -45,6 +51,83 @@ impl UpdateAgentRoutes {
             .route(PATH_UPDATE_MANIFEST, get(get_manifest))
             .route(PATH_UPDATE_PACKAGE, get(get_package))
             .with_state(self)
+    }
+}
+
+/// Shared state for authenticated production rollout routes (`/api/v1/updates/*`).
+#[derive(Clone)]
+pub struct ProductionUpdateRoutes {
+    /// Rollout and release store.
+    pub store: Arc<MemoryUpdateStore>,
+    /// Operator bearer-token verifier deriving the caller's tenant and scopes.
+    pub tokens: Arc<dyn TokenStore>,
+    /// Server clock.
+    pub clock: Arc<dyn Clock + Send + Sync>,
+}
+
+impl std::fmt::Debug for ProductionUpdateRoutes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProductionUpdateRoutes")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProductionUpdateRoutes {
+    /// Mounts authenticated `/api/v1/updates/*` rollout and history routes.
+    pub fn routes(self) -> Router {
+        Router::new()
+            .route(
+                "/api/v1/updates/rollouts",
+                post(prod_create_rollout).get(prod_list_rollouts),
+            )
+            .route("/api/v1/updates/rollouts/{id}", get(prod_get_rollout))
+            .route(
+                "/api/v1/updates/rollouts/{id}/evaluate",
+                post(prod_evaluate_rollout),
+            )
+            .route(
+                "/api/v1/updates/rollouts/{id}/pause",
+                post(prod_pause_rollout),
+            )
+            .route(
+                "/api/v1/updates/rollouts/{id}/resume",
+                post(prod_resume_rollout),
+            )
+            .route(
+                "/api/v1/updates/rollouts/{id}/halt",
+                post(prod_halt_rollout),
+            )
+            .route(
+                "/api/v1/updates/devices/{id}/history",
+                get(prod_get_device_history),
+            )
+            .with_state(self)
+    }
+
+    fn verify(&self, headers: &HeaderMap, scope: &str) -> Result<TenantId, Box<Response>> {
+        let Some(auth) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Err(Box::new(problem(
+                StatusCode::UNAUTHORIZED,
+                "missing authorization header",
+            )));
+        };
+        match self
+            .tokens
+            .verify_authorization_header(auth, Some(scope), self.clock.now())
+        {
+            Ok(verified) => Ok(verified.tenant),
+            Err(VerifyRejection::MissingScope) => Err(Box::new(problem(
+                StatusCode::FORBIDDEN,
+                "operator token lacks required scope",
+            ))),
+            Err(_) => Err(Box::new(problem(
+                StatusCode::UNAUTHORIZED,
+                "invalid, expired, or revoked operator token",
+            ))),
+        }
     }
 }
 
@@ -321,11 +404,13 @@ fn map_store_error(err: UpdateStoreError) -> Response {
     }
 }
 
-async fn create_rollout(
-    State(s): State<DevUpdateRoutes>,
-    axum::Json(body): axum::Json<CreateRolloutBody>,
+fn create_rollout_for(
+    store: &MemoryUpdateStore,
+    clock: &dyn Clock,
+    tenant: TenantId,
+    body: CreateRolloutBody,
 ) -> Response {
-    let now = s.clock.now();
+    let now = clock.now();
     let Some(id) = new_uuid7(now) else {
         return problem(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -334,7 +419,7 @@ async fn create_rollout(
     };
     let req = CreateRollout {
         id,
-        tenant: s.tenant,
+        tenant,
         target_version: body.target_version,
         arch: body.arch,
         schedule: body.schedule,
@@ -342,67 +427,70 @@ async fn create_rollout(
         throttle: body.throttle,
         group_rings: body.group_rings,
     };
-    match s.store.create_rollout(req, now) {
+    match store.create_rollout(req, now) {
         Ok(summary) => (StatusCode::CREATED, axum::Json(summary)).into_response(),
         Err(e) => map_store_error(e),
     }
 }
 
-async fn list_rollouts(State(s): State<DevUpdateRoutes>) -> Response {
-    let rollouts = match s.store.list_rollouts(s.tenant) {
+fn list_rollouts_for(store: &MemoryUpdateStore, tenant: TenantId) -> Response {
+    let rollouts = match store.list_rollouts(tenant) {
         Ok(result) => result,
         Err(e) => return map_store_error(e),
     };
     (StatusCode::OK, axum::Json(json!({ "rollouts": rollouts }))).into_response()
 }
 
-async fn get_rollout(State(s): State<DevUpdateRoutes>, Path(id_str): Path<String>) -> Response {
+fn get_rollout_for(store: &MemoryUpdateStore, tenant: TenantId, id_str: &str) -> Response {
     let Ok(id) = id_str.parse::<Uuid7>() else {
         return problem(StatusCode::BAD_REQUEST, "invalid rollout ID");
     };
-    match s.store.rollout(s.tenant, id) {
+    match store.rollout(tenant, id) {
         Ok(summary) => (StatusCode::OK, axum::Json(summary)).into_response(),
         Err(e) => map_store_error(e),
     }
 }
 
-async fn evaluate_rollout(
-    State(s): State<DevUpdateRoutes>,
-    Path(id_str): Path<String>,
+fn evaluate_rollout_for(
+    store: &MemoryUpdateStore,
+    clock: &dyn Clock,
+    tenant: TenantId,
+    id_str: &str,
 ) -> Response {
     let Ok(id) = id_str.parse::<Uuid7>() else {
         return problem(StatusCode::BAD_REQUEST, "invalid rollout ID");
     };
-    match s.store.evaluate_promotion(s.tenant, id, s.clock.now()) {
+    match store.evaluate_promotion(tenant, id, clock.now()) {
         Ok(outcome) => (StatusCode::OK, axum::Json(outcome)).into_response(),
         Err(e) => map_store_error(e),
     }
 }
 
-async fn pause_rollout(State(s): State<DevUpdateRoutes>, Path(id_str): Path<String>) -> Response {
+fn pause_rollout_for(store: &MemoryUpdateStore, tenant: TenantId, id_str: &str) -> Response {
     let Ok(id) = id_str.parse::<Uuid7>() else {
         return problem(StatusCode::BAD_REQUEST, "invalid rollout ID");
     };
-    match s.store.pause_rollout(s.tenant, id) {
+    match store.pause_rollout(tenant, id) {
         Ok(summary) => (StatusCode::OK, axum::Json(summary)).into_response(),
         Err(e) => map_store_error(e),
     }
 }
 
-async fn resume_rollout(State(s): State<DevUpdateRoutes>, Path(id_str): Path<String>) -> Response {
+fn resume_rollout_for(store: &MemoryUpdateStore, tenant: TenantId, id_str: &str) -> Response {
     let Ok(id) = id_str.parse::<Uuid7>() else {
         return problem(StatusCode::BAD_REQUEST, "invalid rollout ID");
     };
-    match s.store.resume_rollout(s.tenant, id) {
+    match store.resume_rollout(tenant, id) {
         Ok(summary) => (StatusCode::OK, axum::Json(summary)).into_response(),
         Err(e) => map_store_error(e),
     }
 }
 
-async fn halt_rollout(
-    State(s): State<DevUpdateRoutes>,
-    Path(id_str): Path<String>,
-    axum::Json(body): axum::Json<HaltBody>,
+fn halt_rollout_for(
+    store: &MemoryUpdateStore,
+    tenant: TenantId,
+    id_str: &str,
+    body: HaltBody,
 ) -> Response {
     let Ok(id) = id_str.parse::<Uuid7>() else {
         return problem(StatusCode::BAD_REQUEST, "invalid rollout ID");
@@ -411,24 +499,162 @@ async fn halt_rollout(
     if reason.is_empty() {
         return problem(StatusCode::BAD_REQUEST, "halt reason must not be empty");
     }
-    match s.store.halt_rollout(s.tenant, id, reason.to_owned()) {
+    match store.halt_rollout(tenant, id, reason.to_owned()) {
         Ok(summary) => (StatusCode::OK, axum::Json(summary)).into_response(),
         Err(e) => map_store_error(e),
     }
+}
+
+fn get_device_history_for(store: &MemoryUpdateStore, tenant: TenantId, id_str: &str) -> Response {
+    let Ok(id) = id_str.parse::<Uuid7>() else {
+        return problem(StatusCode::BAD_REQUEST, "invalid device ID");
+    };
+    let history = match store.device_history(tenant, HostId(id)) {
+        Ok(result) => result,
+        Err(e) => return map_store_error(e),
+    };
+    (StatusCode::OK, axum::Json(json!({ "history": history }))).into_response()
+}
+
+async fn prod_create_rollout(
+    State(s): State<ProductionUpdateRoutes>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<CreateRolloutBody>,
+) -> Response {
+    let tenant = match s.verify(&headers, SCOPE_UPDATES_WRITE) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    create_rollout_for(&s.store, s.clock.as_ref(), tenant, body)
+}
+
+async fn prod_list_rollouts(
+    State(s): State<ProductionUpdateRoutes>,
+    headers: HeaderMap,
+) -> Response {
+    let tenant = match s.verify(&headers, SCOPE_UPDATES_READ) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    list_rollouts_for(&s.store, tenant)
+}
+
+async fn prod_get_rollout(
+    State(s): State<ProductionUpdateRoutes>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+) -> Response {
+    let tenant = match s.verify(&headers, SCOPE_UPDATES_READ) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    get_rollout_for(&s.store, tenant, &id_str)
+}
+
+async fn prod_evaluate_rollout(
+    State(s): State<ProductionUpdateRoutes>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+) -> Response {
+    let tenant = match s.verify(&headers, SCOPE_UPDATES_WRITE) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    evaluate_rollout_for(&s.store, s.clock.as_ref(), tenant, &id_str)
+}
+
+async fn prod_pause_rollout(
+    State(s): State<ProductionUpdateRoutes>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+) -> Response {
+    let tenant = match s.verify(&headers, SCOPE_UPDATES_WRITE) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    pause_rollout_for(&s.store, tenant, &id_str)
+}
+
+async fn prod_resume_rollout(
+    State(s): State<ProductionUpdateRoutes>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+) -> Response {
+    let tenant = match s.verify(&headers, SCOPE_UPDATES_WRITE) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    resume_rollout_for(&s.store, tenant, &id_str)
+}
+
+async fn prod_halt_rollout(
+    State(s): State<ProductionUpdateRoutes>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+    axum::Json(body): axum::Json<HaltBody>,
+) -> Response {
+    let tenant = match s.verify(&headers, SCOPE_UPDATES_WRITE) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    halt_rollout_for(&s.store, tenant, &id_str, body)
+}
+
+async fn prod_get_device_history(
+    State(s): State<ProductionUpdateRoutes>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+) -> Response {
+    let tenant = match s.verify(&headers, SCOPE_UPDATES_READ) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    get_device_history_for(&s.store, tenant, &id_str)
+}
+
+async fn create_rollout(
+    State(s): State<DevUpdateRoutes>,
+    axum::Json(body): axum::Json<CreateRolloutBody>,
+) -> Response {
+    create_rollout_for(&s.store, s.clock.as_ref(), s.tenant, body)
+}
+
+async fn list_rollouts(State(s): State<DevUpdateRoutes>) -> Response {
+    list_rollouts_for(&s.store, s.tenant)
+}
+
+async fn get_rollout(State(s): State<DevUpdateRoutes>, Path(id_str): Path<String>) -> Response {
+    get_rollout_for(&s.store, s.tenant, &id_str)
+}
+
+async fn evaluate_rollout(
+    State(s): State<DevUpdateRoutes>,
+    Path(id_str): Path<String>,
+) -> Response {
+    evaluate_rollout_for(&s.store, s.clock.as_ref(), s.tenant, &id_str)
+}
+
+async fn pause_rollout(State(s): State<DevUpdateRoutes>, Path(id_str): Path<String>) -> Response {
+    pause_rollout_for(&s.store, s.tenant, &id_str)
+}
+
+async fn resume_rollout(State(s): State<DevUpdateRoutes>, Path(id_str): Path<String>) -> Response {
+    resume_rollout_for(&s.store, s.tenant, &id_str)
+}
+
+async fn halt_rollout(
+    State(s): State<DevUpdateRoutes>,
+    Path(id_str): Path<String>,
+    axum::Json(body): axum::Json<HaltBody>,
+) -> Response {
+    halt_rollout_for(&s.store, s.tenant, &id_str, body)
 }
 
 async fn get_device_history(
     State(s): State<DevUpdateRoutes>,
     Path(id_str): Path<String>,
 ) -> Response {
-    let Ok(id) = id_str.parse::<Uuid7>() else {
-        return problem(StatusCode::BAD_REQUEST, "invalid device ID");
-    };
-    let history = match s.store.device_history(s.tenant, HostId(id)) {
-        Ok(result) => result,
-        Err(e) => return map_store_error(e),
-    };
-    (StatusCode::OK, axum::Json(json!({ "history": history }))).into_response()
+    get_device_history_for(&s.store, s.tenant, &id_str)
 }
 
 #[cfg(test)]
@@ -719,5 +945,204 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(halted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn production_rollout_routes_enforce_auth_scopes_and_tenant_isolation() {
+        use crate::token::{CreateTokenRequest, MemoryTokenStore, TokenStore as _};
+
+        let store = Arc::new(MemoryUpdateStore::default());
+        let mut signer = SoftwareSigner::new();
+        let kid = signer
+            .generate(
+                KeyPurpose::UpdateSigning,
+                SignatureAlgorithm::EcdsaP384Sha384,
+            )
+            .unwrap();
+        let root = UpdateRoot::new(1, 1, vec![signer.public_key(&kid).unwrap()]).unwrap();
+        let root_bytes = root.encode().unwrap();
+        let ptr = root_pointer(1, &root_bytes);
+        store.set_root(root_bytes, &ptr).unwrap();
+
+        let pkg = vec![0x33u8; 256];
+        let digests = PackageDigests::of(&pkg);
+        let manifest = UpdateManifest {
+            manifest_version: 1,
+            version: "0.5.0".parse().unwrap(),
+            channel: Channel::Stable,
+            arch: Arch::X86_64,
+            min_from_version: "0.1.0".parse().unwrap(),
+            requires_reboot: false,
+            size: digests.size,
+            sha256: digests.sha256,
+            sha512: digests.sha512,
+            issued_at: Timestamp::parse_utc("2026-11-30T11:00:00Z").unwrap(),
+            expires_at: Timestamp::parse_utc("2026-12-30T12:00:00Z").unwrap(),
+            release_notes_url: None,
+        };
+        let signed = SignedManifest::sign(&manifest, &signer, &[kid]).unwrap();
+        store
+            .publish_release(serde_json::to_vec(&signed).unwrap(), pkg, ts())
+            .unwrap();
+
+        let tokens = Arc::new(MemoryTokenStore::default());
+        let tenant_a = TenantId(uuid(10));
+        let tenant_b = TenantId(uuid(20));
+        let issue = |tenant: TenantId, scopes: &[&str]| {
+            tokens
+                .issue(
+                    CreateTokenRequest {
+                        tenant,
+                        env: "prod".into(),
+                        scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                        description: "test".into(),
+                        created_by: "tester".into(),
+                        expires_at: None,
+                    },
+                    ts(),
+                )
+                .unwrap()
+                .token
+        };
+        let tok_a_read = issue(tenant_a, &[SCOPE_UPDATES_READ]);
+        let tok_a_rw = issue(tenant_a, &[SCOPE_UPDATES_READ, SCOPE_UPDATES_WRITE]);
+        let tok_b_read = issue(tenant_b, &[SCOPE_UPDATES_READ]);
+
+        let app = ProductionUpdateRoutes {
+            store,
+            tokens,
+            clock: Arc::new(FixedClock(ts())),
+        }
+        .routes();
+
+        // Missing auth -> 401.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/updates/rollouts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Read-only token cannot create rollout -> 403.
+        let forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/updates/rollouts")
+                    .header("authorization", format!("Bearer {}", tok_a_read.expose()))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"target_version":"0.5.0","arch":"x86_64"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Writer token creates rollout in tenant A -> 201.
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/updates/rollouts")
+                    .header("authorization", format!("Bearer {}", tok_a_rw.expose()))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"target_version":"0.5.0","arch":"x86_64"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(created.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let id = body["id"].as_str().unwrap();
+
+        // Tenant A read token sees the rollout; Tenant B read token gets 404.
+        let ok_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/updates/rollouts/{id}"))
+                    .header("authorization", format!("Bearer {}", tok_a_read.expose()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_a.status(), StatusCode::OK);
+
+        let isolated_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/updates/rollouts/{id}"))
+                    .header("authorization", format!("Bearer {}", tok_b_read.expose()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(isolated_b.status(), StatusCode::NOT_FOUND);
+
+        // Evaluate, pause, resume, halt, and device history all work with proper scopes.
+        for (method, path, auth, payload) in [
+            (
+                "POST",
+                format!("/api/v1/updates/rollouts/{id}/evaluate"),
+                tok_a_rw.expose(),
+                "",
+            ),
+            (
+                "POST",
+                format!("/api/v1/updates/rollouts/{id}/pause"),
+                tok_a_rw.expose(),
+                "",
+            ),
+            (
+                "POST",
+                format!("/api/v1/updates/rollouts/{id}/resume"),
+                tok_a_rw.expose(),
+                "",
+            ),
+            (
+                "POST",
+                format!("/api/v1/updates/rollouts/{id}/halt"),
+                tok_a_rw.expose(),
+                r#"{"reason":"verified halt"}"#,
+            ),
+            (
+                "GET",
+                format!("/api/v1/updates/devices/{}/history", uuid(99)),
+                tok_a_read.expose(),
+                "",
+            ),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(&path)
+                .header("authorization", format!("Bearer {auth}"));
+            if !payload.is_empty() {
+                req = req.header("content-type", "application/json");
+            }
+            let resp = app
+                .clone()
+                .oneshot(req.body(Body::from(payload.to_owned())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{method} {path}");
+        }
     }
 }

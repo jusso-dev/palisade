@@ -448,6 +448,11 @@ macro_rules! define_fields {
             pub const fn class(self) -> FieldClass {
                 match self { $(Self::$var => define_fields!(@class $class $(($cl_arg))?),)* }
             }
+            /// Canonical dotted wire name of this field (matching its serde rename).
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $name,)* }
+            }
             /// How firmly a positive test identifies an object (`None` for context fields, #31).
             #[must_use]
             pub const fn strength(self) -> Option<Strength> {

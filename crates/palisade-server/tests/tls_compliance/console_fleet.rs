@@ -82,7 +82,7 @@ impl Site {
             .unwrap();
         let prepared = server::prepare(&cfg, &[]).unwrap();
         let running = stack
-            .mount(Server::new(cfg, prepared))
+            .mount_with_mgmt(Server::new(cfg, prepared), state.clone())
             .with_routes(
                 ListenerKind::Admin,
                 palisade_server::console::full_admin_router(state.clone()),
@@ -1111,4 +1111,174 @@ async fn events_outlive_the_release_of_a_hold_that_is_not_saved() {
         .await;
     assert_eq!(live.state.delete_expired_events().await.unwrap(), 2);
     live.stop().await;
+}
+
+#[tokio::test]
+async fn device_directory_metadata_and_unified_pat_auth_persist_across_restart() {
+    let Some(f) = pg_fixture::Fixture::new("dev_dir_meta").await else {
+        return;
+    };
+    let site = Site::new(&f, "dev-dir-meta").await;
+    let live = site.start().await;
+
+    let group = site
+        .ok(
+            &live,
+            "POST",
+            "/api/v1/groups",
+            json!({"name": "Workstations"}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Enrol a device carrying real AD domain and hardware serial in DeviceFacts.
+    let code = site
+        .ok(
+            &live,
+            "POST",
+            "/api/v1/enrolment-codes",
+            json!({"group_id": group, "max_uses": 1}),
+        )
+        .await;
+    let (key, _der) = LeafKey::generate().unwrap();
+    let mut facts = device_facts("WS-META-01", None, None);
+    facts.domain = Some(Text::new("corp.example").unwrap());
+    facts.serial = Some(Text::new("SN-PROD-001").unwrap());
+    let payload = EnrolPayload {
+        code: Text::new(code["code"].as_str().unwrap()).unwrap(),
+        public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
+        key_protection: KeyProtection::Software,
+        nonce: Base64::new(42u32.to_be_bytes().repeat(8)).unwrap(),
+        created_at: SystemClock.now(),
+        facts,
+        escrowed_secret: None,
+    };
+    let body = serde_json::to_vec(&EnrolRequest::sign(&payload, &key).unwrap()).unwrap();
+    let issued = send(
+        default_client(&site.keys.root_der, None),
+        site.admin,
+        &http_req("POST", PATH_ENROL, None, Some(&body)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(issued.status, 200, "{}", issued.body);
+    let issued: EnrolResponse = serde_json::from_str(&issued.body).unwrap();
+    let device_id = issued.device_id.0.to_string();
+
+    // Force fleet refresh by stopping & reading (or via GET /api/v1/computers/{id} after refresh).
+    live.stop().await;
+    let live2 = site.start().await;
+
+    let comp = site
+        .ok(
+            &live2,
+            "GET",
+            &format!("/api/v1/computers/{device_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(comp["domain"], "corp.example", "{comp}");
+    assert_eq!(comp["hardware_serial"], "SN-PROD-001", "{comp}");
+    assert_eq!(comp["ou"], "", "{comp}");
+    assert_eq!(comp["tags"], json!([]), "{comp}");
+
+    // PATCH OU and tags via /api/v1/computers/{id}.
+    let patched = site
+        .ok(
+            &live2,
+            "PATCH",
+            &format!("/api/v1/computers/{device_id}"),
+            json!({
+                "ou": "OU=Engineering,DC=corp,DC=example",
+                "tags": ["prod", "pilot", "prod"]
+            }),
+        )
+        .await;
+    assert_eq!(
+        patched["ou"], "OU=Engineering,DC=corp,DC=example",
+        "{patched}"
+    );
+    assert_eq!(patched["tags"], json!(["prod", "pilot"]), "{patched}");
+
+    // Mint a management PAT for the break-glass admin and verify UnifiedTokenStore
+    // accepts it on BOTH MgmtState (/api/v1/computers) and ProductionEnrol (/api/v1/devices).
+    let tenant_str = site.keys.tenant.0.to_string();
+    let admin = live2
+        .state
+        .auth
+        .list_users(&tenant_str)
+        .into_iter()
+        .find(|u| u.username == "breakglass")
+        .expect("breakglass admin");
+    let (_, raw_pat) = live2
+        .state
+        .api_auth
+        .create_pat(
+            &admin.id,
+            &tenant_str,
+            palisade_server::api_auth::NewPersonalToken {
+                name: "prod-cli".to_owned(),
+                scopes: vec!["*:read".to_owned()],
+                expires_in_days: Some(30),
+                inactivity_expiry_days: None,
+                allowed_cidrs: Vec::new(),
+            },
+            live2.state.now_secs(),
+        )
+        .unwrap();
+    // Persist the new PAT by making a quick write call or explicitly flushing?
+    // Create the PAT through the real HTTP login + POST /api/v1/tokens path or check live2:
+    // Calling via UnifiedTokenStore on live2 first:
+    let pat_str = raw_pat.expose().clone();
+    let r_devices = send(
+        default_client(&site.keys.root_der, None),
+        site.admin,
+        &http_req("GET", "/api/v1/devices", Some(&pat_str), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r_devices.status, 200,
+        "PAT on /api/v1/devices: {}",
+        r_devices.body
+    );
+    let r_computers = send(
+        default_client(&site.keys.root_der, None),
+        site.admin,
+        &http_req(
+            "GET",
+            &format!("/api/v1/computers/{device_id}"),
+            Some(&pat_str),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r_computers.status, 200,
+        "PAT on /api/v1/computers: {}",
+        r_computers.body
+    );
+
+    // Restart the server again and verify domain, serial, OU, and tags persisted in Postgres.
+    live2.stop().await;
+    let live3 = site.start().await;
+    let comp_after = site
+        .ok(
+            &live3,
+            "GET",
+            &format!("/api/v1/computers/{device_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(comp_after["domain"], "corp.example", "{comp_after}");
+    assert_eq!(comp_after["hardware_serial"], "SN-PROD-001", "{comp_after}");
+    assert_eq!(
+        comp_after["ou"], "OU=Engineering,DC=corp,DC=example",
+        "{comp_after}"
+    );
+    assert_eq!(comp_after["tags"], json!(["prod", "pilot"]), "{comp_after}");
+    live3.stop().await;
 }

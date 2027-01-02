@@ -5,9 +5,11 @@
 #        ./deploy/scripts/bootstrap-pki.sh --out-dir ./palisade-secrets \
 #          --admin-host palisade-admin.corp.example --agent-host palisade-agent.corp.example \
 #          --extra-san postgres
-#   2. Copy server.toml.example over ./palisade-secrets/server.toml and set your FQDNs.
-#   3. Start PostgreSQL first, run deploy/scripts/bootstrap-postgres.sh and
-#      `palisade-server migrate up`, then bring up palisade-server.
+#   2. Generate the PostgreSQL bootstrap superuser password secret referenced below:
+#        (umask 077 && openssl rand -base64 32 | tr -d '\n' > ./palisade-secrets/secrets/pg-bootstrap-admin.password)
+#   3. Copy server.toml.example over ./palisade-secrets/server.toml and set your FQDNs.
+#   4. Start PostgreSQL first, run deploy/scripts/bootstrap-postgres.sh (or `palisade-server create-database`),
+#      run `palisade-server migrate up` and `palisade-server create-admin`, then bring up palisade-server.
 services:
   postgres:
     image: postgres:16.6-alpine

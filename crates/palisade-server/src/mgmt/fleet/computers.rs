@@ -16,6 +16,10 @@ struct Row {
     tenant_id: Uuid,
     group_id: Uuid,
     hostname: String,
+    domain: Option<String>,
+    hardware_serial: Option<String>,
+    ou: String,
+    tags: Vec<String>,
     enrolled_us: i64,
     seen_us: Option<i64>,
     last_ip: Option<String>,
@@ -98,14 +102,17 @@ impl Row {
             primary_group_id: self.group_id.to_string(),
             additional_group_ids: Vec::new(),
             hostname: self.hostname,
-            domain: "none".to_owned(),
-            ou: String::new(),
+            domain: self
+                .domain
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or_else(|| "none".to_owned()),
+            ou: self.ou,
             machine_type: machine_type.to_owned(),
             os_build,
             os_edition: os_name(os_build, machine_type != "workstation").to_owned(),
             agent_version: self.agent_version.unwrap_or_default(),
             ip_address: self.last_ip.unwrap_or_default(),
-            tags: Vec::new(),
+            tags: self.tags,
             assignment_locked: self.placement_locked,
             assignment_reason: self.placement,
             desired_revisions: self.wanted.map(|j| j.0).unwrap_or_default(),
@@ -117,7 +124,7 @@ impl Row {
             },
             disabled: false,
             hardware_uuid: self.smbios_uuid,
-            hardware_serial: None,
+            hardware_serial: self.hardware_serial.filter(|s| !s.trim().is_empty()),
             device: Some(DeviceStatus {
                 connectivity: match connectivity {
                     Connectivity::Online => "online",
@@ -149,6 +156,7 @@ pub(super) async fn read(
 ) -> Result<BTreeMap<String, ManagedComputer>, DbError> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT d.id, d.tenant_id, d.group_id, d.hostname,
+                d.domain, d.hardware_serial, d.ou, d.tags,
                 (extract(epoch FROM d.enrolled_at) * 1000000)::bigint AS enrolled_us,
                 (extract(epoch FROM d.last_seen) * 1000000)::bigint AS seen_us,
                 d.last_ip, d.agent_version, d.os_build, d.quarantined, d.duplicate_suspected,
